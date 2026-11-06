@@ -765,6 +765,8 @@ impl ControlPlane {
         let progress = self.provisioning.summary(record.id);
         let mut agent = projected(record);
         agent.status.progress = progress;
+        // Worked out again, as a pass in progress changes it.
+        agent.status.phase = Some(agent.phase());
         agent
             .status
             .conditions
@@ -773,8 +775,8 @@ impl ControlPlane {
     }
 }
 
-/// The agent a stored record holds, with its origin, provenance and the revisions of the volumes it
-/// mounts projected into status.
+/// The agent a stored record holds, with its phase, origin, provenance and the revisions of the
+/// volumes it mounts projected into status.
 pub(super) fn projected(record: AgentRecord) -> Agent {
     let mut agent = record.agent;
     agent.metadata.agent_id = Some(record.id);
@@ -800,6 +802,7 @@ pub(super) fn projected(record: AgentRecord) -> Agent {
     agent.status.origin = Some(record.origin);
     agent.status.lifetime = (record.lifetime != crate::Lifetime::UntilDeleted).then_some(record.lifetime);
     agent.status.bindings = record.bindings;
+    agent.status.phase = Some(agent.phase());
     agent
 }
 
