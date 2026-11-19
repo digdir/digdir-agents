@@ -17,6 +17,10 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 - New `agentctl` base images include Claude Code 2.1.353, Codex CLI 0.179.0 and Pi 1.10.0. Existing agents keep their current image. ([#672](https://github.com/digdir/digdir-agents/pull/672))
 
+### Fixed
+
+- On macOS, or when your user's uid is not 1000, the user an agent runs as can read `/.msb`, where agentd shares files such as the mediated network's CA certificate with the agent, also after `install.sh` installed or updated agentctl. An agent made before this release keeps the folder readable only by root until it is made again. ([#239](https://github.com/digdir/digdir-agents/issues/239))
+
 ## [0.1.0-preview.16] - 2026-12-19
 
 ### Added
