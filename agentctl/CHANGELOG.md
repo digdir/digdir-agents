@@ -24,6 +24,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 - `agentctl prompt --wait` ends when the turn ends while the session reads `Starting` for a moment, such as while its agent's version check is slow on a busy host, instead of waiting until it times out. ([#676](https://github.com/digdir/digdir-agents/pull/676))
 - A session whose harness is running stays running while its agent is not ready for a moment, such as while a version check is slow on a busy host. It no longer reads `Starting` then, and still takes `agentctl prompt` and `agentctl attach`. ([#678](https://github.com/digdir/digdir-agents/pull/678))
 - `agentctl prompt` no longer holds a prompt for a session that is ready for input for as long as the host's clock stepped back, such as on a VM without time synchronization. It waits at most the usual two seconds. A session that is still starting or resuming still waits for the clock to catch up, and a step of more than 15 seconds makes the prompt or the resume time out. ([#677](https://github.com/digdir/digdir-agents/pull/677))
+- `agentctl prompt --wait` on a Claude Code session no longer returns before its prompt is answered when the prompt was sent while the previous answer was being written. ([#155](https://github.com/digdir/digdir-agents/issues/155))
 
 ## [0.1.0-preview.16] - 2026-12-19
 
