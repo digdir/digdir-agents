@@ -20,6 +20,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 ### Fixed
 
 - `agentctl prompt --wait` on a Claude Code session ends when the turn is interrupted with Esc or a permission prompt is answered No, instead of waiting until it times out. ([#147](https://github.com/digdir/digdir-agents/issues/147))
+- `agentctl prompt --wait` on a Codex session ends when the turn ends on an error, such as a model the account can't use, instead of waiting until it times out. ([#150](https://github.com/digdir/digdir-agents/issues/150))
 
 ## [0.1.0-preview.16] - 2026-12-19
 
