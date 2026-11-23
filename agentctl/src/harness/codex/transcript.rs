@@ -154,7 +154,7 @@ impl TurnTracker {
         TurnSignals {
             interrupted: false,
             failed: self.failed,
-            queued: false,
+            pending: false,
         }
     }
 }
@@ -763,7 +763,7 @@ mod tests {
             TurnSignals {
                 interrupted: false,
                 failed: true,
-                queued: false
+                pending: false
             }
         );
     }
