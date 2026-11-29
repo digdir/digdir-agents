@@ -25,8 +25,12 @@ impl OutputMode {
     #[expect(unsafe_code, reason = "the console's mode is only reachable through the Windows API")]
     pub(super) fn enable() -> Self {
         use windows_sys::Win32::System::Console::{
-            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleMode,
+            ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
+            STD_OUTPUT_HANDLE, SetConsoleMode,
         };
+
+        // The console interprets escape sequences only while it processes output at all.
+        const INTERPRETING: u32 = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
 
         // SAFETY: Both take this process's own output handle, and `mode` outlives the call that writes it.
         unsafe {
@@ -34,8 +38,8 @@ impl OutputMode {
             let mut mode = 0;
             // Output that is not a console has no mode to change.
             let restore = (GetConsoleMode(output, &raw mut mode) != 0
-                && mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0
-                && SetConsoleMode(output, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0)
+                && mode & INTERPRETING != INTERPRETING
+                && SetConsoleMode(output, mode | INTERPRETING) != 0)
                 .then_some(mode);
             Self { restore }
         }
