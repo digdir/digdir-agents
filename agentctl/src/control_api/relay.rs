@@ -92,7 +92,7 @@ where
             sending = client.next_for(&*control);
         }
         let deadline = detaching.as_ref().map(|detaching| detaching.deadline);
-        let stall = client.stalls_at(sending.is_some());
+        let stall = client.stalls_at();
         // Not stopping already, so a stop only starts once.
         let running = detaching.is_none();
         tokio::select! {
@@ -107,7 +107,7 @@ where
             }
             sent = in_flight(&mut sending) => {
                 sending = None;
-                client.stalled = false;
+                client.took();
                 if let Err(error) = sent {
                     tracing::debug!(%error, "writing to a terminal failed");
                 }
@@ -186,8 +186,8 @@ struct Client {
     writing: bool,
     queued: BytesMut,
     resized: Option<TerminalSize>,
-    /// When the program was last handed something.
-    handed: Instant,
+    /// Since when the queue has been full while the program took nothing.
+    full_since: Option<Instant>,
     /// The program has left a full queue untaken for [`INPUT_STALL`], so input that follows is dropped.
     stalled: bool,
 }
@@ -199,7 +199,7 @@ impl Default for Client {
             writing: true,
             queued: BytesMut::new(),
             resized: None,
-            handed: Instant::now(),
+            full_since: None,
             stalled: false,
         }
     }
@@ -216,10 +216,17 @@ impl Client {
         self.queued.len() >= MAX_QUEUED_INPUT
     }
 
-    /// When to stop waiting for a program that is taking input, `sending`, while a full queue keeps the client's
-    /// frames unread.
-    fn stalls_at(&self, sending: bool) -> Option<Instant> {
-        (sending && self.reading && !self.takes_frames()).then_some(self.handed + INPUT_STALL)
+    /// When to stop waiting for the program while a full queue keeps the client's frames unread.
+    fn stalls_at(&self) -> Option<Instant> {
+        self.full_since
+            .filter(|_| self.reading && !self.takes_frames())
+            .map(|since| since + INPUT_STALL)
+    }
+
+    /// The program took what it was handed, so a full queue gets [`INPUT_STALL`] again from now.
+    fn took(&mut self) {
+        self.stalled = false;
+        self.full_since = self.full().then(Instant::now);
     }
 
     /// Takes in one read of the client's frames, and says why the client is leaving when it is.
@@ -230,6 +237,9 @@ impl Client {
                     tracing::debug!("dropping input for a program that has not taken its input for a while");
                 } else {
                     self.queued.extend_from_slice(&bytes);
+                    if self.full() {
+                        self.full_since = Some(Instant::now());
+                    }
                 }
                 None
             }
@@ -270,11 +280,14 @@ impl Client {
         &mut self,
         control: &'a dyn TerminalControl,
     ) -> Option<LocalFuture<'a, Result<(), sandbox::Error>>> {
-        self.handed = Instant::now();
         if let Some(size) = self.resized.take() {
             return Some(control.resize(size));
         }
-        (!self.queued.is_empty()).then(|| control.write_input(self.queued.split().freeze()))
+        if self.queued.is_empty() {
+            return None;
+        }
+        self.full_since = None;
+        Some(control.write_input(self.queued.split().freeze()))
     }
 }
 

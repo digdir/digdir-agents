@@ -1873,6 +1873,8 @@ struct FakeTerminals {
     deaf: bool,
     /// The sandbox never answers a request to terminate or kill the program.
     hung: bool,
+    /// How long the program takes to take a new size.
+    resize_takes: Duration,
     /// Draws this as soon as it starts.
     greeting: Option<&'static [u8]>,
     /// Each program started, to make it draw or exit by itself.
@@ -1885,6 +1887,7 @@ struct FakeControl {
     events: ProgramEvents,
     calls: Rc<RefCell<Vec<String>>>,
     deaf: bool,
+    resize_takes: Duration,
 }
 
 struct FakeProcess {
@@ -1913,6 +1916,7 @@ impl FakeTerminals {
                 events: events.clone(),
                 calls: self.calls.clone(),
                 deaf: self.deaf,
+                resize_takes: self.resize_takes,
             }),
             events: Box::pin(futures_util::stream::unfold(receiver, |mut receiver| async move {
                 receiver.recv().await.map(|event| (event, receiver))
@@ -1961,7 +1965,13 @@ impl sandbox::terminal::TerminalControl for FakeControl {
         self.calls
             .borrow_mut()
             .push(format!("resize {}x{}", size.rows(), size.columns()));
-        Box::pin(async { Ok(()) })
+        let takes = self.resize_takes;
+        Box::pin(async move {
+            if !takes.is_zero() {
+                tokio::time::sleep(takes).await;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -2349,6 +2359,43 @@ async fn a_client_still_leaves_after_more_input_than_a_program_that_takes_none_i
     drop((input, output));
 
     terminals.wait_for("terminate").await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_paste_behind_a_slow_resize_reaches_the_program_whole() {
+    let (fixture, terminals) = api_with_terminals(FakeTerminals {
+        resize_takes: Duration::from_secs(6),
+        ..FakeTerminals::default()
+    });
+    let (_session, terminal) = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect("attach");
+    let (mut input, mut output) = terminal.split();
+    input.resize(terminal_size(30, 100)).await.expect("resize");
+    terminals.wait_for("resize 30x100").await;
+    // Most of the program's time for a full queue would be gone if it counted from the resize.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+
+    let pasted = 256 * 1024;
+    let echoed = async {
+        let mut echoed = 0;
+        while echoed < pasted {
+            match output.next().await.expect("output") {
+                Output::Bytes(bytes) => echoed += bytes.len(),
+                Output::Ended(ended) => panic!("the terminal ended: {ended:?}"),
+            }
+        }
+        echoed
+    };
+    let (sent, echoed) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(input.input(bytes::Bytes::from(vec![b'x'; pasted])), echoed)
+    })
+    .await
+    .expect("the program takes the whole paste");
+    sent.expect("input");
+    assert_eq!(echoed, pasted);
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
