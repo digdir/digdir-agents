@@ -130,21 +130,33 @@ pub(crate) async fn relay(terminal: RemoteTerminal, mut on_output: impl AsyncFnM
     let mut sending: Option<Sending> = None;
     // Written off the runtime's thread, so a terminal that is slow to draw holds up this relay and nothing else.
     let mut stdout = tokio::io::stdout();
+    // Only a Windows console refuses what is not UTF-8.
     #[cfg(windows)]
-    let mut utf8 = utf8::Utf8Output::default();
+    let mut console = std::io::IsTerminal::is_terminal(&std::io::stdout()).then(utf8::Utf8Output::default);
     let mut leaving = false;
     loop {
         tokio::select! {
             piece = output.next() => match piece? {
                 Output::Bytes(bytes) => {
                     #[cfg(windows)]
-                    stdout.write_all(utf8.decode(&bytes).as_bytes()).await?;
+                    if let Some(console) = console.as_mut() {
+                        stdout.write_all(console.decode(&bytes).as_bytes()).await?;
+                    } else {
+                        stdout.write_all(&bytes).await?;
+                    }
                     #[cfg(not(windows))]
                     stdout.write_all(&bytes).await?;
                     stdout.flush().await?;
                     on_output(&bytes).await;
                 }
-                Output::Ended(ended) => return Ok(ended),
+                Output::Ended(ended) => {
+                    #[cfg(windows)]
+                    if let Some(rest) = console.as_mut().and_then(utf8::Utf8Output::finish) {
+                        stdout.write_all(rest.to_string().as_bytes()).await?;
+                        stdout.flush().await?;
+                    }
+                    return Ok(ended);
+                }
             },
             (input, sent) = in_flight(&mut sending) => {
                 sending = None;

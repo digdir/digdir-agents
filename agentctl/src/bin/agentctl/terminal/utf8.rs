@@ -2,7 +2,8 @@
 //!
 //! Rust's standard output refuses bytes that are not UTF-8 when it writes to a Windows console, and the relay would end
 //! with that error the first time a program printed some, such as a binary file. A terminal shows a replacement
-//! character for them instead, and so does this.
+//! character for them instead, and so does this. Output redirected to a file or a pipe takes any bytes, and keeps
+//! them as they are.
 
 /// Turns a program's output into UTF-8, piece by piece.
 #[derive(Default)]
@@ -39,6 +40,11 @@ impl Utf8Output {
             }
         }
     }
+
+    /// What is left once the output ends: a replacement character when it ended inside a character.
+    pub(super) fn finish(&mut self) -> Option<char> {
+        (!std::mem::take(&mut self.pending).is_empty()).then_some(char::REPLACEMENT_CHARACTER)
+    }
 }
 
 #[cfg(test)]
@@ -59,5 +65,13 @@ mod tests {
         let mut output = Utf8Output::default();
         assert_eq!(output.decode(b"a\xffb\xc3(c"), "a\u{fffd}b\u{fffd}(c");
         assert_eq!(output.decode(b"\x1b[0m"), "\x1b[0m");
+    }
+
+    #[test]
+    fn output_that_ends_inside_a_character_shows_a_replacement_character() {
+        let mut output = Utf8Output::default();
+        assert_eq!(output.decode(b"a\xe2"), "a");
+        assert_eq!(output.finish(), Some('\u{fffd}'));
+        assert_eq!(output.finish(), None);
     }
 }
