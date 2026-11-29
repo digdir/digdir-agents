@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod unix;
+#[cfg(any(windows, test))]
+mod utf8;
 #[cfg(windows)]
 mod windows;
 
@@ -128,11 +130,16 @@ pub(crate) async fn relay(terminal: RemoteTerminal, mut on_output: impl AsyncFnM
     let mut sending: Option<Sending> = None;
     // Written off the runtime's thread, so a terminal that is slow to draw holds up this relay and nothing else.
     let mut stdout = tokio::io::stdout();
+    #[cfg(windows)]
+    let mut utf8 = utf8::Utf8Output::default();
     let mut leaving = false;
     loop {
         tokio::select! {
             piece = output.next() => match piece? {
                 Output::Bytes(bytes) => {
+                    #[cfg(windows)]
+                    stdout.write_all(utf8.decode(&bytes).as_bytes()).await?;
+                    #[cfg(not(windows))]
                     stdout.write_all(&bytes).await?;
                     stdout.flush().await?;
                     on_output(&bytes).await;
