@@ -147,8 +147,10 @@ impl AgentPolicyEngine {
         match request.action.as_str() {
             action::NETWORK_CONNECT | action::DNS_QUERY | action::HTTP_REQUEST => {
                 host.map_or(AuthorizationDecision::Deny, |host| {
+                    let through_platform_dns = uses_platform_dns(request);
                     decision(
-                        policy.allowed_hosts.admits(host, uses_platform_dns(request))
+                        policy.allowed_hosts.admits(host, through_platform_dns)
+                            && (through_platform_dns || !reaches_private_network(request))
                             && !policy
                                 .denied_hosts
                                 .iter()
@@ -268,11 +270,12 @@ impl AgentPolicyEngine {
     }
 }
 
-/// Destination socket address reported by the Network Backend, when present.
+/// Where the request goes, as the Network Backend reports it: the address it dials, or the
+/// resolver of the sandbox's own that a DNS query is sent to.
 fn destination_address(request: &AuthorizationRequest) -> Option<std::net::SocketAddr> {
-    request
-        .context
-        .get(context::NETWORK_DESTINATION_ADDRESS)
+    [context::NETWORK_DESTINATION_ADDRESS, context::DNS_RESOLVER]
+        .into_iter()
+        .find_map(|attribute| request.context.get(attribute))
         .and_then(|value| value.as_str())
         .and_then(|value| value.parse().ok())
 }
@@ -290,11 +293,12 @@ fn authority_port(request: &AuthorizationRequest) -> Option<u16> {
 /// Address ranges that can carry the Network Backend's gateway, plus ranges
 /// that never name a legitimate upstream from inside a sandbox.
 const fn is_host_reserved(address: std::net::IpAddr) -> bool {
-    match address {
+    match reached(address) {
         std::net::IpAddr::V4(v4) => {
             v4.is_loopback()
                 || v4.is_link_local()
-                || v4.is_unspecified()
+                // 0.0.0.0/8, where 0.0.0.0 reaches the host itself.
+                || v4.octets()[0] == 0
                 // CGNAT 100.64.0.0/10 carries the per-sandbox gateway.
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
         }
@@ -309,11 +313,55 @@ const fn is_host_reserved(address: std::net::IpAddr) -> bool {
     }
 }
 
+/// Address ranges of private networks, such as an office network, a home router's or a VPN's. The
+/// host's own addresses on those networks are in them too.
+const fn is_private(address: std::net::IpAddr) -> bool {
+    match reached(address) {
+        // 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16.
+        std::net::IpAddr::V4(v4) => v4.is_private(),
+        // Site-local fec0::/10, deprecated but still routed on some networks. The other local IPv6
+        // ranges are host-reserved, and the runtime refuses global ones.
+        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfec0,
+    }
+}
+
+/// The address a connection to `address` leads to. An IPv6 address that carries an IPv4 one counts
+/// as that IPv4 address: the host reaches `::ffff:127.0.0.1` over IPv4, NAT64 translates its
+/// well-known prefix, `64:ff9b::/96`, and the deprecated compatible form, `::127.0.0.1`, tunnels
+/// to it.
+const fn reached(address: std::net::IpAddr) -> std::net::IpAddr {
+    let std::net::IpAddr::V6(v6) = address else {
+        return address;
+    };
+    let carries_ipv4 = match v6.segments() {
+        [0, 0, 0, 0, 0, 0xffff, _, _] | [0x64, 0xff9b, 0, 0, 0, 0, _, _] => true,
+        // `::` and `::1` are IPv6's own.
+        [0, 0, 0, 0, 0, 0, high, low] => high != 0 || low > 1,
+        _ => false,
+    };
+    let [.., a, b, c, d] = v6.octets();
+    if carries_ipv4 {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+    } else {
+        address
+    }
+}
+
+/// Whether `request` goes to an address on a network the host is part of, rather than on the
+/// internet, or to one the policy cannot read. Such an address is reached only by a name the
+/// platform's DNS gave it for, whatever the agent allows, since the sandbox names the host it
+/// connects to itself. Otherwise it could reach any machine on the host's networks, and services
+/// the host listens on there.
+fn reaches_private_network(request: &AuthorizationRequest) -> bool {
+    destination_address(request).is_none_or(|address| is_host_reserved(address.ip()) || is_private(address.ip()))
+}
+
 /// Whether `request` keeps to the names the platform's DNS gave the sandbox, as an agent that
-/// reaches only some hosts must. The sandbox names the host it connects to itself, such as in its
-/// TLS SNI or HTTP `Host`, so a connection counts only where that DNS resolved the name to the
-/// address it dials. Answers from a resolver the sandbox picks would count as well, so a DNS query
-/// to one is refused. An HTTP request goes over a connection already decided.
+/// reaches only some hosts must, and any agent at a private address. The sandbox names the host it
+/// connects to itself, such as in its TLS SNI or HTTP `Host`, so a connection counts only where
+/// that DNS resolved the name to the address it dials. Answers from a resolver the sandbox picks
+/// would count as well, so a DNS query to one does not. An HTTP request goes over a connection
+/// already decided.
 fn uses_platform_dns(request: &AuthorizationRequest) -> bool {
     match request.action.as_str() {
         action::NETWORK_CONNECT => request
