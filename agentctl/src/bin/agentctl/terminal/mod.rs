@@ -122,7 +122,7 @@ pub(crate) async fn relay(terminal: RemoteTerminal, mut on_output: impl AsyncFnM
     let mut local = Input::open()?;
     // Dropped after raw mode, whose last sequences it still interprets.
     #[cfg(windows)]
-    let _output_mode = windows::OutputMode::enable();
+    let output_mode = windows::OutputMode::enable();
     let _raw = RawMode::enable()?;
     let (input, mut output) = terminal.split();
     // The input, while nothing is on its way to agentd.
@@ -130,9 +130,8 @@ pub(crate) async fn relay(terminal: RemoteTerminal, mut on_output: impl AsyncFnM
     let mut sending: Option<Sending> = None;
     // Written off the runtime's thread, so a terminal that is slow to draw holds up this relay and nothing else.
     let mut stdout = tokio::io::stdout();
-    // Only a Windows console refuses what is not UTF-8.
     #[cfg(windows)]
-    let mut console = std::io::IsTerminal::is_terminal(&std::io::stdout()).then(utf8::Utf8Output::default);
+    let mut console = output_mode.is_console().then(utf8::Utf8Output::default);
     let mut leaving = false;
     loop {
         tokio::select! {
