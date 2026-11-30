@@ -17,6 +17,8 @@ use super::Local;
 /// crossterm's raw mode changes only the console's input, and a console that does not interpret them shows them as
 /// text instead.
 pub(super) struct OutputMode {
+    /// Whether the output is a console, which has a mode at all.
+    console: bool,
     /// The mode to put back, when this changed it.
     restore: Option<u32>,
 }
@@ -37,12 +39,18 @@ impl OutputMode {
             let output = GetStdHandle(STD_OUTPUT_HANDLE);
             let mut mode = 0;
             // Output that is not a console has no mode to change.
-            let restore = (GetConsoleMode(output, &raw mut mode) != 0
-                && mode & INTERPRETING != INTERPRETING
-                && SetConsoleMode(output, mode | INTERPRETING) != 0)
-                .then_some(mode);
-            Self { restore }
+            let console = GetConsoleMode(output, &raw mut mode) != 0;
+            let restore =
+                (console && mode & INTERPRETING != INTERPRETING && SetConsoleMode(output, mode | INTERPRETING) != 0)
+                    .then_some(mode);
+            Self { console, restore }
         }
+    }
+
+    /// Whether the output is a console, as Rust's standard output decides when it refuses what is not UTF-8. A file, a
+    /// pipe, and the pipe an MSYS or Cygwin terminal reads from all take any bytes.
+    pub(super) const fn is_console(&self) -> bool {
+        self.console
     }
 }
 
