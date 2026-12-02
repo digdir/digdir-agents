@@ -33,6 +33,9 @@ pub const CONTROL_HEADER: &str = "x-agent-gui-control";
 pub const CONTROL_HANDOFF_PATH: &str = "/api/v1/control/handoff";
 /// Where the GUI is asked to stop.
 pub const CONTROL_STOP_PATH: &str = "/api/v1/control/stop";
+/// The code in the GUI's answer, a 422 as `{"error": …, "code": …}`, when it refuses to stop, so that a refusal is told
+/// from whatever else answers on the port.
+pub const STOP_REFUSED: &str = "stopRefused";
 
 /// How long [`stop`] waits for a GUI to exit.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -90,18 +93,19 @@ impl Record {
             .send()
             .await
             .map_err(|_| Unanswered::NoGui)?;
-        // The GUI says why in a 422. Anything else that is not a success is not the GUI that holds the home, such as a
-        // GUI with another token.
+        // The GUI refuses with a 422 that carries its reason and its code. Anything else that is not a success is not
+        // the GUI that holds the home, such as a GUI with another token, or another program that has the port the
+        // record still names while a new GUI starts.
         if response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             #[derive(Deserialize)]
             struct Refusal {
                 error: String,
+                code: Option<String>,
             }
-            let reason = response
-                .json::<Refusal>()
-                .await
-                .map_or_else(|_| "agent-gui gave no reason".to_owned(), |refusal| refusal.error);
-            return Err(Unanswered::Refused(reason));
+            return Err(match response.json::<Refusal>().await {
+                Ok(refusal) if refusal.code.as_deref() == Some(STOP_REFUSED) => Unanswered::Refused(refusal.error),
+                _ => Unanswered::NoGui,
+            });
         }
         response.error_for_status().map_err(|_| Unanswered::NoGui)
     }
@@ -493,7 +497,7 @@ mod tests {
                  \x20           try:\n\
                  \x20               open(sys.argv[7], 'w').close()\n\
                  \x20           except OSError as error:\n\
-                 \x20               body = json.dumps({'error': str(error)}).encode()\n\
+                 \x20               body = json.dumps({'error': str(error), 'code': 'stopRefused'}).encode()\n\
                  \x20               self.send_response(422)\n\
                  \x20               self.send_header('Content-Type', 'application/json')\n\
                  \x20               self.end_headers()\n\
@@ -642,6 +646,53 @@ mod tests {
         assert!(error.to_string().contains("agent-gui would not stop: "), "{error}");
         assert!(!asked.exists(), "the GUI did not agree");
         assert!(gui.try_wait().expect("the stand-in").is_none(), "it still runs");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn another_program_answering_on_the_port_is_no_refusal() {
+        use std::io::BufRead as _;
+
+        let (_directory, home) = home();
+        home.prepare().expect("home");
+        // Holds the home as a starting GUI does, while the record still names a port that another program answers on,
+        // with a 422 of its own.
+        let mut other = StandIn(
+            std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    "import fcntl, http.server, sys\n\
+                     lock = open(sys.argv[1], 'a')\n\
+                     fcntl.flock(lock, fcntl.LOCK_EX)\n\
+                     class Handler(http.server.BaseHTTPRequestHandler):\n\
+                     \x20   def do_POST(self):\n\
+                     \x20       self.send_response(422)\n\
+                     \x20       self.send_header('Content-Type', 'application/json')\n\
+                     \x20       self.end_headers()\n\
+                     \x20       self.wfile.write(b'{\"error\": \"not here\"}')\n\
+                     \x20   def log_message(self, *arguments):\n\
+                     \x20       pass\n\
+                     server = http.server.HTTPServer(('127.0.0.1', 0), Handler)\n\
+                     print(server.server_address[1], flush=True)\n\
+                     server.serve_forever()",
+                ])
+                .arg(home.path().join("gui.lock"))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("another program"),
+        );
+        let mut line = String::new();
+        std::io::BufReader::new(other.stdout.take().expect("output"))
+            .read_line(&mut line)
+            .expect("its port");
+        publish(&home, line.trim().parse().expect("a port"), "a token");
+
+        let error = stop_within(&home, Duration::from_secs(1))
+            .await
+            .expect_err("nothing stopped");
+
+        assert!(error.to_string().contains("did not stop"), "it kept looking: {error}");
     }
 
     #[test]
