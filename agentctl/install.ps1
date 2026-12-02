@@ -41,7 +41,7 @@ if ($InstallMode -eq "managed" -and (Test-Path $JournalPath -PathType Leaf)) {
     $Journal = Get-Content $JournalPath -Raw | ConvertFrom-Json
     if ($Journal.phase -ne "complete") {
         Invoke-Completion $Journal
-        Write-Host "Installed agentctl and agentd to $BinDirectory"
+        Write-Host "Installed agentctl to $BinDirectory"
         exit 0
     }
 }
@@ -96,9 +96,47 @@ try {
         }
         if ($InstallMode -eq "standalone") {
             New-Item -ItemType Directory -Force -Path $BinDirectory | Out-Null
-            Copy-Item -Force (Join-Path $SourceRelease "agentctl.exe") (Join-Path $BinDirectory "agentctl.exe")
-            Copy-Item -Force (Join-Path $SourceRelease "agentd.exe") (Join-Path $BinDirectory "agentd.exe")
-            Write-Host "Installed standalone agentctl and agentd to $BinDirectory"
+            foreach ($Required in @("agentctl.exe", "agentd.exe")) {
+                if (-not (Test-Path (Join-Path $SourceRelease $Required) -PathType Leaf)) {
+                    throw "The agentctl archive has no $Required"
+                }
+            }
+            $Binaries = @("agentctl.exe", "agentd.exe")
+            # The GUI's archive is beside the release's, named agent-gui- in place of agent-, and a release from before
+            # the GUI has none. A managed install gets the GUI from the release's own updater instead.
+            $GuiArchive = if ($Archive.StartsWith("agent-")) { "agent-gui-" + $Archive.Substring("agent-".Length) } else { "agent-gui-$Archive" }
+            $GuiPath = Join-Path $Temporary $GuiArchive
+            if ($LocalArchive) {
+                $GuiSource = Join-Path (Split-Path $LocalArchive -Parent) $GuiArchive
+                if (Test-Path $GuiSource -PathType Leaf) {
+                    Copy-Item $GuiSource $GuiPath
+                    Copy-Item "$GuiSource.sha256" "$GuiPath.sha256"
+                }
+            } else {
+                try {
+                    Invoke-WebRequest "$Base/$GuiArchive" -OutFile $GuiPath
+                    Invoke-WebRequest "$Base/$GuiArchive.sha256" -OutFile "$GuiPath.sha256"
+                } catch {
+                    if (Test-Path $GuiPath) { Remove-Item -Force $GuiPath }
+                }
+            }
+            if (Test-Path $GuiPath -PathType Leaf) {
+                $Expected = (Get-Content "$GuiPath.sha256" -Raw).Split(' ')[0].Trim().ToLowerInvariant()
+                $Actual = (Get-FileHash $GuiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($Actual -ne $Expected) { throw "Agent GUI archive checksum mismatch" }
+                Push-Location $SourceRelease
+                try {
+                    tar -xzf "../$GuiArchive" agent-gui.exe
+                    if ($LASTEXITCODE -ne 0) { throw "Failed to extract the agent-gui archive" }
+                } finally {
+                    Pop-Location
+                }
+                $Binaries += "agent-gui.exe"
+            }
+            foreach ($Binary in $Binaries) {
+                Copy-Item -Force (Join-Path $SourceRelease $Binary) (Join-Path $BinDirectory $Binary)
+            }
+            Write-Host "Installed standalone $($Binaries -join ', ') to $BinDirectory"
             exit 0
         }
         & (Join-Path $SourceRelease "agentctl.exe") --home $AgentHome self __publish-release `
@@ -127,4 +165,4 @@ $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (($UserPath -split ';') -notcontains $BinDirectory) {
     [Environment]::SetEnvironmentVariable("Path", (($UserPath.TrimEnd(';') + ';' + $BinDirectory).TrimStart(';')), "User")
 }
-Write-Host "Installed agentctl and agentd to $BinDirectory"
+Write-Host "Installed agentctl to $BinDirectory"

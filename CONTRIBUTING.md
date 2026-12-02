@@ -56,8 +56,8 @@ Follow the [documentation guidelines](docs/documentation.md).
 
 ## Changelog and releases
 
-[agentctl/CHANGELOG.md](agentctl/CHANGELOG.md) is the release notes for the agent platform, released as `agentctl`
-and `agentd` under the `agentctl/v*` tag. `make changelog-validate` checks it.
+[agentctl/CHANGELOG.md](agentctl/CHANGELOG.md) is the release notes for the agent platform, released as `agentctl`,
+`agentd` and `agent-gui` under the `agentctl/v*` tag. `make changelog-validate` checks it.
 
 To release:
 

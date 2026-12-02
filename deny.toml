@@ -39,6 +39,12 @@ ignore = [
   # compiler. rust-toolchain.toml pins a stable one. The fixed 5.1 needs ed25519-dalek 3, which the ssh-key agentctl
   # uses does not take yet. Moving ssh-key to a release on ed25519-dalek 3 removes this entry.
   { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend is only built on nightly; the pinned toolchain is stable" },
+  # zbus_names, zvariant and zvariant_derive are no longer published as crates of their own, since zbus 6 took them in.
+  # agent-gui's Linux tray reaches them through ksni 0.3.8, which tray-icon depends on and which is still on zbus 5; the
+  # advisories report no vulnerability. ksni moving to zbus 6 removes these entries.
+  { id = "RUSTSEC-2026-0370", reason = "unmaintained zvariant, merged into zbus 6, used by agent-gui's Linux tray through ksni; no known vulnerability or safe upgrade" },
+  { id = "RUSTSEC-2026-0371", reason = "unmaintained zbus_names, merged into zbus 6, used by agent-gui's Linux tray through ksni; no known vulnerability or safe upgrade" },
+  { id = "RUSTSEC-2026-0372", reason = "unmaintained zvariant_derive, merged into zbus 6, used by agent-gui's Linux tray through ksni; no known vulnerability or safe upgrade" },
 ]
 
 [sources]
