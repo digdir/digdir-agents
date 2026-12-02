@@ -161,6 +161,10 @@ fn write(path: &Path, record: &Record) -> Result<(), Error> {
     Ok(())
 }
 
+/// The file that says an update stopped the home's GUI, from the moment the GUI agrees until [`take_restart`]. It
+/// outlives an update that is interrupted, so the run that completes it starts the GUI again.
+const RESTART: &str = "gui.restart";
+
 /// The home's GUI lock, which an update holds from before it switches releases until it ends, so that no GUI starts
 /// meanwhile from the release it replaces.
 #[derive(Debug)]
@@ -207,7 +211,8 @@ pub fn claim(home: &ControlPlaneHome) -> Result<Claim, Error> {
     Ok(Claim::Claimed(instance))
 }
 
-/// Stops the GUI that serves `home`, if one does, and holds the home's GUI lock until the result is dropped.
+/// Stops the GUI that serves `home`, if one does, and holds the home's GUI lock until the result is dropped. A GUI it
+/// stops is remembered for [`take_restart`].
 ///
 /// # Errors
 ///
@@ -248,10 +253,18 @@ async fn stop_within(home: &ControlPlaneHome, timeout: Duration) -> Result<Held,
             && acknowledged.as_ref() != Some(&control)
             && record.request(CONTROL_STOP_PATH).await.is_ok()
         {
+            std::fs::write(home.path().join(RESTART), [])?;
             acknowledged = Some(control);
         }
         tokio::time::sleep(STOP_POLL).await;
     }
+}
+
+/// Whether an update stopped the home's GUI and it has not been started again, which this forgets. An update that
+/// resumes after an interruption finds what the interrupted run stopped.
+#[must_use]
+pub fn take_restart(home: &ControlPlaneHome) -> bool {
+    std::fs::remove_file(home.path().join(RESTART)).is_ok()
 }
 
 fn lock_file(home: &ControlPlaneHome) -> Result<File, Error> {
@@ -358,6 +371,7 @@ mod tests {
         let (_directory, home) = home();
         let held = stop(&home).await.expect("stop");
         assert!(!held.stopped);
+        assert!(!take_restart(&home), "nothing to start again");
         let Claim::Running(record) = claim(&home).expect("claim") else {
             panic!("no GUI starts while the update holds the home");
         };
@@ -369,17 +383,46 @@ mod tests {
         claim_once_free(&home);
     }
 
+    /// A stand-in for a GUI, which is killed when the test ends, however it ends.
+    #[cfg(unix)]
+    struct StandIn(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    impl std::ops::Deref for StandIn {
+        type Target = std::process::Child;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl std::ops::DerefMut for StandIn {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
     /// A process that holds the home as a GUI does. Asked to stop with `exits`, it does. Asked with `stays`, as the GUI
     /// that held the home before it would be, it agrees and keeps running. Either way it creates `asked`.
     #[cfg(unix)]
-    fn gui(home: &ControlPlaneHome, exits: &str, stays: &str, asked: &Path) -> (std::process::Child, u16) {
+    fn gui(home: &ControlPlaneHome, exits: &str, stays: &str, asked: &Path) -> (StandIn, u16) {
         use std::io::BufRead as _;
 
-        let mut child = std::process::Command::new("python3")
-            .args([
-                "-I",
-                "-c",
-                "import fcntl, http.server, os, sys\n\
+        let mut child = StandIn(
+            std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    "import fcntl, http.server, os, sys\n\
                  lock = open(sys.argv[1], 'a')\n\
                  fcntl.flock(lock, fcntl.LOCK_EX)\n\
                  class Handler(http.server.BaseHTTPRequestHandler):\n\
@@ -398,16 +441,17 @@ mod tests {
                  server = http.server.HTTPServer(('127.0.0.1', 0), Handler)\n\
                  print(server.server_address[1], flush=True)\n\
                  server.serve_forever()",
-            ])
-            .arg(home.path().join("gui.lock"))
-            .arg(exits)
-            .arg(CONTROL_STOP_PATH)
-            .arg(CONTROL_HEADER)
-            .arg(stays)
-            .arg(asked)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("a process standing in for the GUI");
+                ])
+                .arg(home.path().join("gui.lock"))
+                .arg(exits)
+                .arg(CONTROL_STOP_PATH)
+                .arg(CONTROL_HEADER)
+                .arg(stays)
+                .arg(asked)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("a process standing in for the GUI"),
+        );
         let mut line = String::new();
         std::io::BufReader::new(child.stdout.take().expect("output"))
             .read_line(&mut line)
@@ -418,7 +462,7 @@ mod tests {
 
     /// A GUI that holds the home and exits when asked with `control`.
     #[cfg(unix)]
-    fn running_gui(home: &ControlPlaneHome, control: &str) -> (std::process::Child, u16) {
+    fn running_gui(home: &ControlPlaneHome, control: &str) -> (StandIn, u16) {
         gui(home, control, control, &home.path().join("asked"))
     }
 
@@ -463,9 +507,6 @@ mod tests {
 
         let held = stopping.await.expect("stop ran");
         let exited = gui.try_wait().expect("the stand-in");
-        if exited.is_none() {
-            gui.kill().expect("stop the stand-in");
-        }
         assert!(held.expect("the update holds the home").stopped);
         assert!(
             exited.is_some_and(|status| status.success()),
@@ -499,6 +540,12 @@ mod tests {
             }
         );
         drop(held);
+        // As an update that was interrupted once it had stopped the GUI finds when it resumes.
+        assert!(
+            take_restart(&home),
+            "the stopped GUI is remembered beyond the update's lock"
+        );
+        assert!(!take_restart(&home), "and started again once");
         claim_once_free(&home);
     }
 
@@ -518,8 +565,6 @@ mod tests {
         assert!(stop_within(&home, Duration::from_secs(1)).await.is_err());
 
         assert!(gui.try_wait().expect("the stand-in").is_none(), "it still runs");
-        gui.kill().expect("stop the stand-in");
-        gui.wait().expect("the stand-in exited");
     }
 
     #[cfg(unix)]
