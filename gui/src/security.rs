@@ -7,8 +7,9 @@
 //! The page gets the secret by trading a handoff for it, which the GUI puts in the fragment of the URL it opens, since
 //! a browser never sends a fragment to a server. The browser gets that URL on its command line, which other users of
 //! the machine may read, and the browser's own command line can show it for as long as the browser runs. So a handoff
-//! works once, and only for a minute, and the secret itself is never on a command line. `agent::gui::instance` keeps
-//! one handoff in the GUI's record, for another program to open the page with, and the GUI replaces it once it is used.
+//! works once, and only for a minute, and the secret itself is never on a command line. Another program of the same
+//! person, such as a second `agent-gui`, asks the GUI for a handoff with the control token in the GUI's record, which
+//! only that person can read, as `agent::gui::instance` describes. The update stops the GUI the same way.
 //!
 //! The page sends the secret in a header, never a cookie. Browsers keep cookies apart by host and not by port, so any
 //! other server on 127.0.0.1 that the browser visits would receive a cookie. The page keeps the secret in its own
@@ -26,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agent::gui::instance::{CONTROL_HANDOFF_PATH, CONTROL_HEADER, CONTROL_STOP_PATH};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use rand_core::{OsRng, RngCore as _};
 
@@ -38,9 +40,6 @@ pub(crate) const HANDOFF_PATH: &str = "/api/v1/handoff";
 /// How long a handoff the GUI opens the browser with works for. The browser takes it within seconds.
 const HANDOFF_LIFETIME: Duration = Duration::from_mins(1);
 
-/// Records the handoff that replaces one another program used, so the next one can open the page.
-pub(crate) type RecordHandoff = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-
 /// What the server checks every request against.
 pub(crate) struct Guard {
     secret: String,
@@ -48,9 +47,8 @@ pub(crate) struct Guard {
     origins: Vec<String>,
     tickets: Mutex<HashMap<String, Ticket>>,
     handoffs: Mutex<HashMap<String, Instant>>,
-    /// The handoff in the GUI's record, which works until it is used.
-    standing: Mutex<String>,
-    record_handoff: RecordHandoff,
+    /// The token in the GUI's record, which another program sends to the control paths.
+    control: String,
 }
 
 impl std::fmt::Debug for Guard {
@@ -98,27 +96,20 @@ impl Refusal {
 }
 
 impl Guard {
-    /// A guard with a new secret for a server on `port`, which records its first handoff with `record_handoff`.
-    /// `dev_origin` is also trusted, for a development server that proxies the API.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the first handoff could not be recorded.
-    pub(crate) fn new(port: u16, dev_origin: Option<&str>, record_handoff: RecordHandoff) -> Result<Self, String> {
+    /// A guard with a new secret for a server on `port`, which accepts `control` from another program on the control
+    /// paths. `dev_origin` is also trusted, for a development server that proxies the API.
+    pub(crate) fn new(port: u16, dev_origin: Option<&str>, control: String) -> Self {
         let hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
         let mut origins: Vec<String> = hosts.iter().map(|host| format!("http://{host}")).collect();
         origins.extend(dev_origin.map(|origin| origin.trim_end_matches('/').to_owned()));
-        let standing = secret();
-        record_handoff(&standing)?;
-        Ok(Self {
+        Self {
             secret: secret(),
             hosts,
             origins,
             tickets: Mutex::default(),
             handoffs: Mutex::default(),
-            standing: Mutex::new(standing),
-            record_handoff,
-        })
+            control,
+        }
     }
 
     /// A handoff that opens the page once, within [`HANDOFF_LIFETIME`].
@@ -131,37 +122,14 @@ impl Guard {
         handoff
     }
 
-    /// The handoff in the GUI's record, for a development server's address.
-    pub(crate) fn standing(&self) -> String {
-        self.standing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// The secret, for a page that brings a handoff this guard made that has not been used or expired. The recorded
-    /// handoff is replaced once used.
+    /// The secret, for a page that brings a handoff this guard made that has not been used or expired.
     pub(crate) fn redeem_handoff(&self, handoff: &str) -> Option<&str> {
-        let minted = self
+        let expires = self
             .handoffs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(handoff);
-        if let Some(expires) = minted {
-            return (expires > Instant::now()).then_some(self.secret.as_str());
-        }
-        let next = {
-            let mut standing = self.standing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !same(handoff, &standing) {
-                return None;
-            }
-            *standing = secret();
-            standing.clone()
-        };
-        if let Err(error) = (self.record_handoff)(&next) {
-            eprintln!("agent-gui: another program can't open agentctl until it restarts: {error}");
-        }
-        Some(self.secret.as_str())
+            .remove(handoff)?;
+        (expires > Instant::now()).then_some(self.secret.as_str())
     }
 
     /// The secret the page sends.
@@ -197,6 +165,9 @@ impl Guard {
         if !header("host").is_some_and(|host| self.hosts.iter().any(|allowed| allowed == host)) {
             return Err(Refusal::Forbidden("unexpected Host"));
         }
+        if path == CONTROL_HANDOFF_PATH || path == CONTROL_STOP_PATH {
+            return self.check_control(method, headers);
+        }
         let api = path.starts_with("/api/");
         match header("sec-fetch-site") {
             Some("cross-site") => return Err(Refusal::Forbidden("cross-site request")),
@@ -214,6 +185,22 @@ impl Guard {
         // their handlers redeem.
         let redeems = (upgrade && path == TERMINAL_PATH) || (*method == Method::POST && path == HANDOFF_PATH);
         if api && !redeems && !self.has_secret(headers) {
+            return Err(Refusal::Unauthorized);
+        }
+        Ok(())
+    }
+
+    /// Checks a request from another program to a control path. A browser sends `Origin` or `Sec-Fetch-Site` with a
+    /// request a page makes, and only a program that can read the GUI's record has the token.
+    fn check_control(&self, method: &Method, headers: &HeaderMap) -> Result<(), Refusal> {
+        if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
+            return Err(Refusal::Forbidden("a page cannot use the control paths"));
+        }
+        if *method != Method::POST {
+            return Err(Refusal::Forbidden("the control paths take POST"));
+        }
+        let given = headers.get(CONTROL_HEADER).and_then(|value| value.to_str().ok());
+        if !given.is_some_and(|given| same(given, &self.control)) {
             return Err(Refusal::Unauthorized);
         }
         Ok(())
@@ -282,7 +269,7 @@ mod tests {
     const PORT: u16 = 4321;
 
     fn guard() -> Guard {
-        Guard::new(PORT, Some("http://localhost:5173/"), Box::new(|_| Ok(()))).expect("guard")
+        Guard::new(PORT, Some("http://localhost:5173/"), "token".into())
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -451,32 +438,37 @@ mod tests {
     }
 
     #[test]
-    fn the_recorded_handoff_is_replaced_once_used() {
-        let recorded = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let keep = std::sync::Arc::clone(&recorded);
-        let guard = Guard::new(
-            PORT,
-            None,
-            Box::new(move |handoff| {
-                keep.lock().expect("record").push(handoff.to_owned());
-                Ok(())
-            }),
-        )
-        .expect("guard");
-        let first = recorded.lock().expect("record")[0].clone();
-        assert_eq!(guard.standing(), first);
-
-        assert_eq!(guard.redeem_handoff(&first), Some(guard.secret()));
-
-        let next = recorded
-            .lock()
-            .expect("record")
-            .last()
-            .cloned()
-            .expect("the next handoff");
-        assert_ne!(next, first);
-        assert_eq!(guard.redeem_handoff(&first), None, "the used one opens nothing");
-        assert_eq!(guard.redeem_handoff(&next), Some(guard.secret()));
+    fn only_a_program_with_the_token_reaches_the_control_paths() {
+        let guard = guard();
+        for path in [CONTROL_HANDOFF_PATH, CONTROL_STOP_PATH] {
+            let program = headers(&[("host", "127.0.0.1:4321"), (CONTROL_HEADER, "token")]);
+            assert_eq!(guard.check(&Method::POST, path, &program), Ok(()), "{path}");
+            let wrong = headers(&[("host", "127.0.0.1:4321"), (CONTROL_HEADER, "another")]);
+            assert_eq!(
+                guard.check(&Method::POST, path, &wrong),
+                Err(Refusal::Unauthorized),
+                "{path}"
+            );
+            let none = headers(&[("host", "127.0.0.1:4321")]);
+            assert_eq!(
+                guard.check(&Method::POST, path, &none),
+                Err(Refusal::Unauthorized),
+                "{path}"
+            );
+            // Even with the token, as a page that somehow had it would send it, and even with the page's secret.
+            for browser in [("origin", "http://127.0.0.1:4321"), ("sec-fetch-site", "same-origin")] {
+                let page = headers(&[
+                    ("host", "127.0.0.1:4321"),
+                    (CONTROL_HEADER, "token"),
+                    ("authorization", &bearer(&guard)),
+                    browser,
+                ]);
+                assert!(guard.check(&Method::POST, path, &page).is_err(), "{path} {browser:?}");
+            }
+            let rebound = headers(&[("host", "evil.example:4321"), (CONTROL_HEADER, "token")]);
+            assert!(guard.check(&Method::POST, path, &rebound).is_err(), "{path}");
+            assert!(guard.check(&Method::GET, path, &program).is_err(), "{path}");
+        }
     }
 
     #[test]
