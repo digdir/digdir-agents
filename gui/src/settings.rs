@@ -132,15 +132,6 @@ impl Settings {
         Ok(())
     }
 
-    /// Registers this program again while starting at login is on, since an update moves the path it runs from.
-    pub(crate) fn refresh_start_at_login(&self) {
-        if self.starts_at_login()
-            && let Err(error) = self.set_start_at_login(true)
-        {
-            eprintln!("agent-gui: could not keep starting at login: {error}");
-        }
-    }
-
     /// Starts `agentctl self update` in a process of its own. It stops this GUI and starts the new one, so it must
     /// outlive this process. Its output goes to `gui-update.log` in the home, and a failure shows on the page.
     pub(crate) fn update(self: &std::sync::Arc<Self>) -> Result<(), String> {

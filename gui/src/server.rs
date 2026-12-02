@@ -5,7 +5,10 @@ use std::{convert::Infallible, sync::Arc};
 use agent::{
     Harness,
     control_api::Ended,
-    gui::{AgentAction, CoreHandle, OpenError, TerminalHandle, TerminalInput, TerminalOutput},
+    gui::{
+        AgentAction, CoreHandle, OpenError, TerminalHandle, TerminalInput, TerminalOutput,
+        instance::{CONTROL_HANDOFF_PATH, CONTROL_STOP_PATH},
+    },
 };
 use axum::{
     Json, Router,
@@ -33,6 +36,9 @@ use crate::{
     view::{State, ViewKind},
 };
 
+/// How long a GUI asked to stop waits for its answer to go out before it exits.
+const STOP_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// What every handler shares.
 #[derive(Clone, Debug)]
 pub(crate) struct App {
@@ -58,6 +64,8 @@ pub(crate) fn router(app: App) -> Router {
     let session = "/api/v1/agents/{agent}/sessions/{session}";
     Router::new()
         .route(HANDOFF_PATH, post(handoff))
+        .route(CONTROL_HANDOFF_PATH, post(control_handoff))
+        .route(CONTROL_STOP_PATH, post(control_stop))
         .route("/api/v1/events", get(events))
         .route(agent, delete(delete_agent))
         .route(&format!("{agent}/start"), post(start))
@@ -282,6 +290,20 @@ async fn handoff(Extract(app): Extract<App>, Json(body): Json<Handoff>) -> Respo
     )
 }
 
+/// A handoff for another program of the same person, such as a second `agent-gui`, to open the page with.
+async fn control_handoff(Extract(app): Extract<App>) -> Response {
+    Json(serde_json::json!({ "handoff": app.guard.handoff() })).into_response()
+}
+
+/// Stops this GUI, for an update. The answer goes out first, and the process ends, which lets go of the home.
+async fn control_stop() -> Response {
+    tokio::spawn(async {
+        tokio::time::sleep(STOP_DELAY).await;
+        std::process::exit(0);
+    });
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// A ticket for the page to open the session's terminal with, since a browser cannot send the secret's header on a
 /// WebSocket.
 async fn ticket(Extract(app): Extract<App>, Path((agent, session)): Path<(String, String)>) -> Response {
@@ -391,6 +413,7 @@ fn ended(reason: &Ended) -> Message {
 mod tests {
     #![allow(clippy::expect_used)]
 
+    use agent::gui::instance::CONTROL_HEADER;
     use axum::{
         body::Body,
         http::{Method, Request as HttpRequest},
@@ -416,7 +439,7 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("home");
         let home = agent::local::home::ControlPlaneHome::resolve(Some(directory.path())).expect("home");
         let core = agent::gui::start(agent::gui::Options::in_directory(directory.path(), home.clone())).expect("core");
-        let guard = Arc::new(Guard::new(PORT, None, Box::new(|_| Ok(()))).expect("guard"));
+        let guard = Arc::new(Guard::new(PORT, None, "token".into()));
         let secret = guard.secret().to_owned();
         let (_, states) = watch::channel(State::Connecting);
         let app = App {
@@ -554,6 +577,42 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&body(response).await).expect("JSON");
         assert_eq!(body["secret"].as_str(), Some(server.secret.as_str()));
         assert_eq!(redeem(&handoff).await.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn another_program_with_the_token_gets_a_handoff_and_a_page_does_not() {
+        let server = server();
+        let program = send(
+            &server,
+            Method::POST,
+            CONTROL_HANDOFF_PATH,
+            &[(CONTROL_HEADER, "token")],
+        )
+        .await;
+        assert_eq!(program.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body(program).await).expect("JSON");
+        let handoff = body["handoff"].as_str().expect("a handoff");
+        assert_eq!(server.guard.redeem_handoff(handoff), Some(server.secret.as_str()));
+
+        let page = send(
+            &server,
+            Method::POST,
+            CONTROL_HANDOFF_PATH,
+            &[
+                (CONTROL_HEADER, "token"),
+                ("origin", OTHER_PAGE),
+                ("sec-fetch-site", "same-site"),
+            ],
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::FORBIDDEN);
+        assert!(!shares(&page));
+        let without = send(&server, Method::POST, CONTROL_STOP_PATH, &[]).await;
+        assert_eq!(
+            without.status(),
+            StatusCode::UNAUTHORIZED,
+            "nothing stops it without the token"
+        );
     }
 
     #[tokio::test]

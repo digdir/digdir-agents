@@ -58,6 +58,9 @@ export function App() {
   const [screen, setScreen] = useState<Screen>(() => parse(location.hash));
   /// Whether the page has the secret, or why it could not get it.
   const [signedIn, setSignedIn] = useState<boolean | string>(() => secret() !== null);
+  /// Counts the handoffs the page took, so that following the state starts again with each new secret, as when a tab
+  /// left open across a GUI restart is opened again.
+  const [signIns, setSignIns] = useState(0);
   /// What the tray opened the page for, until the Agents screen has asked it.
   const [opening, setOpening] = useState<Opening | null>(null);
   const [state, setState] = useState<State>({ state: "connecting" });
@@ -72,6 +75,7 @@ export function App() {
         (opened) => {
           if (opened !== null) {
             setSignedIn(true);
+            setSignIns((count) => count + 1);
             setOpening(opened.agent === null && opened.failed === null ? null : opened);
           }
           setScreen(parse(location.hash));
@@ -86,6 +90,7 @@ export function App() {
 
   useEffect(() => {
     if (signedIn !== true) return;
+    setLost(null);
     return followState(
       (next) => {
         setLost(null);
@@ -93,7 +98,7 @@ export function App() {
       },
       (reason) => setLost(reason ?? "agentctl is not answering. Trying again…"),
     );
-  }, [signedIn]);
+  }, [signedIn, signIns]);
 
   useEffect(() => {
     if (signedIn === true) api.settings().then(setSettings, () => undefined);

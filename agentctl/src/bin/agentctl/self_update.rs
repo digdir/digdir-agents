@@ -211,18 +211,19 @@ async fn update(home: &ControlPlaneHome, version: Option<&str>, check: bool) -> 
 
 async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandResult<()> {
     // The GUI talks to the agentd the update stops, and Windows keeps a running program's release from being
-    // replaced, so it is stopped before the update switches releases. Its lock is held until it is started again,
-    // from whichever release is current when the update ends, however it ends, so a GUI started meanwhile does not run
-    // the release being replaced.
+    // replaced, so it is stopped before the update switches releases. The GUI's lock is held until the update ends,
+    // however it ends, whether a GUI ran or not, so a GUI opened meanwhile does not run the release being replaced. A
+    // GUI that was running is then started again from whichever release is current.
     let paths = completion.paths.clone();
     let switched =
         UpdateJournal::read_unfinished(&paths)?.is_some_and(|journal| journal.phase >= UpdatePhase::Activated);
-    let stopped_gui = if switched {
+    let held = if switched {
         None
     } else {
-        agent::gui::instance::stop(home)?
+        Some(agent::gui::instance::stop(home).await?)
     };
-    if stopped_gui.is_some() {
+    let restart = held.as_ref().is_some_and(|held| held.stopped);
+    if restart {
         println!("Stopped agent-gui");
     }
     let outcome = switch_release(completion, home).await;
@@ -233,8 +234,8 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
     {
         eprintln!("Warning: agent-gui may not start at login: {error}");
     }
-    if let Some(stopped) = stopped_gui {
-        drop(stopped);
+    drop(held);
+    if restart {
         match upgrade::current_release(&paths) {
             Ok(Some(current)) => start_gui(&current, home),
             Ok(None) => {}

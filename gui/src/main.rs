@@ -62,15 +62,16 @@ fn run(arguments: &Arguments) -> Result<(), String> {
     let home = ControlPlaneHome::resolve(arguments.home.as_deref()).map_err(|error| error.to_string())?;
     let instance = match instance::claim(&home).map_err(|error| error.to_string())? {
         Claim::Claimed(instance) => instance,
-        // One GUI serves a home. Starting another opens the first one's page.
+        // One GUI serves a home. Starting another opens the first one's page, with a handoff it asks that GUI for.
         Claim::Running(record) => {
             if arguments.background {
                 return Ok(());
             }
-            // A GUI records how to open its page once it listens.
-            let url = record
-                .url()
-                .ok_or("agent-gui is starting. Open agentctl from its icon in a moment")?;
+            let url = block_on(record.page_url()).and_then(|url| url.map_err(|error| error.to_string()))?;
+            if let Some(origin) = &arguments.dev_origin {
+                println!("{}", dev_url(origin, &url));
+                return Ok(());
+            }
             return open_browser(&url);
         }
     };
@@ -88,23 +89,21 @@ fn run(arguments: &Arguments) -> Result<(), String> {
         .local_addr()
         .map_err(|error| format!("no local address: {error}"))?
         .port();
-    // The guard records each handoff another program may open the page with, and holds the claim on the home for as
-    // long as the server runs.
     let guard = Arc::new(Guard::new(
         port,
         arguments.dev_origin.as_deref(),
-        Box::new(move |handoff| instance.record(port, handoff).map_err(|error| error.to_string())),
-    )?);
+        instance.control().to_owned(),
+    ));
+    instance.record(port).map_err(|error| error.to_string())?;
     println!("agentctl is at http://127.0.0.1:{port}/");
     if let Some(origin) = &arguments.dev_origin {
+        let url = instance::page_url(port, &guard.handoff());
         println!(
-            "With the development server: {}/#handoff={}",
-            origin.trim_end_matches('/'),
-            guard.standing()
+            "With the development server, within a minute: {}\nRun agent-gui again for another address.",
+            dev_url(origin, &url)
         );
     }
     let settings = Arc::new(Settings::new(home, agentctl));
-    settings.refresh_start_at_login();
     let states = follow(&runtime, &core);
     let app = server::App {
         core: core.clone(),
@@ -119,6 +118,8 @@ fn run(arguments: &Arguments) -> Result<(), String> {
     {
         eprintln!("agent-gui: {error}. Open agentctl from its icon in the menu bar or the tray");
     }
+    // The claim on the home lasts as long as the process, which the tray ends.
+    let _claim = instance;
     let tray = tray::Tray {
         port,
         guard,
@@ -162,16 +163,26 @@ async fn listen(port: Option<u16>, previous: Option<u16>) -> Result<tokio::net::
         .map_err(|error| format!("cannot listen on 127.0.0.1: {error}"))
 }
 
-/// Opens `url` in the default browser, from a runtime of its own, since the server's may not exist yet.
+/// Opens `url` in the default browser.
 fn open_browser(url: &str) -> Result<(), String> {
+    block_on(agent::launch::open_url(url))?
+        .map(drop)
+        .map_err(|error| format!("could not open the browser: {error}"))
+}
+
+/// Runs `future` on a runtime of its own, since the server's may not exist yet.
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> Result<T, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| format!("cannot open the browser: {error}"))?;
-    runtime
-        .block_on(agent::launch::open_url(url))
-        .map(drop)
-        .map_err(|error| format!("could not open the browser: {error}"))
+        .map_err(|error| format!("cannot start a runtime: {error}"))?;
+    Ok(runtime.block_on(future))
+}
+
+/// `url`, a page's address with its handoff, on the development server at `origin` instead.
+fn dev_url(origin: &str, url: &str) -> String {
+    let fragment = url.split_once('#').map_or("", |(_, fragment)| fragment);
+    format!("{}/#{fragment}", origin.trim_end_matches('/'))
 }
 
 /// Turns the core's snapshots and forwards into the page's state, published only when it changes.

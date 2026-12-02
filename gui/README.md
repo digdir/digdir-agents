@@ -24,7 +24,8 @@ cargo build -p agent --bins -p agent-gui
 socket's path to 104 bytes.
 
 To change the page with hot reload, start the server on a fixed port that trusts Vite's origin, run Vite, and open the
-second address the server prints:
+second address the server prints within a minute. Running the same `agent-gui` command again prints another address,
+since each one opens the page once:
 
 ```sh
 ./target/debug/agent-gui --home /tmp/agui --port 7878 --dev-origin http://localhost:5173
