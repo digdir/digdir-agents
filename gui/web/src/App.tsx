@@ -101,8 +101,9 @@ export function App() {
   }, [signedIn, signIns]);
 
   useEffect(() => {
+    // Again after a new handoff, which may come from a newer GUI, as after an update.
     if (signedIn === true) api.settings().then(setSettings, () => undefined);
-  }, [screen.name, signedIn]);
+  }, [screen.name, signedIn, signIns]);
 
   useEffect(() => {
     if (notice === null || notice.failed) return;

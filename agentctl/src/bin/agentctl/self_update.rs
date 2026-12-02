@@ -227,8 +227,8 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
         println!("Stopped agent-gui");
     }
     let outcome = switch_release(completion, home).await;
-    if !switched
-        && outcome.is_ok()
+    // Also after an update that resumes once it switched releases, which may have stopped before this.
+    if outcome.is_ok()
         && let Ok(Some(current)) = upgrade::current_release(&paths)
         && let Err(error) = agent::gui::autostart::follow_release(&current)
     {
