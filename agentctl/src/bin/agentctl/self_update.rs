@@ -235,7 +235,7 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
         eprintln!("Warning: agent-gui may not start at login: {error}");
     }
     drop(held);
-    if agent::gui::instance::take_restart(home) {
+    if agent::gui::instance::restart_pending(home) {
         match upgrade::current_release(&paths) {
             Ok(Some(current)) => start_gui(&current, home),
             Ok(None) => {}
