@@ -7,14 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Entries should describe only user-facing functionality in clear, user-friendly language; omit implementation details that do not affect how people use the product.
 Section ordering: Added, Changed, Fixed, Removed, Security, Deprecated.
 
-The version is the agentctl release published under the `agentctl/v*` tag, covering `agentctl`, `agentd` and the images
-published with them, such as the base images. The agents under `agents/` are examples rather than something a release
-delivers, so changes to them get no entry. The Rust workspace version is a build detail and is not tracked here.
+The version is the agentctl release published under the `agentctl/v*` tag, covering `agentctl`, `agentd`,
+`agent-gui` and the images published with them, such as the base images. The agents under `agents/` are examples rather
+than something a release delivers, so changes to them get no entry. The Rust workspace version is a build detail and is not tracked here.
 
 ## [Unreleased]
 
 ### Added
 
+- `agent-gui`, installed beside `agentctl`, shows your agents and their sessions in the browser. Start, stop and delete agents, open a session in the page or in your terminal, and reach it from an icon in the menu bar or tray. Run `agent-gui` to open it. ([#380](https://github.com/digdir/digdir-agents/issues/380))
 - `agentctl github login` takes a GitHub App's user access token (`ghu_`), such as one from the app's device flow. agentctl doesn't refresh it, so log in again once it expires. ([#591](https://github.com/digdir/digdir-agents/pull/591))
 - `agentctl tui` shows how much host disk each agent's root filesystem takes out of its capacity in the agent's status panel, such as `Disk: 12Gi/100Gi`, and the free space on the host's disk in the status line, in yellow while it is low. ([#228](https://github.com/digdir/digdir-agents/issues/228))
 - `agentctl apply` warns when the agents' root disks can together grow past the free space on the filesystem holding them: each one's `rootFilesystem.capacity`, less what the host has already allocated to it, added up over every agent. The agent is applied either way. ([#228](https://github.com/digdir/digdir-agents/issues/228))

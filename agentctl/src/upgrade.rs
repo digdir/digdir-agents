@@ -25,7 +25,11 @@ const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const RELEASE_RENAME_TIMEOUT: Duration = Duration::from_secs(15);
 const BUSY_EXECUTABLE_TIMEOUT: Duration = Duration::from_secs(2);
-const BINARY_STEMS: [&str; 2] = ["agentctl", "agentd"];
+/// The programs every release has.
+const REQUIRED_BINARIES: [&str; 2] = ["agentctl", "agentd"];
+/// The programs a release may also have. Releases from before the GUI lack it, and installing, rolling back to or
+/// downgrading to one of them works as before.
+const OPTIONAL_BINARIES: [&str; 1] = ["agent-gui"];
 
 /// Filesystem locations for one managed agentctl installation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -274,6 +278,73 @@ impl Release {
     }
 }
 
+/// Adds the GUI to `release`, a release of `version` from `repository` that lacks it, and returns whether it did.
+///
+/// The GUI comes from its archive beside the release's own. A release from before the GUI has no such archive.
+///
+/// Updaters from before the GUI accept only an archive of agentctl and agentd, so the GUI has an archive of its own,
+/// and the release's own updater adds it while it completes the update. A local package's GUI archive is beside
+/// `AGENT_LOCAL_ARCHIVE`, named `agent-gui-` in place of its leading `agent-`, as `agentctl/package.sh` makes it.
+/// The caller holds the install lock.
+///
+/// # Errors
+///
+/// Returns an error when the archive cannot be fetched, does not match its checksum, or holds a GUI that is not this
+/// release's.
+pub async fn add_gui(release: &Path, version: &str, repository: &str) -> Result<bool, Error> {
+    let gui = binary_name("agent-gui");
+    if release.join(&gui).exists() {
+        return Ok(false);
+    }
+    let temporary = tempfile::Builder::new().prefix("agent-gui-").tempdir()?;
+    let archive = temporary.path().join("agent-gui.tar.gz");
+    let checksum = temporary.path().join("agent-gui.tar.gz.sha256");
+    let local = env::var_os("AGENT_LOCAL_ARCHIVE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if let Some(local) = local {
+        let Some(name) = local
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("agent-"))
+        else {
+            return Ok(false);
+        };
+        let source = local.with_file_name(format!("agent-gui-{name}"));
+        if !source.is_file() {
+            return Ok(false);
+        }
+        fs::copy(&source, &archive)?;
+        fs::copy(format!("{}.sha256", source.display()), &checksum)?;
+    } else {
+        let name = format!("agent-gui-{}.tar.gz", package_target());
+        let base = format!("https://github.com/{repository}/releases/download/agentctl/{version}");
+        if !download_if_published(&format!("{base}/{name}"), &archive).await? {
+            return Ok(false);
+        }
+        download(&format!("{base}/{name}.sha256"), &checksum).await?;
+    }
+    add_gui_from(release, version, &archive, &checksum)?;
+    Ok(true)
+}
+
+/// Adds the GUI in `archive`, after checking it against `checksum`, to `release` of `version`.
+fn add_gui_from(release: &Path, version: &str, archive: &Path, checksum: &Path) -> Result<(), Error> {
+    let gui = binary_name("agent-gui");
+    verify_checksum(archive, checksum)?;
+    let extracted = tempfile::Builder::new().prefix("agent-gui-").tempdir()?;
+    extract_exactly(archive, extracted.path(), std::slice::from_ref(&gui))?;
+    // Copied beside it first, so the release never holds half a binary.
+    let partial = release.join(format!(".{gui}.partial"));
+    fs::copy(extracted.path().join(&gui), &partial)?;
+    fs::rename(&partial, release.join(&gui))?;
+    if let Err(error) = validate_release_directory(release, version) {
+        let _ = fs::remove_file(release.join(&gui));
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedRelease {
     pub release: Release,
@@ -350,14 +421,25 @@ pub async fn publish_release(paths: &InstallPaths, source: &Path, version: &str)
     let staging = tempfile::Builder::new()
         .prefix(".staging-")
         .tempdir_in(paths.releases())?;
-    for binary in binary_names() {
-        fs::copy(source.join(&binary), staging.path().join(binary))?;
+    let binaries = release_binaries(source)?;
+    for binary in &binaries {
+        fs::copy(source.join(binary), staging.path().join(binary))?;
     }
     validate_release_directory(staging.path(), version)?;
     if published {
         // Each rename swaps in a new file, so a launch sees either the old or the new binary.
-        for binary in binary_names() {
-            fs::rename(staging.path().join(&binary), final_path.join(&binary))?;
+        for binary in &binaries {
+            fs::rename(staging.path().join(binary), final_path.join(binary))?;
+        }
+        // A program the package lacks, such as the GUI of a package that has none, would fail validation.
+        for binary in all_binary_names()
+            .into_iter()
+            .filter(|binary| !binaries.contains(binary))
+        {
+            let stale = final_path.join(binary);
+            if stale.try_exists()? {
+                fs::remove_file(stale)?;
+            }
         }
         #[cfg(unix)]
         sync_directory(&final_path)?;
@@ -581,8 +663,18 @@ pub fn activate_release(paths: &InstallPaths, target: &Path) -> Result<(), Error
 fn activate_links(paths: &InstallPaths, target: &Path) -> Result<(), Error> {
     replace_directory_link(&paths.current(), target)?;
     fs::create_dir_all(paths.bin())?;
-    for binary in binary_names() {
-        replace_file_link(&paths.bin.join(&binary), &paths.current().join(binary))?;
+    let required = required_binary_names();
+    for binary in all_binary_names() {
+        let link = paths.bin.join(&binary);
+        if required.contains(&binary) || target.join(&binary).exists() {
+            replace_file_link(&link, &paths.current().join(binary))?;
+        } else if link
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            // A release without it, such as one from before the GUI, leaves no link to a program that is gone.
+            fs::remove_file(link)?;
+        }
     }
     Ok(())
 }
@@ -591,16 +683,28 @@ fn activate_links(paths: &InstallPaths, target: &Path) -> Result<(), Error> {
 fn activate_links(paths: &InstallPaths, target: &Path) -> Result<(), Error> {
     replace_windows_pointer(&paths.current(), target)?;
     fs::create_dir_all(paths.bin())?;
-    for binary in BINARY_STEMS {
+    let root = windows_command_path(paths.root()).replace('%', "%%");
+    for binary in REQUIRED_BINARIES.iter().chain(&OPTIONAL_BINARIES) {
+        let launcher = paths.bin().join(format!("{binary}.cmd"));
+        let optional = OPTIONAL_BINARIES.contains(binary);
+        if optional && !target.join(binary_name(binary)).exists() {
+            // A release without it, such as one from before the GUI, leaves no launcher of a program that is gone.
+            if launcher.try_exists()? {
+                fs::remove_file(&launcher)?;
+            }
+            continue;
+        }
         let legacy = paths.bin().join(format!("{binary}.exe"));
         if legacy.exists() {
             fs::remove_file(legacy)?;
         }
-        let root = windows_command_path(paths.root()).replace('%', "%%");
-        let script = format!(
-            "@echo off\r\nsetlocal\r\nset /p AGENT_CURRENT=<\"{root}\\current\"\r\n\"%AGENT_CURRENT%\\{binary}.exe\" %*\r\n"
-        );
-        let launcher = paths.bin().join(format!("{binary}.cmd"));
+        // The GUI's launcher starts it and returns, rather than wait while it runs, as cmd.exe would.
+        let run = if optional {
+            format!("start \"\" \"%AGENT_CURRENT%\\{binary}.exe\" %*")
+        } else {
+            format!("\"%AGENT_CURRENT%\\{binary}.exe\" %*")
+        };
+        let script = format!("@echo off\r\nsetlocal\r\nset /p AGENT_CURRENT=<\"{root}\\current\"\r\n{run}\r\n");
         // cmd.exe reads batch files lazily, so replacing the active launcher can corrupt its next command.
         if !launcher.try_exists()? {
             replace_windows_file(&launcher, script.as_bytes())?;
@@ -777,6 +881,27 @@ async fn latest_release(repository: &str) -> Result<String, Error> {
     Err(Error::Invalid("GitHub has no agentctl release".into()))
 }
 
+/// Downloads `url` to `path` and returns whether it was there: false when GitHub has no such asset.
+async fn download_if_published(url: &str, path: &Path) -> Result<bool, Error> {
+    let response = http_client()?
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "agentctl-updater")
+        .send()
+        .await
+        .map_err(|error| Error::Daemon(format!("download agentctl package: {error}")))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    let bytes = response
+        .error_for_status()
+        .map_err(|error| Error::Daemon(format!("download agentctl package: {error}")))?
+        .bytes()
+        .await
+        .map_err(|error| Error::Daemon(format!("read agentctl package: {error}")))?;
+    fs::write(path, bytes)?;
+    Ok(true)
+}
+
 async fn download(url: &str, path: &Path) -> Result<(), Error> {
     let bytes = http_client()?
         .get(url)
@@ -841,9 +966,15 @@ fn verify_checksum(archive: &Path, checksum: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Extracts the release's archive, which holds exactly agentctl and agentd.
 fn extract_archive(archive: &Path, destination: &Path) -> Result<(), Error> {
+    extract_exactly(archive, destination, &required_binary_names())
+}
+
+/// Extracts `archive`, which must hold exactly the binaries `expected` names, into `destination`.
+fn extract_exactly(archive: &Path, destination: &Path, expected: &[String]) -> Result<(), Error> {
     let mut package = tar::Archive::new(GzDecoder::new(File::open(archive)?));
-    let expected = binary_names().into_iter().collect::<BTreeSet<_>>();
+    let expected = expected.iter().cloned().collect::<BTreeSet<_>>();
     let mut found = BTreeSet::new();
     for entry in package
         .entries()
@@ -875,36 +1006,26 @@ fn extract_archive(archive: &Path, destination: &Path) -> Result<(), Error> {
         if !expected.contains(name) || !found.insert(name.to_owned()) || !entry.header().entry_type().is_file() {
             return Err(Error::Invalid(format!("unexpected agentctl archive entry {name:?}")));
         }
-        entry
-            .unpack(destination.join(name))
-            .map_err(|error| Error::Invalid(format!("invalid agentctl archive: {error}")))?;
+        entry.unpack(destination.join(name)).map_err(|error| {
+            // tar's message names the file, and its cause, such as a full disk, says why.
+            let cause = std::error::Error::source(&error).map_or_else(String::new, |cause| format!(": {cause}"));
+            Error::Invalid(format!("could not unpack the agentctl archive: {error}{cause}"))
+        })?;
     }
     if found != expected {
-        return Err(Error::Invalid(
-            "Agent archive does not contain one matched agentctl and agentd".into(),
-        ));
+        let names = expected.into_iter().collect::<Vec<_>>().join(" and ");
+        return Err(Error::Invalid(format!("Agent archive does not contain {names}")));
     }
     Ok(())
 }
 
-/// Validates the exact package contents and both embedded build versions.
+/// Validates the package's contents and the build version each of its programs reports.
 ///
 /// # Errors
 ///
 /// Returns an error when the directory is not one matched release.
 pub fn validate_release_directory(path: &Path, version: &str) -> Result<(), Error> {
-    let entries = fs::read_dir(path)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|entry| entry.file_name())
-        .collect::<BTreeSet<_>>();
-    let expected = binary_names().into_iter().map(Into::into).collect::<BTreeSet<_>>();
-    if entries != expected {
-        return Err(Error::Invalid(
-            "Agent release directory must contain only agentctl and agentd".into(),
-        ));
-    }
-    for binary in binary_names() {
+    for binary in release_binaries(path)? {
         let executable = path.join(&binary);
         require_executable(&executable)?;
         let output = run_version(&executable)?;
@@ -973,8 +1094,47 @@ fn require_executable(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn binary_names() -> [String; 2] {
-    BINARY_STEMS.map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX))
+fn binary_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn required_binary_names() -> Vec<String> {
+    REQUIRED_BINARIES.iter().map(|stem| binary_name(stem)).collect()
+}
+
+fn all_binary_names() -> Vec<String> {
+    REQUIRED_BINARIES
+        .iter()
+        .chain(&OPTIONAL_BINARIES)
+        .map(|stem| binary_name(stem))
+        .collect()
+}
+
+/// The programs a release directory holds, checked to be every required one and nothing that is not a program of
+/// a release.
+fn release_binaries(path: &Path) -> Result<Vec<String>, Error> {
+    let entries = fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let known = all_binary_names();
+    let required = required_binary_names();
+    let only_known = entries.iter().all(|entry| {
+        entry
+            .to_str()
+            .is_some_and(|name| known.iter().any(|binary| binary == name))
+    });
+    let complete = required
+        .iter()
+        .all(|binary| entries.contains(std::ffi::OsStr::new(binary)));
+    if !only_known || !complete {
+        return Err(Error::Invalid(
+            "Agent release directory must contain agentctl and agentd, and agent-gui at most besides them".into(),
+        ));
+    }
+    Ok(known
+        .into_iter()
+        .filter(|binary| entries.contains(std::ffi::OsStr::new(binary)))
+        .collect())
 }
 
 fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), Error> {
@@ -1473,7 +1633,7 @@ mod tests {
     fn archive_with_macos_metadata_is_refused_by_name() {
         let temporary = tempfile::TempDir::new().expect("temporary directory");
         let archive = temporary.path().join("agent.tar.gz");
-        let metadata = format!("._{}", binary_names()[0]);
+        let metadata = format!("._{}", required_binary_names()[0]);
         let mut package = tar::Builder::new(flate2::write::GzEncoder::new(
             File::create(&archive).expect("archive"),
             flate2::Compression::fast(),
@@ -1511,7 +1671,7 @@ mod tests {
         let paths = InstallPaths::new(temporary.path().join("install"), temporary.path().join("bin")).expect("paths");
         let release = paths.releases().join("v1.0.0-linux-x86_64");
         fs::create_dir_all(&release).expect("release");
-        for binary in binary_names() {
+        for binary in required_binary_names() {
             fs::write(release.join(binary), []).expect("binary");
         }
 
@@ -1521,7 +1681,7 @@ mod tests {
             current_release(&paths).expect("current"),
             Some(common::fs::canonicalize(&release).expect("canonical release"))
         );
-        for binary in binary_names() {
+        for binary in required_binary_names() {
             assert_eq!(
                 fs::read_link(paths.bin().join(&binary)).expect("visible link"),
                 paths.current().join(binary)
@@ -1532,6 +1692,134 @@ mod tests {
         prune_releases(&paths, None).expect("prune releases");
         assert!(release.exists());
         assert!(!stale.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_has_agentctl_and_agentd_and_may_have_the_gui() {
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let release = temporary.path().join("release");
+        write_release(&release, "v1.0.0");
+        validate_release_directory(&release, "v1.0.0").expect("a release from before the GUI");
+
+        write_binary(&release.join("agent-gui"), "echo agent-gui v1.0.0");
+        validate_release_directory(&release, "v1.0.0").expect("a release with the GUI");
+
+        write_binary(&release.join("agent-gui"), "echo agent-gui v0.9.0");
+        assert!(
+            validate_release_directory(&release, "v1.0.0").is_err(),
+            "a GUI from another build"
+        );
+        write_binary(&release.join("agent-gui"), "echo agent-gui v1.0.0");
+        fs::write(release.join("notes.txt"), "").expect("extra file");
+        assert!(
+            validate_release_directory(&release, "v1.0.0").is_err(),
+            "a file that is no program"
+        );
+        fs::remove_file(release.join("notes.txt")).expect("remove");
+        fs::remove_file(release.join("agentd")).expect("remove");
+        assert!(validate_release_directory(&release, "v1.0.0").is_err(), "no agentd");
+    }
+
+    #[test]
+    fn the_release_archive_holds_agentctl_and_agentd_and_the_gui_has_its_own() {
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let extract = |name: &str, entries: &[String], expected: &[String]| {
+            let archive = temporary.path().join(name);
+            pack(
+                &archive,
+                &entries.iter().map(|entry| (entry.as_str(), "")).collect::<Vec<_>>(),
+            );
+            let destination = temporary.path().join(format!("{name}.extracted"));
+            fs::create_dir(&destination).expect("destination");
+            extract_exactly(&archive, &destination, expected)
+        };
+        let release = required_binary_names();
+        let gui = vec![binary_name("agent-gui")];
+        extract("release.tar.gz", &release, &release).expect("agentctl and agentd");
+        extract("gui.tar.gz", &gui, &gui).expect("the GUI");
+        assert!(
+            extract("release-with-gui.tar.gz", &all_binary_names(), &release).is_err(),
+            "the GUI is not in the release's archive, which updaters from before it would refuse"
+        );
+        assert!(extract("gui-with-more.tar.gz", &release, &gui).is_err());
+    }
+
+    /// Packs `entries`, each a name and a file's contents, into the gzipped tar `archive`, with its checksum beside it.
+    fn pack(archive: &Path, entries: &[(&str, &str)]) {
+        let mut package = tar::Builder::new(flate2::write::GzEncoder::new(
+            File::create(archive).expect("archive"),
+            flate2::Compression::fast(),
+        ));
+        for (name, contents) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            package
+                .append_data(&mut header, name, contents.as_bytes())
+                .expect("entry");
+        }
+        package
+            .into_inner()
+            .expect("archive")
+            .finish()
+            .expect("compressed archive");
+        let digest = common::hex::encode(&Sha256::digest(fs::read(archive).expect("archive")));
+        fs::write(format!("{}.sha256", archive.display()), format!("{digest}  archive\n")).expect("checksum");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_adds_the_gui_to_a_release_installed_without_it() {
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let release = temporary.path().join("v1.0.0-macos-aarch64");
+        write_release(&release, "v1.0.0");
+        let archive = temporary.path().join("agent-gui-macos-aarch64.tar.gz");
+        let checksum = temporary.path().join("agent-gui-macos-aarch64.tar.gz.sha256");
+
+        pack(&archive, &[("agent-gui", "#!/bin/sh\necho agent-gui v0.9.0\n")]);
+        assert!(
+            add_gui_from(&release, "v1.0.0", &archive, &checksum).is_err(),
+            "a GUI from another build"
+        );
+        assert!(!release.join("agent-gui").exists(), "and nothing is left of it");
+
+        pack(&archive, &[("agent-gui", "#!/bin/sh\necho agent-gui v1.0.0\n")]);
+        fs::write(&checksum, "0".repeat(64)).expect("wrong checksum");
+        assert!(add_gui_from(&release, "v1.0.0", &archive, &checksum).is_err());
+
+        pack(&archive, &[("agent-gui", "#!/bin/sh\necho agent-gui v1.0.0\n")]);
+        add_gui_from(&release, "v1.0.0", &archive, &checksum).expect("the GUI");
+        validate_release_directory(&release, "v1.0.0").expect("a release with the GUI");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_links_the_gui_while_the_release_has_it() {
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let paths = InstallPaths::new(temporary.path().join("install"), temporary.path().join("bin")).expect("paths");
+        let with_gui = paths.releases().join("v1.1.0-linux-x86_64");
+        let without_gui = paths.releases().join("v1.0.0-linux-x86_64");
+        for (release, binaries) in [(&with_gui, all_binary_names()), (&without_gui, required_binary_names())] {
+            fs::create_dir_all(release).expect("release");
+            for binary in binaries {
+                fs::write(release.join(binary), []).expect("binary");
+            }
+        }
+
+        activate_release(&paths, &with_gui).expect("activation");
+        assert_eq!(
+            fs::read_link(paths.bin().join("agent-gui")).expect("link to the GUI"),
+            paths.current().join("agent-gui")
+        );
+
+        activate_release(&paths, &without_gui).expect("activation");
+        assert!(
+            paths.bin().join("agent-gui").symlink_metadata().is_err(),
+            "no link to a GUI the release lacks"
+        );
+        assert!(paths.bin().join("agentctl").symlink_metadata().is_ok());
     }
 
     #[cfg(unix)]
@@ -1557,7 +1845,7 @@ mod tests {
     #[cfg(unix)]
     fn write_release(path: &Path, version: &str) {
         fs::create_dir_all(path).expect("release directory");
-        for name in BINARY_STEMS {
+        for name in REQUIRED_BINARIES {
             write_binary(&path.join(name), &format!("echo {name} {version}"));
         }
     }
@@ -1645,10 +1933,28 @@ mod tests {
         write_release(&source, "v1.0.0");
         let published = paths.releases().join(format!("v1.0.0-{}", package_target()));
         write_release(&published, "v1.0.0");
-        let files = BINARY_STEMS.map(|name| inode(&published.join(name)));
+        let files = REQUIRED_BINARIES.map(|name| inode(&published.join(name)));
 
         publish_release(&paths, &source, "v1.0.0").await.expect("published");
 
-        assert_eq!(BINARY_STEMS.map(|name| inode(&published.join(name))), files);
+        assert_eq!(REQUIRED_BINARIES.map(|name| inode(&published.join(name))), files);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "local")]
+    async fn publishing_over_a_release_that_does_not_run_drops_a_gui_the_package_lacks() {
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let paths = InstallPaths::new(temporary.path().join("install"), temporary.path().join("bin")).expect("paths");
+        let source = temporary.path().join("source");
+        write_release(&source, "v1.0.0");
+        let published = paths.releases().join(format!("v1.0.0-{}", package_target()));
+        write_release(&published, "v1.0.0");
+        write_binary(&published.join("agentctl"), "kill -KILL $$");
+        write_binary(&published.join("agent-gui"), "echo agent-gui v0.9.0");
+
+        publish_release(&paths, &source, "v1.0.0").await.expect("published");
+
+        assert!(!published.join("agent-gui").exists());
+        validate_release_directory(&published, "v1.0.0").expect("the release runs");
     }
 }

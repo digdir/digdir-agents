@@ -68,9 +68,24 @@ jobs:
           rustup toolchain install "${RUST_VERSION}" --profile minimal --component clippy,rustfmt
           rustup default "${RUST_VERSION}"
 
+      # The Node.js the integrations use, for the GUI's page.
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: gui/web/package-lock.json
+
+      # A release build of agent-gui carries the page, and fails without it.
+      - name: Build the GUI's page
+        working-directory: gui/web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
       - name: Build release binaries
         run: |
-          AGENT_VERSION="${VERSION}" cargo build --release --locked -p agent --bins
+          AGENT_VERSION="${VERSION}" cargo build --release --locked -p agent -p agent-gui --bins
 
       - name: Package release binaries
         env:
@@ -98,6 +113,8 @@ jobs:
             export AGENT_INSTALL_DIR="$(cygpath -w "${SMOKE_ROOT}/standalone")"
             pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)"
             pwsh -NoProfile -Command '& (Join-Path $env:AGENT_INSTALL_DIR "agentctl.exe") --version'
+            # package.sh packages the GUI only when it was built, so a release without it fails here.
+            pwsh -NoProfile -Command '& (Join-Path $env:AGENT_INSTALL_DIR "agent-gui.exe") --version'
           else
             export AGENT_INSTALL_ROOT="${SMOKE_ROOT}/install"
             export AGENT_INSTALL_DIR="${SMOKE_ROOT}/bin"
@@ -110,6 +127,9 @@ jobs:
             AGENT_INSTALL_MODE=standalone AGENT_INSTALL_DIR="${SMOKE_ROOT}/standalone" \
               sh agentctl/install.sh
             "${SMOKE_ROOT}/standalone/agentctl" --version
+            # package.sh packages the GUI only when it was built, so a release without it fails here.
+            "${AGENT_SMOKE_BIN}/agent-gui" --version
+            "${SMOKE_ROOT}/standalone/agent-gui" --version
           fi
 
       - name: Upload release artifact
