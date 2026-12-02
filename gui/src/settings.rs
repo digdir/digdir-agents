@@ -70,6 +70,11 @@ impl Settings {
         }
     }
 
+    /// The control-plane home this GUI serves.
+    pub(crate) const fn home(&self) -> &ControlPlaneHome {
+        &self.home
+    }
+
     /// Whether the GUI starts at login.
     pub(crate) fn starts_at_login(&self) -> bool {
         self.start_at_login.load(Ordering::Relaxed)
