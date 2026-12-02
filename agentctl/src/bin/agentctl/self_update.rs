@@ -213,7 +213,8 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
     // The GUI talks to the agentd the update stops, and Windows keeps a running program's release from being
     // replaced, so it is stopped before the update switches releases. The GUI's lock is held until the update ends,
     // however it ends, whether a GUI ran or not, so a GUI opened meanwhile does not run the release being replaced. A
-    // GUI that was running is then started again from whichever release is current.
+    // GUI that was running is then started again from whichever release is current, also when an interrupted run of
+    // this update stopped it.
     let paths = completion.paths.clone();
     let switched =
         UpdateJournal::read_unfinished(&paths)?.is_some_and(|journal| journal.phase >= UpdatePhase::Activated);
@@ -222,8 +223,7 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
     } else {
         Some(agent::gui::instance::stop(home).await?)
     };
-    let restart = held.as_ref().is_some_and(|held| held.stopped);
-    if restart {
+    if held.as_ref().is_some_and(|held| held.stopped) {
         println!("Stopped agent-gui");
     }
     let outcome = switch_release(completion, home).await;
@@ -235,7 +235,7 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
         eprintln!("Warning: agent-gui may not start at login: {error}");
     }
     drop(held);
-    if restart {
+    if agent::gui::instance::take_restart(home) {
         match upgrade::current_release(&paths) {
             Ok(Some(current)) => start_gui(&current, home),
             Ok(None) => {}
