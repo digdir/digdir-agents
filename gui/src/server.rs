@@ -296,7 +296,15 @@ async fn control_handoff(Extract(app): Extract<App>) -> Response {
 }
 
 /// Stops this GUI, for an update. The answer goes out first, and the process ends, which lets go of the home.
-async fn control_stop() -> Response {
+///
+/// The GUI notes first that it stopped for an update, which starts it again, and keeps running if it cannot.
+async fn control_stop(Extract(app): Extract<App>) -> Response {
+    if let Err(error) = agent::gui::instance::note_restart(app.settings.home()) {
+        return failed(
+            &format!("agent-gui would not be started again after the update: {error}"),
+            None,
+        );
+    }
     tokio::spawn(async {
         tokio::time::sleep(STOP_DELAY).await;
         std::process::exit(0);
@@ -428,7 +436,7 @@ mod tests {
     const OTHER_PAGE: &str = "http://127.0.0.1:8080";
 
     struct Server {
-        _home: tempfile::TempDir,
+        home: tempfile::TempDir,
         guard: Arc<Guard>,
         secret: String,
         router: Router,
@@ -449,7 +457,7 @@ mod tests {
             settings: Arc::new(Settings::new(home, directory.path().join("agentctl"))),
         };
         Server {
-            _home: directory,
+            home: directory,
             guard,
             secret,
             router: router(app),
@@ -577,6 +585,16 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&body(response).await).expect("JSON");
         assert_eq!(body["secret"].as_str(), Some(server.secret.as_str()));
         assert_eq!(redeem(&handoff).await.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Only the refusal: a GUI that agrees ends the process, which here is the test's.
+    #[tokio::test]
+    async fn a_gui_that_cannot_note_its_restart_refuses_to_stop() {
+        let server = server();
+        // A folder where the note goes, which it cannot be written over, as on a full disk.
+        std::fs::create_dir(server.home.path().join("gui.restart")).expect("in the way");
+        let response = send(&server, Method::POST, CONTROL_STOP_PATH, &[(CONTROL_HEADER, "token")]).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
