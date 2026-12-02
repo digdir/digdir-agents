@@ -2,6 +2,7 @@
 members = [
   "agentctl",
   "common",
+  "gui",
   "sandbox/authorization",
   "sandbox/core",
   "sandbox/core/examples/worktree",

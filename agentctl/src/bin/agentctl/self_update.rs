@@ -13,7 +13,6 @@ use agent::{
 
 use super::CommandResult;
 
-const DEFAULT_REPOSITORY: &str = "digdir/digdir-agents";
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(65);
 const LIFECYCLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 const TARGET_VERIFY_TIMEOUT: Duration = Duration::from_secs(75);
@@ -29,7 +28,7 @@ struct Completion {
 
 impl Completion {
     fn from_journal(paths: InstallPaths, journal: UpdateJournal) -> Result<Self, Error> {
-        let repository = repository(&paths)?;
+        let repository = upgrade::repository(&paths)?;
         Ok(Self {
             paths,
             target_release: journal.target_release,
@@ -95,7 +94,7 @@ pub(super) enum SelfCommand {
         target_version: String,
         #[arg(long)]
         previous_release: Option<PathBuf>,
-        #[arg(long, default_value = DEFAULT_REPOSITORY)]
+        #[arg(long, default_value = upgrade::DEFAULT_REPOSITORY)]
         repository: String,
     },
     /// Publish an extracted release through the platform install lock.
@@ -178,7 +177,7 @@ async fn update(home: &ControlPlaneHome, version: Option<&str>, check: bool) -> 
     if version.is_none() && agent::release_version().is_none() {
         return Err(Error::Invalid("this development build needs an explicit self update --version".into()).into());
     }
-    let repository = repository(&paths)?;
+    let repository = upgrade::repository(&paths)?;
     println!("Resolve release");
     let release = Release::resolve(version, repository).await?;
     let previous = upgrade::current_release(&paths)?;
@@ -482,16 +481,6 @@ fn same_version(current: &str, target: &str) -> Result<bool, Error> {
 
 fn parse_version(version: &str) -> Result<semver::Version, semver::Error> {
     semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
-}
-
-fn repository(paths: &InstallPaths) -> Result<String, Error> {
-    match InstallMetadata::read(paths) {
-        Ok(metadata) => Ok(metadata.repository().to_owned()),
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(std::env::var("AGENT_GITHUB_REPOSITORY").unwrap_or_else(|_| DEFAULT_REPOSITORY.into()))
-        }
-        Err(error) => Err(error),
-    }
 }
 
 const fn preview_stop_instruction() -> &'static str {

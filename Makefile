@@ -1,5 +1,5 @@
 .PHONY: help build user-install clean fmt lint lint-fix test test-e2e check check-platforms deps deps-check \
-	changelog-validate changelog-test install-test image-tools-test
+	changelog-validate changelog-test install-test image-tools-test gui-page-test
 .DEFAULT_GOAL := help
 
 USER_INSTALL_VERSION := v0.0.1-dev.$(shell date -u +%Y%m%d%H%M%S)
@@ -8,6 +8,7 @@ USER_INSTALL_BIN_DIR := $(abspath $(or $(CARGO_TARGET_DIR),target)/user-install)
 
 PACKAGES := \
 	-p agent \
+	-p agent-gui \
 	-p common \
 	-p sandbox-authorization \
 	-p sandbox \
@@ -18,6 +19,7 @@ PORTABLE_PACKAGES := \
 	-p sandbox \
 	-p sandbox-authorization \
 	-p agent \
+	-p agent-gui \
 	-p sandbox-microsandbox
 
 help: ## Show this help message
@@ -64,7 +66,11 @@ lint-fix: ## Apply safe Clippy fixes
 test: changelog-test install-test image-tools-test ## Run all tests; requires Node.js, Python 3, and the OpenSSH client on Unix
 	@echo "Testing Rust crates..."
 	@cargo test $(PACKAGES) --all-targets --locked
+	@$(MAKE) --no-print-directory gui-page-test
 	@echo "✓ Tests passed"
+
+gui-page-test: ## Type-check and test agent-gui's page against the types `cargo test` generates
+	@cd gui/web && npm ci --no-audit --no-fund --silent && npm run --silent check && npm test --silent
 
 changelog-validate: ## Check that agentctl/CHANGELOG.md has the expected structure
 	@./agentctl/changelog.sh validate
