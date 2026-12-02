@@ -42,7 +42,7 @@ resume_update() {
 
 if [ "${install_mode}" = managed ] && [ -f "${journal}" ] && ! grep -q '^  "phase": "complete"$' "${journal}"; then
   resume_update
-  echo "Installed agentctl and agentd to ${bin_directory}"
+  echo "Installed agentctl to ${bin_directory}"
   exit 0
 fi
 
@@ -93,6 +93,9 @@ release_starts() {
   (
     "${target}/agentctl" --version || exit 1
     "${target}/agentd" --version || exit 1
+    if [ -e "${target}/agent-gui" ]; then
+      "${target}/agent-gui" --version || exit 1
+    fi
   ) >/dev/null 2>&1
 }
 install_release=false
@@ -113,19 +116,43 @@ if [ "${install_release}" = true ]; then
     curl -fsSL "${base}/${archive}" -o "${temporary}/${archive}"
     curl -fsSL "${base}/${archive}.sha256" -o "${temporary}/${archive}.sha256"
   fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${temporary}" && sha256sum -c "${archive}.sha256")
-  else
-    (cd "${temporary}" && shasum -a 256 -c "${archive}.sha256")
-  fi
+  verify() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "${temporary}" && sha256sum -c "$1.sha256")
+    else
+      (cd "${temporary}" && shasum -a 256 -c "$1.sha256")
+    fi
+  }
+  verify "${archive}"
   mkdir "${source_release}"
   tar -xzf "${temporary}/${archive}" -C "${source_release}"
   chmod 0755 "${source_release}/agentctl" "${source_release}/agentd"
   if [ "${install_mode}" = standalone ]; then
+    binaries="agentctl agentd"
+    # The GUI's archive is beside the release's, named agent-gui- in place of agent-, and a release from before the
+    # GUI has none. A managed install gets the GUI from the release's own updater instead.
+    gui_archive="agent-gui-${archive#agent-}"
+    if [ -n "${local_archive}" ]; then
+      gui_source="$(dirname "${local_archive}")/${gui_archive}"
+      if [ -f "${gui_source}" ]; then
+        cp "${gui_source}" "${gui_source}.sha256" "${temporary}/"
+      fi
+    elif curl -fsSL "${base}/${gui_archive}" -o "${temporary}/${gui_archive}"; then
+      curl -fsSL "${base}/${gui_archive}.sha256" -o "${temporary}/${gui_archive}.sha256"
+    else
+      rm -f "${temporary}/${gui_archive}"
+    fi
+    if [ -f "${temporary}/${gui_archive}" ]; then
+      verify "${gui_archive}"
+      tar -xzf "${temporary}/${gui_archive}" -C "${source_release}" agent-gui
+      chmod 0755 "${source_release}/agent-gui"
+      binaries="${binaries} agent-gui"
+    fi
     mkdir -p "${bin_directory}"
-    install -m 0755 "${source_release}/agentctl" "${bin_directory}/agentctl"
-    install -m 0755 "${source_release}/agentd" "${bin_directory}/agentd"
-    echo "Installed standalone agentctl and agentd to ${bin_directory}"
+    for binary in ${binaries}; do
+      install -m 0755 "${source_release}/${binary}" "${bin_directory}/${binary}"
+    done
+    echo "Installed standalone ${binaries} to ${bin_directory}"
     exit 0
   fi
   "${source_release}/agentctl" --home "${agent_home}" self __publish-release \
@@ -150,4 +177,4 @@ if [ -n "${previous}" ]; then
   set -- "$@" --previous-release "${previous}"
 fi
 "${target}/agentctl" "$@"
-echo "Installed agentctl and agentd to ${bin_directory}"
+echo "Installed agentctl to ${bin_directory}"

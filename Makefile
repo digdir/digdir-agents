@@ -33,12 +33,13 @@ build: ## Build all Rust crates
 	@cargo build $(PACKAGES) --all-targets --locked
 	@echo "✓ Build successful"
 
-user-install: ## Build, package and install agentctl and agentd for the current user
+user-install: ## Build, package and install agentctl, agentd and agent-gui for the current user; requires Node.js
 ifeq ($(OS),Windows_NT)
 	@powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(abspath agentctl/make-user-install.ps1)"
 else
 	@echo "Building agentctl $(USER_INSTALL_VERSION)..."
-	@AGENT_VERSION=$(USER_INSTALL_VERSION) cargo build --profile user-install --locked -p agent --bins
+	@cd gui/web && npm ci --no-audit --no-fund --silent && npm run --silent build
+	@AGENT_VERSION=$(USER_INSTALL_VERSION) cargo build --profile user-install --locked -p agent -p agent-gui --bins
 	@AGENT_PACKAGE_COMPRESSION_LEVEL=1 ./agentctl/package.sh "$(USER_INSTALL_ARCHIVE)" "$(USER_INSTALL_BIN_DIR)"
 	@AGENT_VERSION=$(USER_INSTALL_VERSION) AGENT_LOCAL_ARCHIVE="$(USER_INSTALL_ARCHIVE)" ./agentctl/install.sh
 endif

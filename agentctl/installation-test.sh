@@ -3,7 +3,10 @@
 set -euo pipefail
 
 old_version="v0.0.1-dev.upgrade-smoke"
-target_version="v0.1.0-preview.2.smoke"
+# Newer than the last release before the GUI, which the test updates from too.
+target_version="v0.1.0-smoke.1"
+# The last published release before the GUI. Its updater accepts only an archive of agentctl and agentd.
+pre_gui_version="v0.1.0-preview.15"
 # Agent homes stay under a short temporary path, which keeps the socket paths
 # in them short.
 smoke_root="$(mktemp -d "${TMPDIR:-/tmp}/au.XXXXXXXX")"
@@ -22,9 +25,11 @@ binary_directory="${target_directory}/debug"
 # CI runners and sandboxes may keep /tmp on a small tmpfs, and the copies of the
 # dev-profile binaries do not fit there.
 files_root="${target_directory}/installation-test-${AGENT_SMOKE_ID}"
+old_binaries="${files_root}/old-binaries"
 target_binaries="${files_root}/target-binaries"
-old_archive="${files_root}/old.tar.gz"
-target_archive="${files_root}/target.tar.gz"
+# Named agent-*, so that the GUI's archive package.sh makes beside the target's is found as a release's is.
+old_archive="${files_root}/agent-old.tar.gz"
+target_archive="${files_root}/agent-target.tar.gz"
 export AGENT_HOME="${smoke_root}/home"
 
 cleanup() {
@@ -48,7 +53,7 @@ cleanup() {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     ' 2>/dev/null || true
   else
-    pkill -f "agentd.*--home ${AGENT_HOME}" 2>/dev/null || true
+    pkill -f "agentd.*${AGENT_SMOKE_ID}" 2>/dev/null || true
   fi
   rm -rf -- "${smoke_root}" "${files_root}"
 }
@@ -59,16 +64,22 @@ mkdir -p "${smoke_root}" "${files_root}"
 # Build release fixtures
 
 # --tests resolves the dependencies' features as the workspace's other builds
-# do, which --bins alone does not, so no dependency is rebuilt.
+# do, which --bins alone does not, so no dependency is rebuilt. The old release
+# is one from before the GUI, and the target has it, so that the update and the
+# way back both cross that change.
 AGENT_VERSION="${old_version}" cargo build --locked --target-dir "${target_directory}" -p agent --bins --tests
-./agentctl/package.sh "${old_archive}" "${binary_directory}"
-AGENT_VERSION="${target_version}" cargo build --locked --target-dir "${target_directory}" -p agent --bins --tests
 suffix=""
 if [ -f "${binary_directory}/agentctl.exe" ]; then
   suffix=".exe"
 fi
+mkdir "${old_binaries}"
+cp "${binary_directory}/agentctl${suffix}" "${binary_directory}/agentd${suffix}" "${old_binaries}/"
+./agentctl/package.sh "${old_archive}" "${old_binaries}"
+AGENT_VERSION="${target_version}" cargo build --locked --target-dir "${target_directory}" -p agent -p agent-gui \
+  --bins --tests
 mkdir "${target_binaries}"
-cp "${binary_directory}/agentctl${suffix}" "${binary_directory}/agentd${suffix}" "${target_binaries}/"
+cp "${binary_directory}/agentctl${suffix}" "${binary_directory}/agentd${suffix}" \
+  "${binary_directory}/agent-gui${suffix}" "${target_binaries}/"
 # Binaries built on a developer's Mac carry extended attributes, which those built on a CI runner do not. tar on
 # macOS stores them as extra archive entries unless package.sh prevents it, and the updater refuses such an archive.
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -93,8 +104,10 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   pwsh -NoProfile -Command '
     $agentctl = Join-Path $env:AGENT_INSTALL_DIR "agentctl.exe"
     $agentd = Join-Path $env:AGENT_INSTALL_DIR "agentd.exe"
-    if (-not (Test-Path $agentctl -PathType Leaf) -or -not (Test-Path $agentd -PathType Leaf)) {
-      throw "standalone installation did not copy both binaries"
+    $gui = Join-Path $env:AGENT_INSTALL_DIR "agent-gui.exe"
+    if (-not (Test-Path $agentctl -PathType Leaf) -or -not (Test-Path $agentd -PathType Leaf) -or
+        -not (Test-Path $gui -PathType Leaf)) {
+      throw "standalone installation did not copy all three binaries"
     }
     $actual = (& $agentctl --version | Out-String).Trim()
     if ($actual -ne "agentctl $env:AGENT_VERSION") {
@@ -196,7 +209,8 @@ else
   test -x "${standalone_root}/bin/agentctl"
   test -x "${standalone_root}/bin/agentd"
   test "$("${standalone_root}/bin/agentctl" --version)" = "agentctl ${target_version}"
-  test "$(find "${standalone_root}/bin" -type f | wc -l | tr -d ' ')" = 2
+  test "$("${standalone_root}/bin/agent-gui" --version)" = "agent-gui ${target_version}"
+  test "$(find "${standalone_root}/bin" -type f | wc -l | tr -d ' ')" = 3
   test ! -e "${standalone_root}/managed/releases"
   test ! -e "${standalone_root}/home"
   test "$(cat "${standalone_root}/managed/update.json")" = '{ "phase": "prepared" }'
@@ -210,10 +224,13 @@ else
   export AGENT_LOCAL_ARCHIVE="${old_archive}"
   ./agentctl/install.sh
   agentctl="${AGENT_INSTALL_DIR}/agentctl"
+  gui="${AGENT_INSTALL_DIR}/agent-gui"
+  test ! -e "${gui}"
   export AGENT_LOCAL_ARCHIVE="${target_archive}"
   unset AGENT_INSTALL_ROOT AGENT_INSTALL_DIR
   "${agentctl}" --home "${AGENT_HOME}" self update --version "${target_version}"
   test "$("${agentctl}" --version)" = "agentctl ${target_version}"
+  test "$("${gui}" --version)" = "agent-gui ${target_version}"
   "${agentctl}" --home "${AGENT_HOME}" self update --version "${target_version}"
   export AGENT_INSTALL_ROOT="${files_root}/install"
   export AGENT_INSTALL_DIR="${files_root}/bin"
@@ -221,6 +238,7 @@ else
   export AGENT_VERSION="${old_version}"
   ./agentctl/install.sh
   test "$("${agentctl}" --version)" = "agentctl ${old_version}"
+  test ! -e "${gui}"
 
   # Completed journals and dangling current links must not block recovery.
   cat > "${AGENT_INSTALL_ROOT}/update.json" <<EOF
@@ -250,4 +268,33 @@ EOF
   ./agentctl/install.sh
   test "$("${agentctl}" --version)" = "agentctl ${old_version}"
   "${agentctl}" --home "${AGENT_HOME}" get agents
+
+  # An update from the last release before the GUI, with that release's own updater. It accepts only an archive of
+  # agentctl and agentd, and the target's updater adds the GUI from the archive beside it.
+
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) platform=linux-x86_64 ;;
+    Linux-aarch64 | Linux-arm64) platform=linux-aarch64 ;;
+    Darwin-arm64) platform=macos-aarch64 ;;
+    *) echo "No release before the GUI for $(uname -s) $(uname -m)" >&2; exit 1 ;;
+  esac
+  pre_gui_archive="${files_root}/agent-${platform}.tar.gz"
+  pre_gui_base="https://github.com/digdir/digdir-agents/releases/download/agentctl/${pre_gui_version}"
+  curl -fsSL "${pre_gui_base}/agent-${platform}.tar.gz" -o "${pre_gui_archive}"
+  curl -fsSL "${pre_gui_base}/agent-${platform}.tar.gz.sha256" -o "${pre_gui_archive}.sha256"
+  export AGENT_INSTALL_ROOT="${files_root}/pre-gui"
+  export AGENT_INSTALL_DIR="${files_root}/pre-gui/bin"
+  export AGENT_HOME="${smoke_root}/pre-gui"
+  export AGENT_VERSION="${pre_gui_version}"
+  export AGENT_LOCAL_ARCHIVE="${pre_gui_archive}"
+  ./agentctl/install.sh
+  agentctl="${AGENT_INSTALL_DIR}/agentctl"
+  gui="${AGENT_INSTALL_DIR}/agent-gui"
+  test "$("${agentctl}" --version)" = "agentctl ${pre_gui_version}"
+  test ! -e "${gui}"
+  export AGENT_LOCAL_ARCHIVE="${target_archive}"
+  unset AGENT_INSTALL_ROOT AGENT_INSTALL_DIR AGENT_VERSION
+  "${agentctl}" --home "${AGENT_HOME}" self update --version "${target_version}"
+  test "$("${agentctl}" --version)" = "agentctl ${target_version}"
+  test "$("${gui}" --version)" = "agent-gui ${target_version}"
 fi
