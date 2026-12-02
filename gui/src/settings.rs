@@ -1,0 +1,229 @@
+//! The Settings page: starting at login, updates, and what this installation is.
+
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use agent::{local::home::ControlPlaneHome, upgrade::InstallPaths};
+use serde::Serialize;
+use ts_rs::TS;
+
+use agent::gui::autostart;
+
+/// How long a check for an update is trusted. GitHub answers 60 unauthenticated requests an hour.
+const CHECK_INTERVAL: Duration = Duration::from_hours(1);
+
+/// What the Settings page shows.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../web/src/generated/")]
+pub(crate) struct SettingsView {
+    pub(crate) version: String,
+    /// Where agentctl keeps its data.
+    pub(crate) home: String,
+    pub(crate) start_at_login: bool,
+    pub(crate) update: UpdateView,
+}
+
+/// Whether a newer release is available, and how installing it goes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase", tag = "state")]
+#[ts(export, export_to = "../web/src/generated/")]
+pub(crate) enum UpdateView {
+    /// This build does not update itself, and why.
+    Unsupported { reason: String },
+    /// The release installed is the latest.
+    UpToDate,
+    /// A newer release can be installed.
+    Available { version: String },
+    /// An update is installing.
+    Running { version: String },
+    /// The check or the update failed, and why.
+    Failed { reason: String },
+}
+
+/// The settings, and the update this GUI started.
+#[derive(Debug)]
+pub(crate) struct Settings {
+    home: ControlPlaneHome,
+    agentctl: PathBuf,
+    checked: Mutex<Option<(Instant, UpdateView)>>,
+    /// Whether the GUI starts at login, kept since only this GUI changes it and asking the desktop can be slow, such
+    /// as running `reg.exe` on Windows.
+    start_at_login: AtomicBool,
+}
+
+impl Settings {
+    pub(crate) fn new(home: ControlPlaneHome, agentctl: PathBuf) -> Self {
+        Self {
+            home,
+            agentctl,
+            checked: Mutex::default(),
+            start_at_login: AtomicBool::new(autostart::enabled()),
+        }
+    }
+
+    /// Whether the GUI starts at login.
+    pub(crate) fn starts_at_login(&self) -> bool {
+        self.start_at_login.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn view(&self) -> SettingsView {
+        SettingsView {
+            version: agent::build_version().to_owned(),
+            home: self.home.path().display().to_string(),
+            start_at_login: self.starts_at_login(),
+            update: self.update_view().await,
+        }
+    }
+
+    /// The version to update to, when there is one.
+    pub(crate) async fn available(&self) -> Option<String> {
+        match self.update_view().await {
+            UpdateView::Available { version } => Some(version),
+            _ => None,
+        }
+    }
+
+    async fn update_view(&self) -> UpdateView {
+        if agent::release_version().is_none() {
+            return UpdateView::Unsupported {
+                reason: "This development build does not update itself. Install a newer one with make user-install."
+                    .into(),
+            };
+        }
+        if let Some((at, view)) = &*self.lock()
+            && (at.elapsed() < CHECK_INTERVAL || matches!(view, UpdateView::Running { .. }))
+        {
+            return view.clone();
+        }
+        let view = match InstallPaths::resolve() {
+            Ok(paths) => match agent::upgrade::available_update(&paths).await {
+                Ok((_, Some(version))) => UpdateView::Available { version },
+                Ok((_, None)) => UpdateView::UpToDate,
+                Err(error) => UpdateView::Failed {
+                    reason: format!("Could not check for updates: {error}"),
+                },
+            },
+            Err(error) => UpdateView::Failed {
+                reason: error.to_string(),
+            },
+        };
+        *self.lock() = Some((Instant::now(), view.clone()));
+        view
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Instant, UpdateView)>> {
+        self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Turns starting at login on or off.
+    pub(crate) fn set_start_at_login(&self, enabled: bool) -> Result<(), String> {
+        let command = enabled.then(|| autostart::this_program(self.home.path())).transpose()?;
+        autostart::set(command.as_ref())?;
+        self.start_at_login.store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Registers this program again while starting at login is on, since an update moves the path it runs from.
+    pub(crate) fn refresh_start_at_login(&self) {
+        if self.starts_at_login()
+            && let Err(error) = self.set_start_at_login(true)
+        {
+            eprintln!("agent-gui: could not keep starting at login: {error}");
+        }
+    }
+
+    /// Starts `agentctl self update` in a process of its own. It stops this GUI and starts the new one, so it must
+    /// outlive this process. Its output goes to `gui-update.log` in the home, and a failure shows on the page.
+    pub(crate) fn update(self: &std::sync::Arc<Self>) -> Result<(), String> {
+        // Marked running while the check holds the lock, so a second request, such as from another tab, finds it.
+        let available = {
+            let mut checked = self.lock();
+            let available = checked.clone();
+            let version = match &available {
+                Some((_, UpdateView::Available { version })) => version.clone(),
+                Some((_, UpdateView::Running { .. })) => return Err("An update is already running.".into()),
+                _ => return Err("No update is available.".into()),
+            };
+            *checked = Some((Instant::now(), UpdateView::Running { version }));
+            available
+        };
+        let started = self.start_update();
+        if started.is_err() {
+            *self.lock() = available;
+        }
+        started
+    }
+
+    fn start_update(self: &std::sync::Arc<Self>) -> Result<(), String> {
+        let log_path = self.home.path().join("gui-update.log");
+        let log = std::fs::File::create(&log_path)
+            .map_err(|error| format!("could not create {}: {error}", log_path.display()))?;
+        let errors = log
+            .try_clone()
+            .map_err(|error| format!("could not open {}: {error}", log_path.display()))?;
+        let mut command = std::process::Command::new(&self.agentctl);
+        command
+            .arg("--home")
+            .arg(self.home.path())
+            .args(["self", "update"])
+            .env(agent::gui::instance::OPEN_AFTER_UPDATE, "1")
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(errors);
+        agent::local::process::configure_detached(&mut command);
+        let mut child = tokio::process::Command::from(command)
+            .spawn()
+            .map_err(|error| format!("could not run {}: {error}", self.agentctl.display()))?;
+        let settings = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            let view = match child.wait().await {
+                // The update stops this GUI before it switches releases, so a GUI still here was not stopped, such
+                // as one started from a development build.
+                Ok(status) if status.success() => UpdateView::UpToDate,
+                Ok(status) => UpdateView::Failed {
+                    reason: last_line(&log_path).unwrap_or_else(|| format!("The update failed ({status}).")),
+                },
+                Err(error) => UpdateView::Failed {
+                    reason: format!("Could not wait for the update: {error}"),
+                },
+            };
+            *settings.lock() = Some((Instant::now(), view));
+        });
+        Ok(())
+    }
+
+    /// Runs `agentctl` with `arguments` on this home and waits for it, for a change it makes on the person's behalf.
+    pub(crate) async fn agentctl(&self, arguments: &[&str]) -> Result<(), String> {
+        let output = tokio::process::Command::new(&self.agentctl)
+            .arg("--home")
+            .arg(self.home.path())
+            .args(arguments.iter().map(OsString::from))
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|error| format!("could not run {}: {error}", self.agentctl.display()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let errors = String::from_utf8_lossy(&output.stderr);
+            Err(errors.trim().lines().last().unwrap_or("agentctl failed").to_owned())
+        }
+    }
+}
+
+fn last_line(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+}

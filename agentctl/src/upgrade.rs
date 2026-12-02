@@ -705,6 +705,45 @@ struct SessionRelaunchMarker {
     build_version: String,
 }
 
+/// Where releases come from when the installation does not say.
+pub const DEFAULT_REPOSITORY: &str = "digdir/digdir-agents";
+
+/// The repository this installation updates from: the one it was installed from, or else `AGENT_GITHUB_REPOSITORY`,
+/// or else [`DEFAULT_REPOSITORY`].
+///
+/// # Errors
+///
+/// Returns an error when the installation's metadata cannot be read.
+pub fn repository(paths: &InstallPaths) -> Result<String, Error> {
+    match InstallMetadata::read(paths) {
+        Ok(metadata) => Ok(metadata.repository().to_owned()),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(env::var("AGENT_GITHUB_REPOSITORY").unwrap_or_else(|_| DEFAULT_REPOSITORY.into()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The version installed here, and the latest release when it is newer, which `agentctl self update` installs.
+///
+/// # Errors
+///
+/// Returns an error when the installed release is not valid or GitHub cannot be asked.
+pub async fn available_update(paths: &InstallPaths) -> Result<(String, Option<String>), Error> {
+    let installed = current_release(paths)?
+        .as_deref()
+        .map(managed_release_version)
+        .transpose()?
+        .unwrap_or_else(|| crate::build_version().to_owned());
+    let latest = latest_release(&repository(paths)?).await?;
+    let parse = |version: &str| semver::Version::parse(version.strip_prefix('v').unwrap_or(version));
+    let newer = match (parse(&installed), parse(&latest)) {
+        (Ok(installed), Ok(latest)) => latest > installed,
+        _ => false,
+    };
+    Ok((installed, newer.then_some(latest)))
+}
+
 async fn latest_release(repository: &str) -> Result<String, Error> {
     #[derive(Deserialize)]
     struct GithubRelease {
