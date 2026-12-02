@@ -66,7 +66,8 @@ impl Record {
         let port = self.port.ok_or_else(busy)?;
         let handoff = self
             .request(CONTROL_HANDOFF_PATH)
-            .await?
+            .await
+            .map_err(Error::from)?
             .json::<Handoff>()
             .await
             .map_err(|_| busy())?
@@ -75,21 +76,51 @@ impl Record {
     }
 
     /// Sends the control token to `path` on the GUI this record names.
-    async fn request(&self, path: &str) -> Result<reqwest::Response, Error> {
+    async fn request(&self, path: &str) -> Result<reqwest::Response, Unanswered> {
         let (Some(port), Some(control)) = (self.port, self.control.as_deref()) else {
-            return Err(busy());
+            return Err(Unanswered::NoGui);
         };
-        reqwest::Client::builder()
+        let response = reqwest::Client::builder()
             .no_proxy()
             .timeout(CONTROL_TIMEOUT)
             .build()
-            .map_err(|error| Error::Daemon(format!("cannot reach agent-gui: {error}")))?
+            .map_err(|_| Unanswered::NoGui)?
             .post(format!("http://127.0.0.1:{port}{path}"))
             .header(CONTROL_HEADER, control)
             .send()
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| busy())
+            .map_err(|_| Unanswered::NoGui)?;
+        // The GUI says why in a 422. Anything else that is not a success is not the GUI that holds the home, such as a
+        // GUI with another token.
+        if response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            #[derive(Deserialize)]
+            struct Refusal {
+                error: String,
+            }
+            let reason = response
+                .json::<Refusal>()
+                .await
+                .map_or_else(|_| "agent-gui gave no reason".to_owned(), |refusal| refusal.error);
+            return Err(Unanswered::Refused(reason));
+        }
+        response.error_for_status().map_err(|_| Unanswered::NoGui)
+    }
+}
+
+/// Why the GUI a record names did not do what it was asked.
+enum Unanswered {
+    /// No GUI that has the record's token answered: it is starting, it has gone, or an update holds the home.
+    NoGui,
+    /// The GUI that holds the home refused, and why.
+    Refused(String),
+}
+
+impl From<Unanswered> for Error {
+    fn from(unanswered: Unanswered) -> Self {
+        match unanswered {
+            Unanswered::NoGui => busy(),
+            Unanswered::Refused(reason) => Self::Daemon(reason),
+        }
     }
 }
 
@@ -144,15 +175,21 @@ impl Instance {
     /// Returns an error when the record cannot be written.
     pub fn record(&self, port: u16) -> Result<(), Error> {
         // Before the token is out, so that nothing can have asked this GUI to stop yet, and the note removed is an
-        // earlier GUI's. A note left behind makes a later update start a GUI, which finds this one serving and exits.
-        let _ = std::fs::remove_file(self.path.with_file_name(RESTART));
-        write(
+        // earlier GUI's. It goes back when the record cannot be written, since this GUI then does not serve the home. A
+        // note left behind makes a later update start a GUI, which finds this one serving and exits.
+        let restart = self.path.with_file_name(RESTART);
+        let noted = std::fs::remove_file(&restart).is_ok();
+        let recorded = write(
             &self.path,
             &Record {
                 port: Some(port),
                 control: Some(self.control.clone()),
             },
-        )
+        );
+        if recorded.is_err() && noted {
+            let _ = std::fs::write(&restart, []);
+        }
+        recorded
     }
 }
 
@@ -253,13 +290,19 @@ async fn stop_within(home: &ControlPlaneHome, timeout: Duration) -> Result<Held,
                 timeout.as_secs()
             )));
         }
-        // Only the GUI that holds the lock accepts the token in the record, which it writes once it listens.
+        // Only the GUI that holds the lock accepts the token in the record, which it writes once it listens. A GUI that
+        // refuses says why, which ends the update before it changed anything.
         if let Some(record) = read(&path)
             && let Some(control) = record.control.clone()
             && acknowledged.as_ref() != Some(&control)
-            && record.request(CONTROL_STOP_PATH).await.is_ok()
         {
-            acknowledged = Some(control);
+            match record.request(CONTROL_STOP_PATH).await {
+                Ok(_) => acknowledged = Some(control),
+                Err(Unanswered::Refused(reason)) => {
+                    return Err(Error::Daemon(format!("agent-gui would not stop: {reason}")));
+                }
+                Err(Unanswered::NoGui) => {}
+            }
         }
         tokio::time::sleep(STOP_POLL).await;
     }
@@ -428,8 +471,8 @@ mod tests {
     }
 
     /// A process that holds the home as a GUI does. Asked to stop with `exits`, it does. Asked with `stays`, as the GUI
-    /// that held the home before it would be, it agrees and keeps running. Either way it creates `asked`, and notes its
-    /// restart first, as the GUI does.
+    /// that held the home before it would be, it agrees and keeps running. Either way it notes its restart first, as the
+    /// GUI does, and refuses with the reason when it cannot, and then creates `asked`.
     #[cfg(unix)]
     fn gui(home: &ControlPlaneHome, exits: &str, stays: &str, asked: &Path) -> (StandIn, u16) {
         use std::io::BufRead as _;
@@ -439,7 +482,7 @@ mod tests {
                 .args([
                     "-I",
                     "-c",
-                    "import fcntl, http.server, os, sys\n\
+                    "import fcntl, http.server, json, os, sys\n\
                  lock = open(sys.argv[1], 'a')\n\
                  fcntl.flock(lock, fcntl.LOCK_EX)\n\
                  class Handler(http.server.BaseHTTPRequestHandler):\n\
@@ -447,8 +490,16 @@ mod tests {
                  \x20       given = self.headers.get(sys.argv[4]) if self.path == sys.argv[3] else None\n\
                  \x20       known = given is not None and given in (sys.argv[2], sys.argv[5])\n\
                  \x20       if known:\n\
+                 \x20           try:\n\
+                 \x20               open(sys.argv[7], 'w').close()\n\
+                 \x20           except OSError as error:\n\
+                 \x20               body = json.dumps({'error': str(error)}).encode()\n\
+                 \x20               self.send_response(422)\n\
+                 \x20               self.send_header('Content-Type', 'application/json')\n\
+                 \x20               self.end_headers()\n\
+                 \x20               self.wfile.write(body)\n\
+                 \x20               return\n\
                  \x20           open(sys.argv[6], 'w').close()\n\
-                 \x20           open(sys.argv[7], 'w').close()\n\
                  \x20       self.send_response(200 if known else 401)\n\
                  \x20       self.end_headers()\n\
                  \x20       self.wfile.flush()\n\
@@ -568,6 +619,47 @@ mod tests {
         assert!(restart_pending(&home), "until a GUI serves the home");
         next.record(port).expect("record");
         assert!(!restart_pending(&home));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gui_that_refuses_to_stop_says_why_at_once() {
+        let (directory, home) = home();
+        home.prepare().expect("home");
+        let asked = directory.path().join("asked");
+        let (mut gui, port) = gui(&home, "token", "token", &asked);
+        publish(&home, port, "token");
+        // A folder where the note goes, which the GUI cannot write over, as on a full disk.
+        std::fs::create_dir(home.path().join(RESTART)).expect("in the way");
+
+        let started = Instant::now();
+        let error = stop_within(&home, Duration::from_secs(10)).await.expect_err("refused");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "without waiting for the timeout"
+        );
+        assert!(error.to_string().contains("agent-gui would not stop: "), "{error}");
+        assert!(!asked.exists(), "the GUI did not agree");
+        assert!(gui.try_wait().expect("the stand-in").is_none(), "it still runs");
+    }
+
+    #[test]
+    fn a_gui_that_cannot_record_itself_leaves_the_restart_noted() {
+        let (_directory, home) = home();
+        let Claim::Claimed(instance) = claim(&home).expect("claim") else {
+            panic!("nothing else serves a new home");
+        };
+        note_restart(&home).expect("note");
+        // A folder where the record goes, which it cannot be renamed over.
+        std::fs::remove_file(home.path().join("gui.json")).expect("record");
+        std::fs::create_dir(home.path().join("gui.json")).expect("in the way");
+
+        assert!(instance.record(4321).is_err());
+        assert!(
+            restart_pending(&home),
+            "the GUI that failed to start does not take the note with it"
+        );
     }
 
     #[cfg(unix)]
