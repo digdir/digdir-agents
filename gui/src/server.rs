@@ -7,7 +7,7 @@ use agent::{
     control_api::Ended,
     gui::{
         AgentAction, CoreHandle, OpenError, TerminalHandle, TerminalInput, TerminalOutput,
-        instance::{CONTROL_HANDOFF_PATH, CONTROL_STOP_PATH},
+        instance::{CONTROL_HANDOFF_PATH, CONTROL_STOP_PATH, STOP_REFUSED},
     },
 };
 use axum::{
@@ -302,7 +302,7 @@ async fn control_stop(Extract(app): Extract<App>) -> Response {
     if let Err(error) = agent::gui::instance::note_restart(app.settings.home()) {
         return failed(
             &format!("agent-gui would not be started again after the update: {error}"),
-            None,
+            Some(STOP_REFUSED),
         );
     }
     tokio::spawn(async {
@@ -595,6 +595,12 @@ mod tests {
         std::fs::create_dir(server.home.path().join("gui.restart")).expect("in the way");
         let response = send(&server, Method::POST, CONTROL_STOP_PATH, &[(CONTROL_HEADER, "token")]).await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let refusal: serde_json::Value = serde_json::from_str(&body(response).await).expect("JSON");
+        assert_eq!(
+            refusal["code"].as_str(),
+            Some(STOP_REFUSED),
+            "so the update tells it from another program"
+        );
     }
 
     #[tokio::test]
