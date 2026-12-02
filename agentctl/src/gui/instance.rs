@@ -136,7 +136,7 @@ impl Instance {
         &self.control
     }
 
-    /// Records that this process serves on `port`.
+    /// Records that this process serves on `port`, which it has bound, and the token it accepts there.
     ///
     /// # Errors
     ///
@@ -195,13 +195,13 @@ pub fn claim(home: &ControlPlaneHome) -> Result<Claim, Error> {
         previous_port: recorded.and_then(|record| record.port),
         control: fresh_token(),
     };
-    // The record carries this GUI's token from the moment it holds the lock, with the last GUI's port, so the next GUI
-    // still finds that port if this one never listens.
+    // Until this GUI listens, the record keeps the last GUI's port, for the next GUI to try if this one never listens,
+    // and no token, since whatever has that port now must not be sent this GUI's. `record` publishes both together.
     write(
         &instance.path,
         &Record {
             port: instance.previous_port,
-            control: Some(instance.control.clone()),
+            control: None,
         },
     )?;
     Ok(Claim::Claimed(instance))
@@ -220,7 +220,8 @@ async fn stop_within(home: &ControlPlaneHome, timeout: Duration) -> Result<Held,
     let lock = lock_file(home)?;
     let path = home.path().join("gui.json");
     let deadline = Instant::now() + timeout;
-    let mut asked = false;
+    // The token of the last GUI that agreed to stop. Another GUI can take the lock between two looks, and is asked too.
+    let mut acknowledged: Option<String> = None;
     loop {
         match lock.try_lock() {
             Ok(()) => {
@@ -229,7 +230,7 @@ async fn stop_within(home: &ControlPlaneHome, timeout: Duration) -> Result<Held,
                 write(&path, &Record { port, control: None })?;
                 return Ok(Held {
                     _lock: lock,
-                    stopped: asked,
+                    stopped: acknowledged.is_some(),
                 });
             }
             Err(std::fs::TryLockError::WouldBlock) => {}
@@ -241,9 +242,13 @@ async fn stop_within(home: &ControlPlaneHome, timeout: Duration) -> Result<Held,
                 timeout.as_secs()
             )));
         }
-        // Only the GUI that holds the lock accepts the token in the record, once it has written it and listens.
-        if !asked && let Some(record) = read(&path) {
-            asked = record.request(CONTROL_STOP_PATH).await.is_ok();
+        // Only the GUI that holds the lock accepts the token in the record, which it writes once it listens.
+        if let Some(record) = read(&path)
+            && let Some(control) = record.control.clone()
+            && acknowledged.as_ref() != Some(&control)
+            && record.request(CONTROL_STOP_PATH).await.is_ok()
+        {
+            acknowledged = Some(control);
         }
         tokio::time::sleep(STOP_POLL).await;
     }
@@ -285,6 +290,20 @@ mod tests {
         (directory, home)
     }
 
+    /// Claims `home` once the lock its last holder dropped is free. A process another test starts holds a copy of every
+    /// open file from when it is created until it runs its program, the lock among them, so the lock can stay held for
+    /// a moment after it is dropped.
+    fn claim_once_free(home: &ControlPlaneHome) -> Instance {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match claim(home).expect("claim") {
+                Claim::Claimed(instance) => return instance,
+                Claim::Running(_) if Instant::now() < deadline => std::thread::sleep(STOP_POLL),
+                Claim::Running(record) => panic!("the lock stays held: {record:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_second_gui_finds_the_first_and_the_next_tries_its_port() {
         let (_directory, home) = home();
@@ -299,23 +318,39 @@ mod tests {
             starting,
             Record {
                 port: None,
-                control: Some(first.control().to_owned())
+                control: None
             },
-            "the record carries the token of the GUI that holds the lock before it listens"
+            "no token before the GUI listens"
         );
         first.record(4321).expect("record");
         let Claim::Running(found) = claim(&home).expect("claim") else {
             panic!("the first GUI still holds the home");
         };
-        assert_eq!(found.port, Some(4321));
+        assert_eq!(
+            found,
+            Record {
+                port: Some(4321),
+                control: Some(first.control().to_owned())
+            },
+            "the token comes with the port the GUI bound"
+        );
 
         let control = first.control().to_owned();
         drop(first);
-        let Claim::Claimed(next) = claim(&home).expect("claim") else {
-            panic!("the first GUI let go");
-        };
+        let next = claim_once_free(&home);
         assert_eq!(next.previous_port(), Some(4321));
         assert_ne!(next.control(), control, "each GUI has a token of its own");
+        let Claim::Running(starting) = claim(&home).expect("claim") else {
+            panic!("the next GUI holds the home");
+        };
+        assert_eq!(
+            starting,
+            Record {
+                port: Some(4321),
+                control: None
+            },
+            "the last GUI's port, which another program may have now, gets no token"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -331,12 +366,13 @@ mod tests {
             "a GUI started meanwhile has nothing to open"
         );
         drop(held);
-        assert!(matches!(claim(&home).expect("claim"), Claim::Claimed(_)));
+        claim_once_free(&home);
     }
 
-    /// A process that holds the home as a GUI does, and stops when asked with `control`, until the test ends.
+    /// A process that holds the home as a GUI does. Asked to stop with `exits`, it does. Asked with `stays`, as the GUI
+    /// that held the home before it would be, it agrees and keeps running. Either way it creates `asked`.
     #[cfg(unix)]
-    fn running_gui(home: &ControlPlaneHome, control: &str) -> (std::process::Child, u16) {
+    fn gui(home: &ControlPlaneHome, exits: &str, stays: &str, asked: &Path) -> (std::process::Child, u16) {
         use std::io::BufRead as _;
 
         let mut child = std::process::Command::new("python3")
@@ -348,11 +384,14 @@ mod tests {
                  fcntl.flock(lock, fcntl.LOCK_EX)\n\
                  class Handler(http.server.BaseHTTPRequestHandler):\n\
                  \x20   def do_POST(self):\n\
-                 \x20       stop = self.path == sys.argv[3] and self.headers.get(sys.argv[4]) == sys.argv[2]\n\
-                 \x20       self.send_response(200 if stop else 401)\n\
+                 \x20       given = self.headers.get(sys.argv[4]) if self.path == sys.argv[3] else None\n\
+                 \x20       known = given is not None and given in (sys.argv[2], sys.argv[5])\n\
+                 \x20       if known:\n\
+                 \x20           open(sys.argv[6], 'w').close()\n\
+                 \x20       self.send_response(200 if known else 401)\n\
                  \x20       self.end_headers()\n\
                  \x20       self.wfile.flush()\n\
-                 \x20       if stop:\n\
+                 \x20       if known and given == sys.argv[2]:\n\
                  \x20           os._exit(0)\n\
                  \x20   def log_message(self, *arguments):\n\
                  \x20       pass\n\
@@ -361,9 +400,11 @@ mod tests {
                  server.serve_forever()",
             ])
             .arg(home.path().join("gui.lock"))
-            .arg(control)
+            .arg(exits)
             .arg(CONTROL_STOP_PATH)
             .arg(CONTROL_HEADER)
+            .arg(stays)
+            .arg(asked)
             .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("a process standing in for the GUI");
@@ -375,17 +416,70 @@ mod tests {
         (child, port)
     }
 
+    /// A GUI that holds the home and exits when asked with `control`.
+    #[cfg(unix)]
+    fn running_gui(home: &ControlPlaneHome, control: &str) -> (std::process::Child, u16) {
+        gui(home, control, control, &home.path().join("asked"))
+    }
+
+    /// Records that a GUI with `control` listens on `port`, as the GUI does.
+    #[cfg(unix)]
+    fn publish(home: &ControlPlaneHome, port: u16, control: &str) {
+        let record = Record {
+            port: Some(port),
+            control: Some(control.into()),
+        };
+        write(&home.path().join("gui.json"), &record).expect("record");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_asks_again_when_another_gui_holds_the_home() {
+        let (directory, home) = home();
+        home.prepare().expect("home");
+        let asked = directory.path().join("asked");
+        // One stand-in plays both: the GUI the update asks first, which agrees and goes, and the GUI that takes the
+        // home before the update looks again, with a token of its own.
+        let (mut gui, port) = gui(&home, "second", "first", &asked);
+        publish(&home, port, "first");
+
+        let stopping = tokio::spawn({
+            let home = home.clone();
+            async move { stop_within(&home, Duration::from_secs(10)).await }
+        });
+        common::blocking::run("the second GUI taking the home", {
+            let home = home.clone();
+            move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !asked.exists() && Instant::now() < deadline {
+                    std::thread::sleep(STOP_POLL);
+                }
+                assert!(asked.exists(), "the update asked the first GUI");
+                publish(&home, port, "second");
+            }
+        })
+        .await
+        .expect("the second GUI took the home");
+
+        let held = stopping.await.expect("stop ran");
+        let exited = gui.try_wait().expect("the stand-in");
+        if exited.is_none() {
+            gui.kill().expect("stop the stand-in");
+        }
+        assert!(held.expect("the update holds the home").stopped);
+        assert!(
+            exited.is_some_and(|status| status.success()),
+            "the second GUI was asked to stop too"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn an_update_stops_the_gui_that_holds_the_lock() {
         let (_directory, home) = home();
         home.prepare().expect("home");
         let (mut gui, port) = running_gui(&home, "token");
-        let record = Record {
-            port: Some(port),
-            control: Some("token".into()),
-        };
-        write(&home.path().join("gui.json"), &record).expect("record");
+        publish(&home, port, "token");
 
         let held = stop(&home).await.expect("stopped");
 
@@ -405,7 +499,7 @@ mod tests {
             }
         );
         drop(held);
-        assert!(matches!(claim(&home).expect("claim"), Claim::Claimed(_)));
+        claim_once_free(&home);
     }
 
     #[cfg(unix)]
