@@ -136,7 +136,8 @@ impl Instance {
         &self.control
     }
 
-    /// Records that this process serves on `port`, which it has bound, and the token it accepts there.
+    /// Records that this process serves on `port`, which it has bound, and the token it accepts there. A GUI an update
+    /// stopped to restart is running again then, so this forgets that.
     ///
     /// # Errors
     ///
@@ -148,7 +149,10 @@ impl Instance {
                 port: Some(port),
                 control: Some(self.control.clone()),
             },
-        )
+        )?;
+        // A note left behind makes a later update start a GUI, which finds this one serving and exits.
+        let _ = std::fs::remove_file(self.path.with_file_name(RESTART));
+        Ok(())
     }
 }
 
@@ -161,8 +165,9 @@ fn write(path: &Path, record: &Record) -> Result<(), Error> {
     Ok(())
 }
 
-/// The file that says an update stopped the home's GUI, from the moment the GUI agrees until [`take_restart`]. It
-/// outlives an update that is interrupted, so the run that completes it starts the GUI again.
+/// The file that says an update stopped the home's GUI, from before the GUI is asked until a GUI serves the home again.
+/// It outlives an update that is interrupted, and a GUI that one update starts again but that exits because another
+/// update holds the home, so whichever update ends last starts the GUI.
 const RESTART: &str = "gui.restart";
 
 /// The home's GUI lock, which an update holds from before it switches releases until it ends, so that no GUI starts
@@ -212,7 +217,7 @@ pub fn claim(home: &ControlPlaneHome) -> Result<Claim, Error> {
 }
 
 /// Stops the GUI that serves `home`, if one does, and holds the home's GUI lock until the result is dropped. A GUI it
-/// stops is remembered for [`take_restart`].
+/// stops is remembered for [`restart_pending`].
 ///
 /// # Errors
 ///
@@ -247,24 +252,30 @@ async fn stop_within(home: &ControlPlaneHome, timeout: Duration) -> Result<Held,
                 timeout.as_secs()
             )));
         }
-        // Only the GUI that holds the lock accepts the token in the record, which it writes once it listens.
+        // Only the GUI that holds the lock accepts the token in the record, which it writes once it listens. The GUI is
+        // remembered before it is asked, so one that agrees is never lost because the note could not be written.
         if let Some(record) = read(&path)
             && let Some(control) = record.control.clone()
             && acknowledged.as_ref() != Some(&control)
-            && record.request(CONTROL_STOP_PATH).await.is_ok()
         {
-            std::fs::write(home.path().join(RESTART), [])?;
-            acknowledged = Some(control);
+            let restart = home.path().join(RESTART);
+            let noted = restart.exists();
+            std::fs::write(&restart, [])?;
+            if record.request(CONTROL_STOP_PATH).await.is_ok() {
+                acknowledged = Some(control);
+            } else if !noted {
+                let _ = std::fs::remove_file(&restart);
+            }
         }
         tokio::time::sleep(STOP_POLL).await;
     }
 }
 
-/// Whether an update stopped the home's GUI and it has not been started again, which this forgets. An update that
-/// resumes after an interruption finds what the interrupted run stopped.
+/// Whether an update stopped the home's GUI and no GUI has served the home since. An update that resumes after an
+/// interruption finds what the interrupted run stopped.
 #[must_use]
-pub fn take_restart(home: &ControlPlaneHome) -> bool {
-    std::fs::remove_file(home.path().join(RESTART)).is_ok()
+pub fn restart_pending(home: &ControlPlaneHome) -> bool {
+    home.path().join(RESTART).exists()
 }
 
 fn lock_file(home: &ControlPlaneHome) -> Result<File, Error> {
@@ -371,7 +382,7 @@ mod tests {
         let (_directory, home) = home();
         let held = stop(&home).await.expect("stop");
         assert!(!held.stopped);
-        assert!(!take_restart(&home), "nothing to start again");
+        assert!(!restart_pending(&home), "nothing to start again");
         let Claim::Running(record) = claim(&home).expect("claim") else {
             panic!("no GUI starts while the update holds the home");
         };
@@ -540,13 +551,32 @@ mod tests {
             }
         );
         drop(held);
-        // As an update that was interrupted once it had stopped the GUI finds when it resumes.
+        // As an update that was interrupted once it had stopped the GUI, or another update, finds it.
         assert!(
-            take_restart(&home),
+            restart_pending(&home),
             "the stopped GUI is remembered beyond the update's lock"
         );
-        assert!(!take_restart(&home), "and started again once");
-        claim_once_free(&home);
+        let next = claim_once_free(&home);
+        assert!(restart_pending(&home), "until a GUI serves the home");
+        next.record(port).expect("record");
+        assert!(!restart_pending(&home));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gui_keeps_running_when_its_restart_cannot_be_noted() {
+        let (directory, home) = home();
+        home.prepare().expect("home");
+        let asked = directory.path().join("asked");
+        let (mut gui, port) = gui(&home, "token", "token", &asked);
+        publish(&home, port, "token");
+        // A folder where the note goes, which it cannot be written over, as on a full disk.
+        std::fs::create_dir(home.path().join(RESTART)).expect("in the way");
+
+        assert!(stop_within(&home, Duration::from_secs(1)).await.is_err());
+
+        assert!(!asked.exists(), "the GUI was not asked to stop");
+        assert!(gui.try_wait().expect("the stand-in").is_none(), "it still runs");
     }
 
     #[cfg(unix)]
