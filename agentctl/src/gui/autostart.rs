@@ -177,53 +177,146 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    //! The registration is a `REG_SZ` value read and written as UTF-16, so a path in any language survives, which
+    //! `reg.exe`'s output in the console's code page would not.
+
+    use std::os::windows::ffi::OsStrExt as _;
+
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR},
+        System::Registry::{
+            HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+        },
+    };
+
     use super::Command;
 
-    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE: &str = "agentctl";
-
-    fn reg(arguments: &[&str]) -> std::io::Result<std::process::Output> {
-        let mut command = std::process::Command::new("reg.exe");
-        command.args(arguments).stdin(std::process::Stdio::null());
-        crate::local::process::configure_hidden(&mut command);
-        command.output()
-    }
 
     pub(super) fn enabled() -> bool {
         registered().is_some()
     }
 
     pub(super) fn registered() -> Option<Command> {
-        let output = reg(&["query", KEY, "/v", VALUE])
-            .ok()
-            .filter(|output| output.status.success())?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let line = text
-            .lines()
-            .find_map(|line| line.split_once("REG_SZ").map(|(_, value)| value))?;
-        super::quoted_command(line)
+        super::quoted_command(&read(KEY, VALUE).ok()??)
     }
 
     pub(super) fn set(command: Option<&Command>) -> Result<(), String> {
-        let output = match command {
-            Some(command) => {
-                let line = std::iter::once(format!("\"{}\"", command.program.display()))
-                    .chain(command.arguments.iter().map(|argument| format!("\"{argument}\"")))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                reg(&["add", KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &line, "/f"])
-            }
-            None if !enabled() => return Ok(()),
-            None => reg(&["delete", KEY, "/v", VALUE, "/f"]),
+        command
+            .map_or_else(|| delete(KEY, VALUE), |command| write(KEY, VALUE, &line(command)))
+            .map_err(|error| format!("could not change {VALUE} under HKEY_CURRENT_USER\\{KEY}: {error}"))
+    }
+
+    /// The program and each argument in double quotes, which Windows splits back into the same words.
+    pub(super) fn line(command: &Command) -> Vec<u16> {
+        let quoted = |word: &std::ffi::OsStr| {
+            std::iter::once(u16::from(b'"'))
+                .chain(word.encode_wide())
+                .chain([u16::from(b'"')])
+                .collect::<Vec<_>>()
+        };
+        let mut line = quoted(command.program.as_os_str());
+        for argument in &command.arguments {
+            line.push(u16::from(b' '));
+            line.extend(quoted(std::ffi::OsStr::new(argument)));
         }
-        .map_err(|error| format!("could not run reg.exe: {error}"))?;
-        if output.status.success() {
+        line
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    fn checked(status: WIN32_ERROR) -> std::io::Result<()> {
+        if status == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(format!(
-                "reg.exe failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+            Err(std::io::Error::from_raw_os_error(
+                i32::try_from(status).unwrap_or(i32::MAX),
             ))
+        }
+    }
+
+    /// The text of `value` under `key` in `HKEY_CURRENT_USER`, or `None` when there is none.
+    #[expect(unsafe_code, reason = "the registry is only reachable through the Windows API")]
+    pub(super) fn read(key: &str, value: &str) -> std::io::Result<Option<String>> {
+        let (key, value) = (wide(key), wide(value));
+        let mut buffer = Vec::<u16>::new();
+        loop {
+            let mut bytes = u32::try_from(buffer.len() * 2).map_err(std::io::Error::other)?;
+            let data = if buffer.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                buffer.as_mut_ptr().cast()
+            };
+            // SAFETY: `key` and `value` are NUL-terminated UTF-16 that outlive the call. `data` is null, which asks
+            // only for the size, or `buffer`, whose size in bytes `bytes` holds for the call to read and update.
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    data,
+                    &raw mut bytes,
+                )
+            };
+            match status {
+                ERROR_FILE_NOT_FOUND => return Ok(None),
+                ERROR_SUCCESS if !buffer.is_empty() => {
+                    buffer.truncate(usize::try_from(bytes).map_err(std::io::Error::other)? / 2);
+                    while buffer.last() == Some(&0) {
+                        buffer.pop();
+                    }
+                    return String::from_utf16(&buffer)
+                        .map(Some)
+                        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+                }
+                // `bytes` is the size the value needs: asked for, or grown since the last call.
+                ERROR_SUCCESS | ERROR_MORE_DATA => {
+                    buffer = vec![
+                        0;
+                        usize::try_from(bytes)
+                            .map_err(std::io::Error::other)?
+                            .div_ceil(2)
+                            .max(1)
+                    ];
+                }
+                status => return checked(status).map(|()| None),
+            }
+        }
+    }
+
+    /// Sets `value` under `key` in `HKEY_CURRENT_USER` to the text `line`, making the key if it is missing.
+    #[expect(unsafe_code, reason = "the registry is only reachable through the Windows API")]
+    pub(super) fn write(key: &str, value: &str, line: &[u16]) -> std::io::Result<()> {
+        let (key, value) = (wide(key), wide(value));
+        let data = line.iter().copied().chain([0]).collect::<Vec<u16>>();
+        let bytes = u32::try_from(data.len() * 2).map_err(std::io::Error::other)?;
+        // SAFETY: `key` and `value` are NUL-terminated UTF-16, and `data` is `bytes` long and ends in a NUL, as a
+        // `REG_SZ` must. All outlive the call, which only reads them.
+        checked(unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                REG_SZ,
+                data.as_ptr().cast(),
+                bytes,
+            )
+        })
+    }
+
+    /// Removes `value` under `key` in `HKEY_CURRENT_USER`, if it is there.
+    #[expect(unsafe_code, reason = "the registry is only reachable through the Windows API")]
+    pub(super) fn delete(key: &str, value: &str) -> std::io::Result<()> {
+        let (key, value) = (wide(key), wide(value));
+        // SAFETY: `key` and `value` are NUL-terminated UTF-16 that outlive the call.
+        match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) } {
+            ERROR_FILE_NOT_FOUND => Ok(()),
+            status => checked(status),
         }
     }
 }
@@ -321,6 +414,31 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_registration_keeps_paths_that_are_not_ascii() {
+        let key = format!(r"Software\digdir-agents-test-{}", std::process::id());
+        let command = Command {
+            program: PathBuf::from(r"C:\Users\Bjørn Ærlig\AppData\Local\Agent\releases\v1\agent-gui.exe"),
+            arguments: vec![
+                "--background".into(),
+                "--home".into(),
+                r"C:\Users\Bjørn Ærlig\.agent 日本".into(),
+            ],
+        };
+        let written = platform::write(&key, "agentctl", &platform::line(&command));
+        let read = platform::read(&key, "agentctl");
+        let deleted = platform::delete(&key, "agentctl");
+        let gone = platform::read(&key, "agentctl");
+        let _ = std::process::Command::new("reg.exe")
+            .args(["delete", &format!(r"HKCU\{key}"), "/f"])
+            .output();
+        written.expect("write");
+        assert_eq!(read.expect("read").as_deref().and_then(quoted_command), Some(command));
+        deleted.expect("delete");
+        assert_eq!(gone.expect("read after delete"), None);
+    }
 
     fn command() -> Command {
         Command {
