@@ -183,10 +183,10 @@ mod platform {
     const VALUE: &str = "agentctl";
 
     fn reg(arguments: &[&str]) -> std::io::Result<std::process::Output> {
-        std::process::Command::new("reg.exe")
-            .args(arguments)
-            .stdin(std::process::Stdio::null())
-            .output()
+        let mut command = std::process::Command::new("reg.exe");
+        command.args(arguments).stdin(std::process::Stdio::null());
+        crate::local::process::configure_hidden(&mut command);
+        command.output()
     }
 
     pub(super) fn enabled() -> bool {

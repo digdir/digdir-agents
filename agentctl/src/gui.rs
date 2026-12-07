@@ -672,6 +672,7 @@ async fn ssh_setup(alias: &str, agent: &str) -> Option<bool> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::local::process::configure_hidden(ssh.as_std_mut());
     match tokio::time::timeout(SSH_CHECK_TIMEOUT, ssh.output()).await {
         Ok(Ok(output)) if output.status.success() => Some(crate::ssh::resolves_through_agentctl(
             &String::from_utf8_lossy(&output.stdout),

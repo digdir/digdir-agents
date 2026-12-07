@@ -199,11 +199,14 @@ impl Settings {
 
     /// Runs `agentctl` with `arguments` on this home and waits for it, for a change it makes on the person's behalf.
     pub(crate) async fn agentctl(&self, arguments: &[&str]) -> Result<(), String> {
-        let output = tokio::process::Command::new(&self.agentctl)
+        let mut command = std::process::Command::new(&self.agentctl);
+        command
             .arg("--home")
             .arg(self.home.path())
             .args(arguments.iter().map(OsString::from))
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        agent::local::process::configure_hidden(&mut command);
+        let output = tokio::process::Command::from(command)
             .output()
             .await
             .map_err(|error| format!("could not run {}: {error}", self.agentctl.display()))?;

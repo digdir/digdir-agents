@@ -355,12 +355,14 @@ fn copy(text: &str) -> Result<(), String> {
     };
     let mut last = String::from("no clipboard command");
     for (program, arguments) in candidates {
-        let child = std::process::Command::new(program)
+        let mut command = std::process::Command::new(program);
+        command
             .args(*arguments)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+            .stderr(std::process::Stdio::null());
+        agent::local::process::configure_hidden(&mut command);
+        let child = command.spawn();
         let mut child = match child {
             Ok(child) => child,
             Err(error) => {
