@@ -211,8 +211,13 @@ mod platform {
     /// The program and each argument in double quotes, which Windows splits back into the same words.
     pub(super) fn line(command: &Command) -> Vec<u16> {
         let quoted = |word: &std::ffi::OsStr| {
+            let word = word.encode_wide().collect::<Vec<_>>();
+            // Windows reads a backslash before a `"` as escaping it, so the backslashes that end a word, as a home such
+            // as `D:\` does, are doubled. A word holds no `"`, since a Windows path cannot.
+            let ending = word.iter().rev().take_while(|&&unit| unit == u16::from(b'\\')).count();
             std::iter::once(u16::from(b'"'))
-                .chain(word.encode_wide())
+                .chain(word)
+                .chain(std::iter::repeat_n(u16::from(b'\\'), ending))
                 .chain([u16::from(b'"')])
                 .collect::<Vec<_>>()
         };
@@ -324,11 +329,19 @@ mod platform {
 /// The command a line of words in double quotes runs, as Windows' registration holds it.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn quoted_command(line: &str) -> Option<Command> {
-    let mut words = line.split('"').skip(1).step_by(2).map(str::to_owned);
+    let mut words = line.split('"').skip(1).step_by(2).map(unquoted);
     Some(Command {
         program: PathBuf::from(words.next()?),
         arguments: words.collect(),
     })
+}
+
+/// A word as Windows reads it from between double quotes, where the backslashes that end it are doubled. One written
+/// before they were keeps its single backslash.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn unquoted(word: &str) -> String {
+    let kept = word.trim_end_matches('\\');
+    format!("{kept}{}", "\\".repeat((word.len() - kept.len()).div_ceil(2)))
 }
 
 /// A `LaunchAgent` that runs `command` when the person logs in.
@@ -424,7 +437,7 @@ mod tests {
             arguments: vec![
                 "--background".into(),
                 "--home".into(),
-                r"C:\Users\Bjørn Ærlig\.agent 日本".into(),
+                r"C:\Users\Bjørn Ærlig\.agent 日本\".into(),
             ],
         };
         let written = platform::write(&key, "agentctl", &platform::line(&command));
@@ -435,9 +448,25 @@ mod tests {
             .args(["delete", &format!(r"HKCU\{key}"), "/f"])
             .output();
         written.expect("write");
-        assert_eq!(read.expect("read").as_deref().and_then(quoted_command), Some(command));
+        let read = read.expect("read").expect("a registration");
+        assert!(
+            read.ends_with(r#"日本\\""#),
+            "Windows reads one backslash before a quote as escaping it: {read}"
+        );
+        assert_eq!(quoted_command(&read), Some(command));
         deleted.expect("delete");
         assert_eq!(gone.expect("read after delete"), None);
+    }
+
+    #[test]
+    fn a_windows_registration_reads_a_word_ending_in_a_backslash_however_it_was_written() {
+        assert_eq!(unquoted(r"D:\\"), r"D:\");
+        assert_eq!(
+            unquoted(r"D:\"),
+            r"D:\",
+            "as written before the backslashes were doubled"
+        );
+        assert_eq!(unquoted(r"D:\a"), r"D:\a");
     }
 
     fn command() -> Command {
