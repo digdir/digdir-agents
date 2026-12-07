@@ -55,8 +55,7 @@ pub(crate) struct Settings {
     home: ControlPlaneHome,
     agentctl: PathBuf,
     checked: Mutex<Option<(Instant, UpdateView)>>,
-    /// Whether the GUI starts at login, kept since only this GUI changes it and asking the desktop can be slow, such
-    /// as running `reg.exe` on Windows.
+    /// Whether the GUI starts at login, kept since only this GUI changes it and asking the desktop can be slow.
     start_at_login: AtomicBool,
 }
 
@@ -104,11 +103,15 @@ impl Settings {
                     .into(),
             };
         }
-        if let Some((at, view)) = &*self.lock()
-            && (at.elapsed() < CHECK_INTERVAL || matches!(view, UpdateView::Running { .. }))
-        {
-            return view.clone();
-        }
+        let seen = {
+            let checked = self.lock();
+            if let Some((at, view)) = &*checked
+                && (at.elapsed() < CHECK_INTERVAL || matches!(view, UpdateView::Running { .. }))
+            {
+                return view.clone();
+            }
+            checked.as_ref().map(|(at, _)| *at)
+        };
         let view = match InstallPaths::resolve() {
             Ok(paths) => match agent::upgrade::available_update(&paths).await {
                 Ok((_, Some(version))) => UpdateView::Available { version },
@@ -121,7 +124,15 @@ impl Settings {
                 reason: error.to_string(),
             },
         };
-        *self.lock() = Some((Instant::now(), view.clone()));
+        let mut checked = self.lock();
+        // The tray and a page can check at once, and an update may have started meanwhile. What was stored since this
+        // check began is newer, so it stays, and an update that is running is never shown as available again.
+        if let Some((at, newer)) = &*checked
+            && Some(*at) != seen
+        {
+            return newer.clone();
+        }
+        *checked = Some((Instant::now(), view.clone()));
         view
     }
 
