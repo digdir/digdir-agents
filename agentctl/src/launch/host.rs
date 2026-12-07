@@ -3,8 +3,10 @@
 
 use std::ffi::{OsStr, OsString};
 
-/// The opener under WSL, a Windows program reached through the Windows `PATH`.
-pub(super) const WSL_OPENER: &str = "rundll32.exe";
+/// The program that runs Windows' URL protocol handler, which opens an address
+/// in the application its scheme belongs to. Under WSL it is reached through
+/// the Windows `PATH`.
+pub(super) const WINDOWS_OPENER: &str = "rundll32.exe";
 
 /// Hands `url` to the program that opens addresses on this operating system,
 /// and names that program.
@@ -49,15 +51,11 @@ impl Opener {
 fn opener(variable: impl Fn(&str) -> Option<OsString>) -> Opener {
     if cfg!(target_os = "macos") {
         Opener::new("open", &[], true)
-    } else if cfg!(target_os = "windows") {
-        // Explorer exits with 1 even when it opened the address, so there only
-        // a failure to start it tells.
-        Opener::new("explorer", &[], false)
-    } else if wsl(variable) {
-        // Explorer started from WSL opens a folder instead of an address with
-        // a long query string, such as a sign-in link; the URL protocol
-        // handler opens any address in the default browser.
-        Opener::new(WSL_OPENER, &["url.dll,FileProtocolHandler"], true)
+    } else if cfg!(target_os = "windows") || wsl(variable) {
+        // Explorer reads `=` in its command line as a separator, so it opens
+        // nothing, or a folder, for an address with one, such as a sign-in
+        // link's query or the GUI's handoff.
+        Opener::new(WINDOWS_OPENER, &["url.dll,FileProtocolHandler"], true)
     } else {
         Opener::new("xdg-open", &[], true)
     }
@@ -83,8 +81,8 @@ pub fn launch_blocked(variable: impl Fn(&str) -> Option<OsString>) -> Option<Str
         if set("SSH_CONNECTION") || set("SSH_TTY") {
             return Some("this terminal is reached over SSH, so it would open on that machine".into());
         }
-        (wsl && crate::local::process::find_executable(variable("PATH").as_deref(), &[WSL_OPENER]).is_none())
-            .then(|| format!("{WSL_OPENER} is not on PATH, so nothing here reaches the Windows desktop"))
+        (wsl && crate::local::process::find_executable(variable("PATH").as_deref(), &[WINDOWS_OPENER]).is_none())
+            .then(|| format!("{WINDOWS_OPENER} is not on PATH, so nothing here reaches the Windows desktop"))
     } else {
         (!set("DISPLAY") && !set("WAYLAND_DISPLAY")).then(|| "this terminal has no display to open windows on".into())
     }
@@ -135,7 +133,7 @@ mod tests {
         assert!(!wsl(only(&[("WSL_DISTRO_NAME", "")])));
         assert_eq!(launch_blocked(with_path(windows.path(), UNDER_WSL)), None);
         assert!(
-            launch_blocked(only(UNDER_WSL)).is_some_and(|reason| reason.contains(WSL_OPENER)),
+            launch_blocked(only(UNDER_WSL)).is_some_and(|reason| reason.contains(WINDOWS_OPENER)),
             "appendWindowsPath=false leaves no Windows program to open with"
         );
         assert!(
@@ -154,8 +152,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn under_wsl_addresses_open_with_the_windows_url_handler() {
-        assert_eq!(opener(only(UNDER_WSL)).program, WSL_OPENER);
+        assert_eq!(opener(only(UNDER_WSL)).program, WINDOWS_OPENER);
         assert_eq!(opener(only(&[])).program, "xdg-open");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_addresses_open_with_the_url_handler() {
+        assert_eq!(opener(only(&[])).program, WINDOWS_OPENER);
     }
 
     #[cfg(any(target_os = "macos", windows))]
