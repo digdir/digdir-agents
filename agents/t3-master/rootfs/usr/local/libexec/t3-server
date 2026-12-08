@@ -36,17 +36,23 @@ mkdir -p "${userdata}"
 [[ -e "${userdata}/agentctl-sandboxes.json" ]] \
   || printf '{\n  "settings": {\n    "manifestRoots": ["/home/agent/workers"]\n  }\n}\n' >"${userdata}/agentctl-sandboxes.json"
 
-# Install the T3 Code build the home brings, once per version.
-build=t3-0.1.6-preview.20261102.3-linux-x64
-sha256=07f38a4c0ab4d51da9801b002d5d6b82621af738336843e5660c92c7a095622d
+# Install the T3 Code build, once per version. It is the fork's release, downloaded unless the home brings the archive.
+# Workers install the same release, since T3 Code gives them the server of its own version.
+version=0.1.14-preview.20261206.76
+build=t3-${version}-linux-x64
+sha256=c25901763acec0485eeb4fda3b7f43da15f86421532ba887909c1beecebcecd4
 archive=/home/agent/.local/share/t3-build/${build}.tar.gz
 install=/home/agent/.local/opt/t3
 if [[ ! -x "${install}/${build}/t3" ]]; then
+  if [[ ! -e "${archive}" ]]; then
+    mkdir -p "${archive%/*}"
+    curl -fsSL --retry 5 -o "${archive}.part" \
+      "https://github.com/martinothamar/t3code/releases/download/v${version}/${build}.tar.gz"
+    mv "${archive}.part" "${archive}"
+  fi
   echo "${sha256}  ${archive}" | sha256sum -c -
   mkdir -p "${install}"
   tar -xzf "${archive}" -C "${install}"
 fi
 
-# This build is not published, so workers get the published server instead of trying to download this version.
-export T3CODE_REMOTE_SERVER_VERSION=0.1.6-preview.20261101.39
 exec "${install}/${build}/t3" serve --host 127.0.0.1 --port 3773 --base-dir /home/agent/.t3

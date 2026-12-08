@@ -26,9 +26,10 @@ The steps were run on Windows 11 with a build of `main` at `2d646ba` plus
   `agentd` refuses to start it elsewhere.
 - Room for it: 10 CPUs, 24 GiB of memory and up to 160 GiB of disk as the manifest is written. Lower them in a
   variant when you run fewer or smaller workers.
-- The T3 Code build. The fork's build with `delegate_task` to sandboxes has no release yet, so the definition takes
-  it from `agents/t3-master/home/.local/share/t3-build/`, which Git ignores. Put
-  `t3-0.1.6-preview.20261102.3-linux-x64.tar.gz` there.
+- Nothing for T3 Code itself. The orchestrator downloads the fork's release `0.1.14-preview.20261206.76` at its
+  first boot and checks its checksum. To run a build with no release, put its archive in
+  `agents/t3-master/home/.local/share/t3-build/`, which Git ignores, and set `version` and `sha256` in
+  [t3-server](../../agents/t3-master/rootfs/usr/local/libexec/t3-server).
 
 ## 1. Start the orchestrator
 
@@ -65,7 +66,7 @@ agentctl ssh t3-master -- agentctl claude list
 ```text
 ● t3-server.service - T3 Code server and web client on the guest loopback
      Active: active (running)
-             ├─ 687 /home/agent/.local/opt/t3/t3-0.1.6-preview.20261102.3-linux-x64/t3 serve --host 127.0.0.1 --port 3773 --base-dir /home/agent/.t3
+             ├─ 687 /home/agent/.local/opt/t3/t3-0.1.14-preview.20261206.76-linux-x64/t3 serve --host 127.0.0.1 --port 3773 --base-dir /home/agent/.t3
              ├─ 877 /usr/local/bin/agentd --home /home/agent/.agent
 NAME     STORED  AGENTS
 default  yes     -
@@ -219,8 +220,6 @@ there. `agentctl delete agent/t3-master` removes them with the workers.
 - **Joining an agent that already runs.** An agent on the host is a sibling of `t3-master`, and a sandbox cannot
   reach its siblings until agents can be peers ([#278](https://github.com/digdir/digdir-agents/issues/278)). Only
   workers the orchestrator creates itself can take delegated tasks.
-- **A released T3 Code build.** The build comes from a local archive, and T3 Code installs its published server
-  `0.1.6-preview.20261101.39` in the workers.
 - **A change to the definition needs a new agent.** `agentd` does not rebuild an image when its Dockerfile changes.
   Delete and apply `t3-master` again, which also deletes its threads.
 
