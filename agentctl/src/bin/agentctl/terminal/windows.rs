@@ -213,7 +213,7 @@ impl Drop for Input {
             SetEvent(self.stop.as_raw_handle());
         }
         if let Some(reader) = self.reader.take() {
-            reader.join().ok();
+            stop(reader);
         }
         // SAFETY: As above.
         unsafe {
@@ -233,10 +233,38 @@ fn stdin_is_console() -> bool {
     unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &raw mut mode) != 0 }
 }
 
+/// Waits for `reader` to end once it has been told to stop.
+///
+/// A read of the console can still wait for input, when another program sharing the console took what the reader
+/// counted before it read it. Nothing but new input or a cancel ends that read.
+#[expect(
+    unsafe_code,
+    reason = "cancelling a thread's read is only reachable through the Windows API"
+)]
+fn stop(reader: JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+
+    while !reader.is_finished() {
+        // SAFETY: The thread's handle is open until it is joined. Cancelling a thread with no read pending does
+        // nothing.
+        unsafe {
+            CancelSynchronousIo(reader.as_raw_handle());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    reader.join().ok();
+}
+
 /// Reads `console` and sends what it does to `sender` until `stop` is set, the receiver closes, or reading fails.
 fn read(console: &OwnedHandle, stop: &OwnedHandle, sender: &mpsc::Sender<std::io::Result<Local>>) {
     let mut vt_input = VtInput::default();
+    // The size can change after the relayed terminal took it and before the console reports changes, so the reader
+    // sends it first.
     let mut size = super::size();
+    if sender.blocking_send(Ok(Local::Resize(size))).is_err() {
+        return;
+    }
     let mut records = vec![INPUT_RECORD::default(); READ_RECORDS];
     loop {
         let read = match wait_and_read(console, stop, &mut records) {
@@ -276,7 +304,7 @@ fn wait_and_read(
     records: &mut [INPUT_RECORD],
 ) -> std::io::Result<Option<usize>> {
     use windows_sys::Win32::{
-        Foundation::WAIT_OBJECT_0,
+        Foundation::{ERROR_OPERATION_ABORTED, WAIT_OBJECT_0},
         System::{
             Console::{GetNumberOfConsoleInputEvents, ReadConsoleInputW},
             Threading::{INFINITE, WaitForMultipleObjects},
@@ -306,7 +334,12 @@ fn wait_and_read(
         let mut read = 0;
         // SAFETY: `records` holds at least `wanted` records, and `read` outlives the call that writes it.
         if unsafe { ReadConsoleInputW(console.as_raw_handle(), records.as_mut_ptr(), wanted, &raw mut read) } == 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            // `stop` cancelled a read that was waiting for input.
+            if error.raw_os_error() == i32::try_from(ERROR_OPERATION_ABORTED).ok() {
+                return Ok(None);
+            }
+            return Err(error);
         }
         return Ok(Some(usize::try_from(read).unwrap_or(records.len())));
     }
@@ -398,6 +431,9 @@ mod tests {
         assert_eq!(record(&resized()).collect::<Vec<_>>(), vec![Record::Resized]);
     }
 
+    /// Held by each test that reads the console, since every handle to it reads the one input queue.
+    static CONSOLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Has this process attached to a console, making one when it has none, as when a CI runner starts it.
     #[expect(unsafe_code, reason = "the console is only reachable through the Windows API")]
     fn console() {
@@ -442,6 +478,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_console_sends_its_input_as_a_terminal_does_until_dropped() -> Result<(), Box<dyn std::error::Error>> {
+        let _console = CONSOLE.lock().await;
         console();
         let input = Input::open_console()?;
         let before = input.restore;
@@ -450,6 +487,11 @@ mod tests {
         assert_eq!(during & ENABLE_QUICK_EDIT_MODE, before & ENABLE_QUICK_EDIT_MODE);
 
         let mut input = input;
+        // The size first, as it may have changed since the relayed terminal took it.
+        match tokio::time::timeout(Duration::from_secs(5), input.next()).await?? {
+            Some(Local::Resize(size)) => assert_eq!(size, super::super::size()),
+            _ => return Err("the console's size did not come first".into()),
+        }
         // The up arrow, as the console sends it, with a size change that changes nothing and a key's release around
         // it.
         let mut records: Vec<_> = "\x1b[A".encode_utf16().map(|unit| key(true, 0, unit)).collect();
@@ -476,6 +518,43 @@ mod tests {
             GetConsoleMode(console.as_raw_handle(), &raw mut after);
         }
         assert_eq!(after, before, "the console's mode is put back");
+        Ok(())
+    }
+
+    #[test]
+    #[expect(unsafe_code, reason = "the console is only reachable through the Windows API")]
+    fn stopping_ends_a_read_that_waits_for_input() -> Result<(), Box<dyn std::error::Error>> {
+        use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, ReadConsoleInputW};
+
+        let _console = CONSOLE.blocking_lock();
+        console();
+        let input = Input::open_console()?;
+        let console = std::sync::Arc::clone(&input.console);
+        drop(input);
+        // SAFETY: The handle is open while `console` is.
+        unsafe {
+            FlushConsoleInputBuffer(console.as_raw_handle());
+        }
+        let reading = std::sync::Arc::clone(&console);
+        #[expect(clippy::disallowed_methods, reason = "the test stands in for the reader thread")]
+        let reader = std::thread::spawn(move || {
+            let mut record = INPUT_RECORD::default();
+            let mut read = 0;
+            // SAFETY: The handle is open while `reading` is, and both buffers outlive the call.
+            unsafe { ReadConsoleInputW(reading.as_raw_handle(), &raw mut record, 1, &raw mut read) };
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!reader.is_finished(), "the read waits for input");
+        let (stopped, done) = std::sync::mpsc::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a stop that never ends fails the test rather than hangs it"
+        )]
+        std::thread::spawn(move || {
+            super::stop(reader);
+            stopped.send(()).ok();
+        });
+        done.recv_timeout(Duration::from_secs(5))?;
         Ok(())
     }
 }
