@@ -4,6 +4,8 @@
 mod unix;
 #[cfg(any(windows, test))]
 mod utf8;
+#[cfg(any(windows, test))]
+mod vt_input;
 #[cfg(windows)]
 mod windows;
 
@@ -119,6 +121,7 @@ pub(crate) fn size() -> TerminalSize {
 ///
 /// Returns an error when this is not an interactive terminal, or the connection to agentd fails.
 pub(crate) async fn relay(terminal: RemoteTerminal, mut on_output: impl AsyncFnMut(&[u8])) -> Result<Ended, Error> {
+    // Dropped last, after raw mode, since on Windows it puts back the console's whole input mode as it found it.
     let mut local = Input::open()?;
     // Dropped after raw mode, whose last sequences it still interprets.
     #[cfg(windows)]
