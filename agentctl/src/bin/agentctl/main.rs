@@ -1374,7 +1374,9 @@ async fn exec_command(
             Ended::Detached => return Ok(ExitCode::SUCCESS),
             // Such as a command that does not exist, which is no session's.
             Ended::Error(message) => return Err(Error::Invalid(message).into()),
-            Ended::SignedIn(_) | Ended::NotKept(_) => return Err(Error::Invalid(AS_A_SIGN_IN.into()).into()),
+            Ended::SignedIn(_) | Ended::NotKept(_) => {
+                return Err(Error::Invalid(agent::client::AS_A_SIGN_IN.into()).into());
+            }
         }
     } else {
         // As `ssh` does, a pipe or a file reaches the command without asking, since nothing else
@@ -2024,7 +2026,7 @@ async fn stream_execution_with(
                         return Err(Error::Invalid("the command was stopped".into()));
                     }
                     Output::Ended(Ended::SignedIn(_) | Ended::NotKept(_)) => {
-                        return Err(Error::Invalid(AS_A_SIGN_IN.into()));
+                        return Err(Error::Invalid(agent::client::AS_A_SIGN_IN.into()));
                     }
                 }
             }
@@ -2230,12 +2232,7 @@ fn inference_error(error: Error) -> CommandError {
 /// run state, Ready or stopped, and returns it then; or until a terminal
 /// error, the timeout, or Ctrl-C.
 async fn wait_until_converged(client: &Client, name: &str, timeout: Duration) -> CommandResult<Agent> {
-    converge_shown(&progress::Wait::start(), client, name, timeout).await
-}
-
-/// Waits until `name` converges, showing its progress as `wait` does.
-async fn converge_shown(wait: &progress::Wait, client: &Client, name: &str, timeout: Duration) -> CommandResult<Agent> {
-    let waited = wait
+    let waited = progress::Wait::start()
         .until(client, name, tokio::time::timeout(timeout, client.converge(name)))
         .await;
     let Ok(converged) = waited else {
@@ -2243,7 +2240,9 @@ async fn converge_shown(wait: &progress::Wait, client: &Client, name: &str, time
             Some(agent) if agent.spec.is_stopped() => {
                 format!("timed out waiting for agent {name:?} to stop; agentd keeps stopping it")
             }
-            agent => wait_timeout_message(name, agent.as_ref().and_then(|agent| agent.status.ready_condition())),
+            agent => {
+                agent::client::ready_timeout(name, agent.as_ref().and_then(|agent| agent.status.ready_condition()))
+            }
         }));
     };
     converged.map_err(CommandError::from)
@@ -2431,16 +2430,6 @@ async fn restart(client: &Client, target: RunStateTarget, now: bool) -> CommandR
     }
     println!("agent/{name} restarted");
     Ok(())
-}
-
-fn wait_timeout_message(name: &str, ready: Option<&agent::Condition>) -> String {
-    let Some(ready) = ready else {
-        return format!("timed out waiting for agent {name:?} to become Ready; no Ready condition was reported");
-    };
-    format!(
-        "timed out waiting for agent {name:?} to become Ready: {}",
-        ready.summary()
-    )
 }
 
 /// Parses `--mount SOURCE[:TARGET]`. The target is what follows the last `:` before a `/`, so a
@@ -2910,9 +2899,6 @@ async fn login(
     println!("{} login {} stored{source}", stored.provider, stored.login);
     Ok(())
 }
-
-/// Why a program's stream failed that agentd ended as only a sign-in's ends.
-pub(crate) const AS_A_SIGN_IN: &str = "agentd ended the program as a sign-in";
 
 /// Signs in to `harness` in a short-lived agent and has agentd store the login as `name`, for a
 /// machine without the harness's own command.
@@ -4028,23 +4014,6 @@ mod tests {
         assert_eq!(parse_duration("2h").expect("hours"), Duration::from_hours(2));
         assert!(parse_duration("0s").is_err());
         assert!(parse_duration("forever").is_err());
-    }
-
-    #[test]
-    fn wait_timeout_reports_the_last_ready_diagnostic() {
-        let condition = agent::Condition {
-            kind: "Ready".into(),
-            status: agent::ConditionStatus::False,
-            reason: "SecretMissing".into(),
-            message: ".env does not define required variable \"GITHUB_TOKEN\"".into(),
-            last_transition_time: None,
-        };
-
-        let message = wait_timeout_message("worker", Some(&condition));
-        assert!(
-            message.contains("\"worker\"") && message.contains("SecretMissing") && message.contains(&condition.message),
-            "{message}"
-        );
     }
 
     #[test]

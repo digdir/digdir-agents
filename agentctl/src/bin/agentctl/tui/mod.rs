@@ -1118,7 +1118,7 @@ async fn exec(client: &Client, agent: &str) -> Result<(), Error> {
         agent::control_api::Ended::Exited(_) | agent::control_api::Ended::Detached => Ok(()),
         agent::control_api::Ended::Error(message) => Err(Error::Session(message)),
         agent::control_api::Ended::SignedIn(_) | agent::control_api::Ended::NotKept(_) => {
-            Err(Error::Session(crate::AS_A_SIGN_IN.into()))
+            Err(Error::Session(agent::client::AS_A_SIGN_IN.into()))
         }
     }
 }

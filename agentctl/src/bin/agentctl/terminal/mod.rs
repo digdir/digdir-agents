@@ -1,4 +1,7 @@
 //! Relays this terminal to a terminal agentd serves, such as a session's or a sign-in's.
+//!
+//! Only what a client that owns a real terminal needs is here. What any client does when a stream ends, such as
+//! attaching again after agentd stops, is in [`agent::client`], so other clients such as the GUI behave the same.
 
 #[cfg(unix)]
 mod unix;
@@ -14,7 +17,7 @@ use unix::Input;
 #[cfg(windows)]
 use windows::Input;
 
-use std::{io::Write as _, time::Duration};
+use std::io::Write as _;
 
 use agent::{
     Error,
@@ -27,10 +30,6 @@ use bytes::Bytes;
 use sandbox::terminal::TerminalSize;
 use tokio::io::AsyncWriteExt as _;
 
-/// How long an attachment waits for agentd to come back after it stopped, such as for an upgrade, before it starts
-/// agentd itself.
-const REATTACH_WAIT: Duration = Duration::from_secs(30);
-
 /// What this terminal does while it is relayed.
 enum Local {
     /// Bytes typed or pasted.
@@ -39,8 +38,8 @@ enum Local {
     Resize(TerminalSize),
 }
 
-/// Attaches this terminal to the session `name` of `agent` until the person detaches or the session ends. When
-/// agentd stops meanwhile, as it does for an upgrade, it attaches again once agentd is back.
+/// Attaches this terminal to the session `name` of `agent` until the person detaches or the session ends, attaching
+/// again when agentd stops meanwhile, as [`agent::client::attach_session`] does.
 ///
 /// # Errors
 ///
@@ -51,23 +50,24 @@ pub(crate) async fn attach_session(
     agent: &str,
     name: &SessionName,
 ) -> Result<(), Error> {
-    loop {
-        let (_session, terminal) = client.attach_session(agent, name.clone(), size()).await?;
-        match relay(terminal, async |_| {}).await {
-            Ok(Ended::Exited(0) | Ended::Detached) => return Ok(()),
-            Ok(Ended::Exited(code)) => {
-                return Err(Error::Session(format!(
-                    "the session's terminal exited with code {code}"
-                )));
-            }
-            Ok(ended) if ended.agentd_stopped() => {}
-            Ok(Ended::Error(message)) => return Err(Error::Session(message)),
-            Ok(Ended::SignedIn(_) | Ended::NotKept(_)) => return Err(Error::Session(crate::AS_A_SIGN_IN.into())),
-            // agentd went away without saying so, such as when it was killed.
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
-            Err(error) => return Err(error),
-        }
-        wait_for_agentd(home, client).await?;
+    let daemon = agent::local::daemon::beside(&std::env::current_exe()?);
+    agent::client::attach_session(home, client, &daemon, agent, name, &mut ThisTerminal).await
+}
+
+/// This process's terminal, as a frontend for a session.
+struct ThisTerminal;
+
+impl agent::client::AttachFrontend for ThisTerminal {
+    fn size(&self) -> TerminalSize {
+        size()
+    }
+
+    async fn relay(&mut self, program: RemoteProgram) -> Result<Ended, Error> {
+        relay(program, async |_| {}).await
+    }
+
+    fn waiting_for_agentd(&mut self) {
+        eprintln!("agentd stopped. Attaching again once it is back.");
     }
 }
 
@@ -84,24 +84,6 @@ pub(crate) async fn run(client: &Client, agent: &str, command: Vec<String>) -> R
     };
     let terminal = client.open_terminal(agent, spec, size()).await?;
     relay(terminal, async |_| {}).await
-}
-
-/// Waits for agentd to answer again, saying so when it takes more than a moment, and starts it when it does not
-/// come back by itself. An upgrade starts the new agentd itself, so this waits for that first.
-async fn wait_for_agentd(home: &ControlPlaneHome, client: &Client) -> Result<(), Error> {
-    let started = tokio::time::Instant::now();
-    let mut told = false;
-    while started.elapsed() < REATTACH_WAIT {
-        if let Ok(daemon) = client.health().await {
-            return daemon.require_compatible();
-        }
-        if !told && started.elapsed() >= Duration::from_secs(1) {
-            eprintln!("agentd stopped. Attaching again once it is back.");
-            told = true;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    crate::ensure_daemon(home, client).await
 }
 
 /// This terminal's size, to start a relayed terminal with.

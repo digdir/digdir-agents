@@ -147,6 +147,8 @@ empty `output` frame, which fails once the client has gone.
 
 A sign-in runs a program that signs in to a service, such as `claude setup-token` or `gh auth login`, in a short-lived
 agent whose image has it, so the host needs none of these programs. `agentd` keeps the credential it signs in to.
+`agent::client::sign_in` takes the client's side of the steps below, and leaves the client to show the terminal and
+open the pages.
 
 1. The client runs the sign-in's agent with `authentication.v1.signInAgent` and waits until it is ready. The agent is
    ephemeral, so it is deleted with everything in it once the client's connection for it closes.
@@ -214,8 +216,9 @@ to keep a session from idling. The tmux server runs in a session of its own, so 
 A program that is not a session's ends with `agentd`, since it is the Execution, and so does a connection to a port.
 `agentctl port-forward` keeps listening, and the next connection it accepts makes its call once `agentd` is back.
 
-`agentctl attach` and the TUI attach again when an attachment ends because `agentd` stopped, once `agentd` answers
-again. They wait 30 seconds for it, and then start it. tmux redraws the screen, so the person sees a flicker rather
+A client that attaches with `agent::client::attach_session`, as `agentctl attach` and the TUI do, attaches again when
+an attachment ends because `agentd` stopped, once `agentd` answers again. It waits 30 seconds for it, and then starts
+it. tmux redraws the screen, so the person sees a flicker rather
 than losing the session. Against an `agentd` from another build they say why instead.
 
 ## A client from another build
