@@ -54,8 +54,9 @@ pub struct SignInFailure {
 
 /// Runs the sign-in for `keep` in a short-lived agent, shown in `frontend`.
 ///
-/// The outer result says whether the agent started, the inner one what agentd kept. The agent is deleted, with
-/// everything signed in inside it, before this returns.
+/// The outer result says whether the agent started, the inner one what agentd kept. Returning lets go of the agent,
+/// and agentd then deletes it with everything signed in inside it. agentd does that on its own time, or when it next
+/// starts if the deletion fails, so the agent may still exist for a while after this returns.
 ///
 /// # Errors
 ///
@@ -69,19 +70,23 @@ pub async fn sign_in(
     // The agent is ephemeral, so agentd deletes it once the lease is dropped or this process ends, however it ends.
     let (ran, _lease) = client.run_sign_in(sign_in.definition).await?;
     let name = ran.agent.metadata.name;
+    // Only getting ready is timed, not what the frontend does around it, so an agent that becomes ready just in time
+    // is not given up while the frontend shows its last progress.
     let ready = async {
-        client.converge(&name).await?;
-        client.ensure_execution(&name, WaitPolicy::UntilConverged).await?;
-        Ok(())
+        let converged = async {
+            client.converge(&name).await?;
+            client.ensure_execution(&name, WaitPolicy::UntilConverged).await
+        };
+        let Ok(converged) = tokio::time::timeout(START_TIMEOUT, converged).await else {
+            let agent = client.get(&name).await.ok();
+            return Err(Error::Invalid(super::ready_timeout(
+                &name,
+                agent.as_ref().and_then(|agent| agent.status.ready_condition()),
+            )));
+        };
+        converged.map(|_| ())
     };
-    let Ok(ready) = tokio::time::timeout(START_TIMEOUT, frontend.getting_ready(&name, ready)).await else {
-        let agent = client.get(&name).await.ok();
-        return Err(Error::Invalid(super::ready_timeout(
-            &name,
-            agent.as_ref().and_then(|agent| agent.status.ready_condition()),
-        )));
-    };
-    ready?;
+    frontend.getting_ready(&name, ready).await?;
 
     let failed = |error: Error| SignInFailure {
         error: Box::new(error),

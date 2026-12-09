@@ -14,8 +14,7 @@ use sandbox::terminal::TerminalSize;
 use crate::CommandResult;
 
 /// Runs the sign-in for `keep` in a short-lived agent to sign in to `service`, with the person at this terminal and
-/// its sign-in page opening in this machine's browser. The outer result says whether the agent started, the inner one
-/// what agentd kept. The agent is deleted, with everything signed in inside it, before this returns.
+/// its sign-in page opening in this machine's browser. The results are those of [`agent::client::sign_in`].
 pub(crate) async fn sign_in(client: &Client, service: &str, keep: Keep) -> CommandResult<Result<Kept, SignInFailure>> {
     let mut frontend = ThisTerminal {
         client,
