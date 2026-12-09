@@ -3102,6 +3102,24 @@ async fn execution_target_waits_for_agent_convergence() {
     fixture.task.abort();
 }
 
+#[tokio::test(flavor = "local")]
+async fn a_connection_asked_for_in_one_sandbox_never_reaches_another() {
+    let fixture = waiting([], NO_BACKGROUND_PASSES).await;
+    fixture
+        .execution
+        .ensure("worker", WaitPolicy::FirstPass)
+        .await
+        .expect("ready execution target");
+    let another: ::sandbox::SandboxId = "00000000-0000-4000-8000-000000000001".parse().expect("a sandbox ID");
+
+    let Err(refused) = fixture.execution.dial("worker", 8080, Some(&another)).await else {
+        panic!("a connection reached another sandbox");
+    };
+
+    assert!(refused.to_string().contains("another sandbox"), "{refused}");
+    fixture.task.abort();
+}
+
 /// The `Ready` and `SandboxReady` conditions after one pass whose sandbox fails with a guest I/O
 /// error while the host filesystem holding it has `disk`.
 async fn conditions_after_an_io_error(disk: DiskSpace) -> Vec<(String, String, String)> {

@@ -261,6 +261,9 @@ pub(crate) struct AgentExecParams {
 pub(crate) struct AgentDialParams {
     pub name: String,
     pub port: u16,
+    /// The sandbox the agent must still run in, so a connection never reaches another agent of the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<::sandbox::SandboxId>,
 }
 
 #[derive(Deserialize, Serialize)]

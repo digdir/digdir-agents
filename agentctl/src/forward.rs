@@ -73,8 +73,9 @@ pub struct PortForward {
 
 impl PortForward {
     /// Binds the local listener and has agentd connect each connection it accepts to the guest of the agent `agent`,
-    /// until stopped. `assignment` is the sandbox the agent had when the forward started, which [`Self::assignment`]
-    /// returns, so a client can stop a forward whose agent was made again.
+    /// until stopped. `assignment` is the sandbox the agent had when the forward started. Connections reach only that
+    /// sandbox, so an agent made again under the same name gets none, and [`Self::assignment`] returns it, so a client
+    /// can stop such a forward.
     ///
     /// # Errors
     ///
@@ -93,6 +94,7 @@ impl PortForward {
         let task = tokio::task::spawn_local(accept_loop(
             client,
             agent.clone(),
+            assignment.id().cloned(),
             spec.guest_port,
             listener,
             Rc::clone(&status),
@@ -155,9 +157,12 @@ impl Drop for PortForward {
     }
 }
 
+/// Connects each connection `listener` accepts to `guest_port` in the agent `agent`'s guest, while the agent runs in
+/// `sandbox`, the one it ran in when the forward started. Another agent of the same name is another guest.
 async fn accept_loop(
     client: Client,
     agent: String,
+    sandbox: Option<::sandbox::SandboxId>,
     guest_port: u16,
     listener: TcpListener,
     status: Rc<RefCell<Option<String>>>,
@@ -177,11 +182,12 @@ async fn accept_loop(
         };
         let client = Rc::clone(&client);
         let agent = agent.clone();
+        let sandbox = sandbox.clone();
         let status = Rc::clone(&status);
         // Connecting waits for agentd and the guest, which must not hold up the next connection.
         relays.spawn_local(async move {
             let relayed = async {
-                let mut guest = client.dial(&agent, guest_port).await?;
+                let mut guest = client.dial(&agent, guest_port, sandbox.as_ref()).await?;
                 *status.borrow_mut() = None;
                 tokio::io::copy_bidirectional(&mut stream, &mut guest).await?;
                 Ok::<(), Error>(())
@@ -210,7 +216,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut guest = client.dial(agent, guest_port).await?;
+    let mut guest = client.dial(agent, guest_port, None).await?;
     tokio::io::copy_bidirectional(&mut tokio::io::join(reader, writer), &mut guest).await?;
     Ok(())
 }

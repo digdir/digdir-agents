@@ -102,13 +102,18 @@ impl ExecutionService {
     ///
     /// Returns an error when the agent is missing, deleting, stopped or not Ready, or nothing in the guest accepts
     /// the connection.
-    pub async fn dial(&self, name: &str, port: u16) -> Result<DialedConnection, Error> {
+    pub async fn dial(&self, name: &str, port: u16, expected: Option<&SandboxId>) -> Result<DialedConnection, Error> {
         let (record, target) = self.ready(name).await?;
         let id = target
             .sandbox
             .id()
             .cloned()
             .ok_or_else(|| Error::Invalid(format!("Agent {name:?} has no materialized sandbox")))?;
+        if expected.is_some_and(|expected| *expected != id) {
+            return Err(Error::Invalid(format!(
+                "Agent {name:?} now runs in another sandbox than when this connection was asked for. Start it again"
+            )));
+        }
         let kept = self.dialers.borrow().get(&id).and_then(Weak::upgrade);
         if let Some(dialer) = kept {
             match dialer.connect(GUEST_LOOPBACK, port).await {

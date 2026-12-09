@@ -14,9 +14,8 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, WriteHalf},
     time::Instant,
 };
-use zeroize::Zeroizing;
 
-use crate::Error;
+use crate::{Error, sign_in::Shown};
 
 use super::{
     frames::{AGENTD_STOPPING, Ended, Frame, FrameReader, write_frame},
@@ -113,25 +112,29 @@ impl Program {
 }
 
 impl Program {
-    /// This program, but once it exits with 0, its stream ends with what `finish` makes of all it showed, instead of
-    /// with its exit. A sign-in ends that way, with what agentd kept, as the client may not hold its credential.
+    /// This program, but once it exits with 0, its stream ends with what `finish` makes of what it showed, as `shown`
+    /// keeps it, instead of with its exit. A sign-in ends that way, with what agentd kept, as the client may not hold
+    /// its credential.
     #[must_use]
-    pub fn finishing<F>(self, finish: F) -> Self
+    pub fn finishing<F>(self, shown: Shown, finish: F) -> Self
     where
-        F: FnOnce(Zeroizing<Vec<u8>>) -> LocalFuture<'static, Ended> + 'static,
+        F: FnOnce(Shown) -> LocalFuture<'static, Ended> + 'static,
     {
         let Self { io, events, process } = self;
-        let shown = Zeroizing::new(Vec::new());
         let events = futures_util::stream::unfold(
-            (events, shown, Some(finish)),
+            (events, Some(shown), Some(finish)),
             |(mut events, mut shown, mut finish)| async move {
                 let event = match events.next().await? {
                     Ok(ProgramEvent::Output(bytes)) => {
-                        shown.extend_from_slice(&bytes);
+                        if let Some(shown) = &mut shown {
+                            shown.push(&bytes);
+                        }
                         Ok(ProgramEvent::Output(bytes))
                     }
-                    Ok(ProgramEvent::Exited(0)) if let Some(finish) = finish.take() => {
-                        let shown = std::mem::replace(&mut shown, Zeroizing::new(Vec::new()));
+                    Ok(ProgramEvent::Exited(0))
+                        if let Some(finish) = finish.take()
+                            && let Some(shown) = shown.take() =>
+                    {
                         Ok(ProgramEvent::Ended(finish(shown).await))
                     }
                     event => event,
@@ -193,11 +196,12 @@ where
 /// client's frames, which pushes back on the client.
 const MAX_QUEUED_INPUT: usize = 64 * 1024;
 
-/// How long a program in a terminal may leave a full queue of input untaken before the relay reads the client's
-/// frames again and drops the input in them, as a terminal does when its input buffer is full. Otherwise a client that
-/// detaches or goes away behind that input would go unnoticed, and its terminal would stay open, for as long as the
-/// program does not read. An execution's input is a file or a pipe, of which no byte may go missing, so it only ever
-/// pushes back.
+/// How long a program may leave a full queue of input untaken while the relay reads none of the client's frames.
+/// Behind that input, a client that detaches or goes away would go unnoticed for as long as the program does not read,
+/// and the program would stay. A program in a terminal then has the client's frames read again and the input in them
+/// dropped, as a terminal does when its input buffer is full. A command's input is a file or a pipe, of which no byte
+/// may go missing, so it only ever pushes back, and the client is sent an empty output frame instead, which fails once
+/// the client has gone. Each [`INPUT_STALL`] that passes without the program taking input sends another.
 const INPUT_STALL: Duration = Duration::from_secs(5);
 
 /// `agentd` has asked the program to exit, and says why once it has.
@@ -295,7 +299,11 @@ where
             () = server.shutdown_requested(), if running => {
                 detaching = Some(detach(&*process, Ended::Error(AGENTD_STOPPING.into())).await);
             }
-            () = sleep_until(stall), if stall.is_some() => client.stalled = true,
+            () = sleep_until(stall), if stall.is_some() => {
+                if client.stall() && drawing.is_none() {
+                    drawing = draw(&client, &mut writer, Bytes::new(), Frame::Output);
+                }
+            }
             () = sleep_until(deadline), if deadline.is_some() => {
                 let Some(detaching) = detaching.as_mut() else { continue };
                 if detaching.killed {
@@ -407,11 +415,23 @@ impl Client {
         self.queued.len() >= MAX_QUEUED_INPUT
     }
 
-    /// When to stop waiting for a program in a terminal while a full queue keeps the client's frames unread.
+    /// When to stop waiting for the program while a full queue keeps the client's frames unread, as [`INPUT_STALL`]
+    /// says.
     fn stalls_at(&self) -> Option<Instant> {
         self.full_since
-            .filter(|_| self.takes == Takes::Terminal && self.reading && !self.takes_frames())
+            .filter(|_| self.reading && !self.takes_frames())
             .map(|since| since + INPUT_STALL)
+    }
+
+    /// The program has left a full queue untaken for [`INPUT_STALL`]. Says whether to learn if the client is still
+    /// there, for a command, whose input is never dropped.
+    fn stall(&mut self) -> bool {
+        if self.takes == Takes::Terminal {
+            self.stalled = true;
+            return false;
+        }
+        self.full_since = Some(Instant::now());
+        true
     }
 
     /// The program took what it was handed, so a full queue gets [`INPUT_STALL`] again from now.
@@ -531,7 +551,11 @@ async fn kill(process: &dyn ProgramProcess) {
 }
 
 /// Writes output as frames made by `frame`, each at most the largest payload. `false` when the client is gone.
+/// Writes `bytes` as frames made by `frame`, and no bytes as one empty frame. Says whether the client took them.
 async fn write_output<W: AsyncWrite + Unpin>(writer: &mut W, bytes: Bytes, frame: fn(Bytes) -> Frame) -> bool {
+    if bytes.is_empty() {
+        return write_frame(writer, &frame(bytes)).await.is_ok();
+    }
     for piece in super::frames::pieces(bytes) {
         if write_frame(writer, &frame(piece)).await.is_err() {
             return false;

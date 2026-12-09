@@ -216,10 +216,15 @@ impl StreamApi for Streams {
         })
     }
 
-    fn dial<'a>(&'a self, agent: &'a str, port: u16) -> LocalFuture<'a, Result<Box<dyn GuestBytes>, Error>> {
+    fn dial<'a>(
+        &'a self,
+        agent: &'a str,
+        port: u16,
+        sandbox: Option<&'a ::sandbox::SandboxId>,
+    ) -> LocalFuture<'a, Result<Box<dyn GuestBytes>, Error>> {
         Box::pin(async move {
             let admitted = self.connections.admit(agent, false)?;
-            let dialed = self.executions.dial(agent, port).await?;
+            let dialed = self.executions.dial(agent, port, sandbox).await?;
             Ok(Box::new(Connection {
                 dialed,
                 _admitted: admitted,
@@ -267,7 +272,8 @@ impl Streams {
         let program = self.open_terminal(agent, spec, size).await?;
         let executions = self.executions.clone();
         let agent = agent.to_owned();
-        Ok(program.finishing(move |shown| {
+        let shown = sign_in.shown();
+        Ok(program.finishing(shown, move |shown| {
             Box::pin(async move {
                 let artifact = match &sign_in.artifact {
                     Some(path) => match read_file(&executions, &agent, path.as_str()).await {
@@ -276,7 +282,8 @@ impl Streams {
                     },
                     None => None,
                 };
-                let kept = match sign_in.credential(&shown, artifact.as_ref().map(|artifact| artifact.as_slice())) {
+                let artifact = artifact.as_ref().map(|artifact| artifact.as_slice());
+                let kept = match sign_in.credential(shown.as_bytes(), artifact) {
                     Ok(credential) => keep(credential).await,
                     Err(error) => Err(error),
                 };

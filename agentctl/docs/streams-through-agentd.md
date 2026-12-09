@@ -61,7 +61,7 @@ interprets the output, which comes from the untrusted sandbox. It only cuts it i
 | `resize` | client | rows and columns, each a big-endian `u16` | a terminal | The client's terminal changed size |
 | `detach` | client | none | a terminal | The client is leaving and wants the terminal reset first |
 | `end of input` | client | none | an execution with input | Standard input ended |
-| `output` | `agentd` | bytes | | What the program drew, or wrote to standard output |
+| `output` | `agentd` | bytes | | What the program drew, or wrote to standard output. An empty one shows nothing, as below |
 | `error output` | `agentd` | bytes | | What an execution wrote to standard error. A terminal mixes it into its output |
 | `ended` | `agentd` | JSON with one field: `exited`, `detached`, `error`, `signedIn` or `notKept` | | The last frame before `agentd` closes the connection |
 
@@ -133,7 +133,9 @@ frames until `end of input`. Without it, the command reads none, so it never wai
 
 Input to a command is a file or a pipe, of which no byte may go missing, so it only ever pushes back on the client,
 however long the command leaves it untaken. Closing the connection ends the command, as detaching ends a terminal's
-program.
+program. While the command leaves its input untaken, `agentd` reads none of the client's frames, and the client's
+close waits behind the input it sent. So after five seconds of that, and every five seconds after, `agentd` sends an
+empty `output` frame, which fails once the client has gone.
 
 ## Sign-ins
 
@@ -146,16 +148,23 @@ agent whose image has it, so the host needs none of these programs. `agentd` kee
    What to keep decides the sign-in, and `agentd` refuses an agent that was not run from that sign-in's definition.
 3. The program runs in a terminal relayed to the client, which opens each sign-in page it shows in the person's
    browser. Only the pages the sign-in names as its own open.
-4. When the program exits signed in, `agentd` reads the credential from what it showed or from a file it left, keeps
-   it as the login, and wakes the agents that use it. The stream ends with `signedIn` and what `agentd` kept, without
+4. When the program exits signed in, `agentd` reads the credential from a file it left or, for a sign-in that leaves
+   none, from the end of what it showed. That is the only time it keeps what a sign-in shows, and it keeps only the
+   last megabyte, so a sign-in left open while it redraws costs no more. `agentd` keeps the credential as the login,
+   and wakes the agents that use it. The stream ends with `signedIn` and what `agentd` kept, without
    the credential. When `agentd` cannot keep it, the stream ends with `notKept` and why, so the client can say that the
    service may have issued a credential that nobody holds.
 
 The client never needs the credential, so a person confirms in the sign-in itself whatever only they can tell, such
 as whom a GitHub token acts as. A program that prints its credential on screen, as `claude setup-token` does, still
-shows it to the person at the terminal, but the client keeps nothing.
+shows it to the person at the terminal. The client keeps only the end of what the sign-in showed, to find its links in,
+and both ends keep it in memory they zero once done.
 
 ## Connections to ports
+
+`agentctl port-forward` resolves its agent once, when it starts, and its calls name that agent's sandbox, which
+`agentd` checks. An agent deleted and made again under the same name is another sandbox, so a forward never reaches
+it.
 
 `agentd` keeps one guest dialer per sandbox, whose one connection to the sandbox carries every connection to its ports.
 A sandbox whose runtime restarted no longer answers its old dialer, so a connection that fails through the kept dialer
@@ -183,9 +192,13 @@ other calls stay responsive while they run. That holds because `agentd`'s Unix s
 
 A stream lives in `agentd`, so it ends when `agentd` does.
 
-An upgrade refuses to start while a session is attached. The relay is not why. After an upgrade `agentd` relaunches
-every quiescent session so that its harness runs with the new hooks, and that would restart the harness under the
-person using it. `agentd` also refuses new streams while it prepares for an upgrade, as it refuses other changes.
+An upgrade refuses to start while a stream is open whose program would end with `agentd` and that nothing starts
+again: a terminal of its own, a command or a sign-in. The person would lose it, and a sign-in the credential it is
+signing in to. A session's terminal holds no upgrade back by itself, since the session's attached client does: after
+an upgrade `agentd` relaunches every quiescent session so that its harness runs with the new hooks, which would restart
+the harness under the person using it. A connection to a port holds none back either. The server in the guest
+outlives `agentd`, and `agentctl port-forward`, `ssh` and VNC clients connect again. `agentd` also refuses new streams
+while it prepares for an upgrade, as it refuses other changes.
 
 When `agentd` shuts down for another reason, it detaches every terminal so the sessions stay, and sends `ended` with
 an error saying it is stopping. When it crashes, Microsandbox ends its Executions for it: the guest kills the process

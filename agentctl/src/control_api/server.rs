@@ -585,8 +585,14 @@ pub trait StreamApi {
         input: bool,
     ) -> LocalFuture<'a, Result<Program, Error>>;
 
-    /// Connects to `port` on the loopback interface of an agent's guest.
-    fn dial<'a>(&'a self, agent: &'a str, port: u16) -> LocalFuture<'a, Result<Box<dyn GuestBytes>, Error>>;
+    /// Connects to `port` on the loopback interface of an agent's guest. With `sandbox`, only while the agent still
+    /// runs in that sandbox.
+    fn dial<'a>(
+        &'a self,
+        agent: &'a str,
+        port: u16,
+        sandbox: Option<&'a ::sandbox::SandboxId>,
+    ) -> LocalFuture<'a, Result<Box<dyn GuestBytes>, Error>>;
 
     /// Runs `sign_in` in a terminal in the agent it runs in. Once it exits signed in, its credential goes to `keep`,
     /// and the stream ends with what that kept, or why it kept nothing.
@@ -1157,7 +1163,10 @@ impl Server {
                 if params.port == 0 {
                     return Err(invalid("port must not be zero"));
                 }
-                let guest = streams.dial(&params.name, params.port).await.map_err(refused)?;
+                let guest = streams
+                    .dial(&params.name, params.port, params.sandbox.as_ref())
+                    .await
+                    .map_err(refused)?;
                 Ok((nothing(), Stream::Bytes(guest)))
             }
         }

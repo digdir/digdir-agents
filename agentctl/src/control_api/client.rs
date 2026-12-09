@@ -844,18 +844,26 @@ impl Client {
     }
 
     /// Connects to `port` on the loopback interface of the agent `name`'s guest. The stream then carries the
-    /// connection's bytes both ways, and shutting down its writing ends what this side sends, as with TCP.
+    /// connection's bytes both ways, and shutting down its writing ends what this side sends, as with TCP. With
+    /// `sandbox`, only while the agent still runs in that sandbox.
     ///
     /// # Errors
     ///
-    /// Returns an error when the agent is not Ready, nothing in the guest accepts the connection, or the call fails.
-    pub async fn dial(&self, name: &str, port: u16) -> Result<GuestStream, Error> {
+    /// Returns an error when the agent is not Ready, runs in another sandbox than `sandbox`, nothing in the guest
+    /// accepts the connection, or the call fails.
+    pub async fn dial(
+        &self,
+        name: &str,
+        port: u16,
+        sandbox: Option<&::sandbox::SandboxId>,
+    ) -> Result<GuestStream, Error> {
         let (_result, stream): (serde_json::Value, _) = self
             .exchange_buffered(
                 METHOD_AGENT_DIAL,
                 AgentDialParams {
                     name: name.into(),
                     port,
+                    sandbox: sandbox.cloned(),
                 },
             )
             .await?;
@@ -1052,7 +1060,12 @@ impl ProgramOutput {
     /// lost, as when `agentd` stopped without saying so, and a client may connect again. Anything that is not a frame
     /// `agentd` sends is [`std::io::ErrorKind::InvalidData`].
     pub async fn next(&mut self) -> Result<Output, Error> {
-        match self.frames.next().await.map_err(connection_lost)? {
+        let mut frame = self.frames.next().await.map_err(connection_lost)?;
+        // An empty one shows nothing. agentd sends it to learn whether the client is still there.
+        while matches!(&frame, Some(Frame::Output(bytes)) if bytes.is_empty()) {
+            frame = self.frames.next().await.map_err(connection_lost)?;
+        }
+        match frame {
             Some(Frame::Output(bytes)) => Ok(Output::Bytes(bytes)),
             Some(Frame::ErrorOutput(bytes)) => Ok(Output::ErrorBytes(bytes)),
             Some(Frame::Ended(ended)) => Ok(Output::Ended(ended)),

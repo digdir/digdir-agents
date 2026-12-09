@@ -2033,6 +2033,19 @@ impl sandbox::execution::ExecutionInput for FakeStdin {
     }
 }
 
+/// The input of a command that never reads it.
+struct DeafStdin;
+
+impl sandbox::execution::ExecutionInput for DeafStdin {
+    fn write_input(&self, _bytes: bytes::Bytes) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn close_input(&self) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        Box::pin(std::future::pending())
+    }
+}
+
 /// A command that exits as soon as it is asked to.
 struct FakeCommand {
     events: CommandEvents,
@@ -2132,8 +2145,13 @@ impl StreamApi for FakeStreams {
             if !input {
                 let _sent = events.send(Ok(ExecutionEvent::Stdout(command.join(" ").into())));
             }
-            let stdin = input
-                .then(|| Rc::new(FakeStdin { events: events.clone() }) as Rc<dyn sandbox::execution::ExecutionInput>);
+            let stdin = input.then(|| {
+                if self.deaf {
+                    Rc::new(DeafStdin) as Rc<dyn sandbox::execution::ExecutionInput>
+                } else {
+                    Rc::new(FakeStdin { events: events.clone() }) as Rc<dyn sandbox::execution::ExecutionInput>
+                }
+            });
             Ok(Program::execution(
                 stdin,
                 received(receiver),
@@ -2146,9 +2164,15 @@ impl StreamApi for FakeStreams {
     }
 
     /// Connects to port 8080, where [`EchoConnection`] listens, and to no other.
-    fn dial<'a>(&'a self, agent: &'a str, port: u16) -> LocalFuture<'a, Result<Box<dyn GuestBytes>, Error>> {
+    fn dial<'a>(
+        &'a self,
+        agent: &'a str,
+        port: u16,
+        sandbox: Option<&'a ::sandbox::SandboxId>,
+    ) -> LocalFuture<'a, Result<Box<dyn GuestBytes>, Error>> {
         Box::pin(async move {
-            self.calls.borrow_mut().push(format!("dial {agent}:{port}"));
+            let in_sandbox = sandbox.map_or_else(String::new, |sandbox| format!(" in {sandbox}"));
+            self.calls.borrow_mut().push(format!("dial {agent}:{port}{in_sandbox}"));
             if port != 8080 {
                 return Err(Error::Invalid(format!("nothing listens on port {port}")));
             }
@@ -2169,9 +2193,9 @@ impl StreamApi for FakeStreams {
             self.calls
                 .borrow_mut()
                 .push(format!("sign in to {} in {agent}", sign_in.definition));
-            Ok(program.finishing(|shown| {
+            Ok(program.finishing(agent::sign_in::Shown::new(1024), |shown| {
                 Box::pin(async move {
-                    let credential = zeroize::Zeroizing::new(String::from_utf8_lossy(&shown).into_owned());
+                    let credential = zeroize::Zeroizing::new(String::from_utf8_lossy(shown.as_bytes()).into_owned());
                     keep(credential)
                         .await
                         .map_or_else(|error| Ended::NotKept(error.to_string()), Ended::SignedIn)
@@ -2673,11 +2697,37 @@ async fn closing_a_commands_connection_ends_the_command() {
     streams.wait_for("terminate").await;
 }
 
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn closing_a_commands_connection_ends_the_command_while_its_input_waits() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        deaf: true,
+        ..FakeStreams::default()
+    });
+    let command = fixture
+        .client
+        .exec("worker", vec!["sleep".into()], true)
+        .await
+        .expect("exec");
+    let (mut input, output) = command.split();
+    // More than the relay holds, so it stops reading the client.
+    let piece = bytes::Bytes::from(vec![b'x'; 16 * 1024]);
+    for _ in 0..8 {
+        let sent = tokio::time::timeout(Duration::from_secs(1), input.input(piece.clone())).await;
+        if sent.is_err() {
+            break;
+        }
+    }
+
+    drop((input, output));
+
+    streams.wait_for("terminate").await;
+}
+
 #[tokio::test(flavor = "local")]
 async fn a_connection_to_a_port_carries_bytes_both_ways_and_its_end() {
     use tokio::io::AsyncReadExt as _;
     let (fixture, streams) = api_with_streams(FakeStreams::default());
-    let mut connection = fixture.client.dial("worker", 8080).await.expect("dial");
+    let mut connection = fixture.client.dial("worker", 8080, None).await.expect("dial");
 
     connection.write_all(b"GET / HTTP/1.0\r\n\r\n").await.expect("write");
     connection.shutdown().await.expect("end of what the client sends");
@@ -2688,10 +2738,22 @@ async fn a_connection_to_a_port_carries_bytes_both_ways_and_its_end() {
         .expect("read until the guest closes");
 
     assert_eq!(echoed, b"GET / HTTP/1.0\r\n\r\n");
-    assert_eq!(streams.calls(), ["dial worker:8080"]);
-    let refused = fixture.client.dial("worker", 9).await.expect_err("nothing listens");
+    let sandbox: ::sandbox::SandboxId = "00000000-0000-4000-8000-000000000001".parse().expect("a sandbox ID");
+    drop(fixture.client.dial("worker", 8080, Some(&sandbox)).await.expect("dial"));
+    assert_eq!(
+        streams.calls(),
+        [
+            "dial worker:8080",
+            "dial worker:8080 in 00000000-0000-4000-8000-000000000001"
+        ]
+    );
+    let refused = fixture
+        .client
+        .dial("worker", 9, None)
+        .await
+        .expect_err("nothing listens");
     assert!(refused.to_string().contains("nothing listens on port 9"), "{refused}");
-    let error = fixture.client.dial("worker", 0).await.expect_err("port 0");
+    let error = fixture.client.dial("worker", 0, None).await.expect_err("port 0");
     assert!(
         matches!(&error, Error::Rpc(error) if error.is_invalid_params()),
         "{error:?}"

@@ -9,10 +9,13 @@ use agent::{
     Error,
     control_api::{AgentLease, Client, Ended},
     control_plane::WaitPolicy,
-    sign_in::{Keep, Kept, SandboxSignIn},
+    sign_in::{Keep, Kept, SandboxSignIn, Shown},
 };
 
 use crate::CommandResult;
+
+/// The most of what a sign-in shows that is kept to find its links in, ending with what it showed last.
+const LINKS_SHOWN: usize = 64 * 1024;
 
 /// How long a sign-in agent may take to start, which includes pulling its image the first time.
 const START_TIMEOUT: Duration = Duration::from_mins(20);
@@ -58,12 +61,13 @@ impl<'a> SignInAgent<'a> {
             .sign_in(&self.name, keep, crate::terminal::size())
             .await
             .map_err(failed)?;
-        let mut output = Vec::new();
+        // The program may show its credential, and its links are on its last lines.
+        let mut output = Shown::new(LINKS_SHOWN);
         let mut opened = BTreeSet::new();
         let ended = crate::terminal::relay(terminal, async |bytes: &[u8]| {
             if open_links {
-                output.extend_from_slice(bytes);
-                open_new_links(sign_in, &output, &mut opened).await;
+                output.push(bytes);
+                open_new_links(sign_in, output.as_bytes(), &mut opened).await;
             }
         })
         .await
