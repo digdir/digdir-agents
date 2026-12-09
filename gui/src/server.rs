@@ -413,6 +413,8 @@ fn ended(reason: &Ended) -> Message {
         Ended::Exited(code) => serde_json::json!({ "exited": code }),
         Ended::Detached => serde_json::json!({ "detached": true }),
         Ended::Error(message) => serde_json::json!({ "error": message }),
+        // Only a sign-in ends this way, and the page attaches to sessions.
+        Ended::SignedIn(_) | Ended::NotKept(_) => serde_json::json!({ "error": agent::client::AS_A_SIGN_IN }),
     };
     Message::Text(serde_json::json!({ "ended": reason }).to_string().into())
 }

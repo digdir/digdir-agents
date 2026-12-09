@@ -22,12 +22,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     Harness, RunState,
-    control_api::{Client, Ended, Output, RemoteTerminal},
+    control_api::{Client, Ended, Output, RemoteProgram},
     control_plane::WaitPolicy,
+    forward::{ForwardSpec, PortForward},
     launch::{Editor, Launch},
     local::home::ControlPlaneHome,
     resources::Resources,
-    sandbox::forward::{ForwardSpec, PortForward},
     sessions::{Session, SessionName, SessionRequest},
 };
 
@@ -649,7 +649,7 @@ async fn desktop_forward(context: &Context, agent: &str) -> Outcome<String> {
         local_port: 0,
         guest_port,
     };
-    let forward = PortForward::start(context.options.home.path().to_path_buf(), target.sandbox, spec)
+    let forward = PortForward::start((*context.client).clone(), agent.to_owned(), target.sandbox, spec)
         .await
         .map_err(|error| error.to_string())?;
     // Another open of the same desktop may have finished while this one started, and its forward is kept.
@@ -702,7 +702,7 @@ async fn open_terminal(client: &Client, agent: &str, name: SessionName, size: Te
 ///
 /// Output and input wait apart, since a program that is busy drawing may take no input until its output is read.
 async fn relay(
-    terminal: RemoteTerminal,
+    terminal: RemoteProgram,
     output: mpsc::Sender<TerminalOutput>,
     mut input: mpsc::Receiver<TerminalInput>,
 ) {
@@ -710,7 +710,8 @@ async fn relay(
     let reading = async {
         loop {
             let ended = match reader.next().await {
-                Ok(Output::Bytes(bytes)) => {
+                // A terminal mixes standard error into its output, so agentd sends none apart.
+                Ok(Output::Bytes(bytes) | Output::ErrorBytes(bytes)) => {
                     if output.send(TerminalOutput::Bytes(bytes)).await.is_err() {
                         return;
                     }
