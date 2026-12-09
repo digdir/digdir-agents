@@ -24,7 +24,7 @@ use super::{
 
 /// How long a program has to exit after it is asked to, before it is killed. tmux's client detaches at once on
 /// `SIGTERM`, so this only matters for a program that ignores it, such as an interactive shell.
-const DETACH_GRACE: Duration = Duration::from_secs(2);
+pub(super) const DETACH_GRACE: Duration = Duration::from_secs(2);
 
 /// What a call opened for its client, which its connection carries from the response on.
 pub enum Stream {

@@ -4,6 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
+    future::Future,
     rc::Rc,
     time::Duration,
 };
@@ -11,10 +12,13 @@ use std::{
 use futures_util::StreamExt as _;
 use sandbox::{
     LocalFuture, SandboxHandle,
-    execution::{ExecutionEvent, ExecutionId, StartedExecution},
+    execution::{ExecutionEvent, ExecutionEventStream, ExecutionId, StartedExecution},
     terminal::{StartedTerminalExecution, TerminalSize},
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::Instant,
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -26,7 +30,7 @@ use crate::{
 
 use super::{
     frames::Ended,
-    relay::{GuestBytes, Program, ProgramProcess},
+    relay::{DETACH_GRACE, GuestBytes, Program, ProgramProcess},
     server::{KeepCredential, StreamApi},
 };
 
@@ -298,16 +302,39 @@ impl Streams {
 /// allocated once, so a copy is never left unzeroed when it grows.
 const MAX_ARTIFACT: usize = 1024 * 1024;
 
-/// How long agentd waits to read a sign-in's credential file. Until it has, the sign-in holds its agent and any upgrade.
+/// How long agentd waits to read a sign-in's credential file, from asking the sandbox to read it. Until it has, the
+/// sign-in holds its agent and any upgrade.
 const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The contents of the file at `path` in the agent `agent`'s sandbox, which must be read within [`ARTIFACT_TIMEOUT`]
-/// and hold no more than [`MAX_ARTIFACT`] bytes. The command reading it is killed when it is not.
+/// and hold no more than [`MAX_ARTIFACT`] bytes.
 async fn read_file(executions: &ExecutionService, agent: &str, path: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let (sandbox, mut execution) = executions.exec(agent, &["/bin/cat".into(), path.into()], false).await?;
+    let deadline = Instant::now() + ARTIFACT_TIMEOUT;
+    let (sandbox, execution) = tokio::time::timeout_at(
+        deadline,
+        executions.exec(agent, &["/bin/cat".into(), path.into()], false),
+    )
+    .await
+    .map_err(|_| not_read_in_time())??;
+    read_artifact(execution.events, deadline, || sandbox.kill_execution(&execution.id)).await
+}
+
+/// Reads a credential file from the `events` of the command that prints it, until `deadline`. When the file is too
+/// large or the deadline passes, it kills the command, waiting at most [`DETACH_GRACE`] for the sandbox to take it, so
+/// a sandbox that stops answering holds the sign-in no longer than that.
+async fn read_artifact<K, F, E>(
+    mut events: ExecutionEventStream,
+    deadline: Instant,
+    kill: K,
+) -> Result<Zeroizing<Vec<u8>>, Error>
+where
+    K: FnOnce() -> F,
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
     let mut contents = Zeroizing::new(Vec::with_capacity(MAX_ARTIFACT));
     let read = async {
-        while let Some(event) = execution.events.next().await {
+        while let Some(event) = events.next().await {
             match event? {
                 ExecutionEvent::Stdout(bytes) if contents.len() + bytes.len() > MAX_ARTIFACT => {
                     return Err(Error::Invalid(format!(
@@ -323,21 +350,29 @@ async fn read_file(executions: &ExecutionService, agent: &str, path: &str) -> Re
         }
         Err(Error::Invalid("the sign-in agent stopped answering".into()))
     };
-    let read = tokio::time::timeout(ARTIFACT_TIMEOUT, read).await.unwrap_or_else(|_| {
-        Err(Error::Invalid(format!(
-            "the sign-in's credential file was not read within {} seconds",
-            ARTIFACT_TIMEOUT.as_secs()
-        )))
-    });
+    let read = tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|_| Err(not_read_in_time()));
     match read {
         Ok(()) => Ok(contents),
         Err(error) => {
-            if let Err(kill) = sandbox.kill_execution(&execution.id).await {
-                tracing::debug!(error = %kill, "killing the read of a sign-in's credential file failed");
+            match tokio::time::timeout(DETACH_GRACE, kill()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(kill)) => {
+                    tracing::debug!(error = %kill, "killing the read of a sign-in's credential file failed");
+                }
+                Err(_) => tracing::debug!("the sandbox did not take the kill of a sign-in's credential file read"),
             }
             Err(error)
         }
     }
+}
+
+fn not_read_in_time() -> Error {
+    Error::Invalid(format!(
+        "the sign-in's credential file was not read within {} seconds",
+        ARTIFACT_TIMEOUT.as_secs()
+    ))
 }
 
 fn terminal(sandbox: SandboxHandle, started: StartedTerminalExecution, admitted: Admitted) -> Program {
@@ -397,6 +432,73 @@ impl GuestBytes for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::cell::Cell;
+
+    use sandbox::execution::ExitStatus;
+
+    fn events(events: Vec<ExecutionEvent>) -> ExecutionEventStream {
+        Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_file_read_is_given_up_though_the_sandbox_answers_neither_it_nor_its_kill() {
+        let started = Instant::now();
+        let killed = Cell::new(false);
+
+        let read = read_artifact(
+            Box::pin(futures_util::stream::pending()),
+            started + ARTIFACT_TIMEOUT,
+            || {
+                killed.set(true);
+                std::future::pending::<Result<(), Error>>()
+            },
+        )
+        .await;
+
+        let error = read.expect_err("the read times out");
+        assert!(error.to_string().contains("not read within 30 seconds"), "{error}");
+        assert!(killed.get(), "the read is killed");
+        assert_eq!(started.elapsed(), ARTIFACT_TIMEOUT + DETACH_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_file_larger_than_the_limit_is_refused_and_its_read_killed() {
+        let killed = Cell::new(false);
+
+        let read = read_artifact(
+            events(vec![
+                ExecutionEvent::Stdout(vec![b'x'; MAX_ARTIFACT].into()),
+                ExecutionEvent::Stdout(b"y".to_vec().into()),
+            ]),
+            Instant::now() + ARTIFACT_TIMEOUT,
+            || {
+                killed.set(true);
+                std::future::ready(Ok::<_, Error>(()))
+            },
+        )
+        .await;
+
+        let error = read.expect_err("the file is too large");
+        assert!(error.to_string().contains("larger than 1048576 bytes"), "{error}");
+        assert!(killed.get(), "the read is killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_file_read_to_its_end_is_returned() {
+        let read = read_artifact(
+            events(vec![
+                ExecutionEvent::Stdout(b"tok".to_vec().into()),
+                ExecutionEvent::Stdout(b"en".to_vec().into()),
+                ExecutionEvent::Exited(ExitStatus { code: 0 }),
+            ]),
+            Instant::now() + ARTIFACT_TIMEOUT,
+            || -> std::future::Ready<Result<(), Error>> { panic!("a read that ends is not killed") },
+        )
+        .await;
+
+        assert_eq!(read.expect("the file is read").as_slice(), b"token");
+    }
 
     #[test]
     fn an_agent_has_at_most_its_share_and_a_closed_stream_frees_its_place() {
