@@ -6,12 +6,18 @@ set -euo pipefail
 # T3 Code and the agents it starts need the environment a Session gets: the mediated CA bundle and the Agent's
 # variables. agentd writes it for SSH logins once Agent setup has run, which can be after boot. After a restart the
 # previous boot's file is still there, without secrets added since, so wait for one written during this boot.
+# Wait once per boot: the boot time worked out here moves later when the host sleeps, so at a later restart of the
+# service the file would look older than the boot and the wait would run out. /run/t3-server is gone after a reboot.
 environment=/home/agent/.ssh/environment
-boot=$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))
-for _ in $(seq 180); do
-  [[ -s "${environment}" ]] && (( $(stat -c %Y "${environment}") >= boot )) && break
-  sleep 1
-done
+waited=/run/t3-server/environment-waited
+if [[ ! -e "${waited}" ]]; then
+  boot=$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))
+  for _ in $(seq 180); do
+    [[ -s "${environment}" ]] && (( $(stat -c %Y "${environment}") >= boot )) && break
+    sleep 1
+  done
+  touch "${waited}" || true
+fi
 if [[ -s "${environment}" ]]; then
   while IFS= read -r line; do
     case "${line}" in
