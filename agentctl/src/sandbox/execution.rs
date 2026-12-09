@@ -93,20 +93,24 @@ impl ExecutionService {
     }
 
     /// Connects to `port` on the loopback interface of the agent `name`'s guest. It does not converge the agent,
-    /// as [`Self::open_terminal`] says.
+    /// as [`Self::open_terminal`] says. Nor does it ask for the agent to be Ready, as a forward made while it was
+    /// keeps working while its sandbox runs, such as when a later pass fails.
     ///
     /// A sandbox whose runtime restarted no longer answers its old dialer, so a connection that fails through the
     /// dialer kept for it is tried once more through a new one.
     ///
     /// # Errors
     ///
-    /// Returns an error when the agent is missing, deleting, stopped or not Ready, or nothing in the guest accepts
-    /// the connection.
+    /// Returns an error when the agent is missing, deleting, stopped or has no sandbox, or nothing in the guest
+    /// accepts the connection.
     pub async fn dial(&self, name: &str, port: u16, expected: Option<&SandboxId>) -> Result<DialedConnection, Error> {
-        let (record, target) = self.ready(name).await?;
-        let id = target
+        let record = self.running(name).await?;
+        let id = record
+            .agent
+            .status
             .sandbox
-            .id()
+            .as_ref()
+            .and_then(Assignment::id)
             .cloned()
             .ok_or_else(|| Error::Invalid(format!("Agent {name:?} has no materialized sandbox")))?;
         if expected.is_some_and(|expected| *expected != id) {
@@ -133,13 +137,19 @@ impl ExecutionService {
 
     /// The agent `name` and where it runs, when it is Ready and neither stopped nor being deleted.
     async fn ready(&self, name: &str) -> Result<(control_plane::AgentRecord, ExecutionTarget), Error> {
+        let record = self.running(name).await?;
+        let target = target(record.clone(), name)?;
+        Ok((record, target))
+    }
+
+    /// The agent `name`, when it is neither stopped nor being deleted.
+    async fn running(&self, name: &str) -> Result<control_plane::AgentRecord, Error> {
         let record = self.agents.get_by_name(name).await?;
         if record.agent.metadata.deletion_timestamp.is_some() {
             return Err(Error::Conflict);
         }
         record.reject_stopped()?;
-        let target = target(record.clone(), name)?;
-        Ok((record, target))
+        Ok(record)
     }
 
     /// Starts `spec` in a terminal in the sandbox of the agent `name`, for agentd to relay to a client. The program

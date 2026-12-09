@@ -849,8 +849,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an error when the agent is not Ready, runs in another sandbox than `sandbox`, nothing in the guest
-    /// accepts the connection, or the call fails.
+    /// Returns an error when the agent is stopped or has no sandbox, runs in another sandbox than `sandbox`, nothing
+    /// in the guest accepts the connection, or the call fails.
     pub async fn dial(
         &self,
         name: &str,
@@ -936,7 +936,7 @@ impl Client {
     }
 }
 
-/// A program `agentd` relays to this client, in a terminal or not; see [`Client::attach_session`],
+/// A program `agentd` relays to this client, in a terminal or not. See [`Client::attach_session`],
 /// [`Client::open_terminal`] and [`Client::exec`].
 ///
 /// Keep reading the output while sending input. A program that is busy writing may take no input until its output is
@@ -1091,7 +1091,7 @@ impl std::fmt::Debug for ProgramOutput {
     }
 }
 
-/// A connection `agentd` made to a port in an agent's guest, relayed to this client; see [`Client::dial`].
+/// A connection `agentd` made to a port in an agent's guest, relayed to this client. See [`Client::dial`].
 ///
 /// Reading gives what the guest sent, and ends when the guest closed its side. Writing goes to the guest, and shutting
 /// down the writing closes this side, as with TCP. Dropping it closes the connection.

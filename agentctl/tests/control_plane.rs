@@ -3120,6 +3120,38 @@ async fn a_connection_asked_for_in_one_sandbox_never_reaches_another() {
     fixture.task.abort();
 }
 
+#[tokio::test(flavor = "local")]
+async fn a_connection_reaches_the_sandbox_of_an_agent_that_is_no_longer_ready() {
+    let fixture = waiting([], NO_BACKGROUND_PASSES).await;
+    let target = fixture
+        .execution
+        .ensure("worker", WaitPolicy::FirstPass)
+        .await
+        .expect("ready execution target");
+    let record = fixture.store.get_by_name("worker").await.expect("stored agent");
+    let mut status = record.agent.status.clone();
+    status.conditions = vec![Condition {
+        kind: Condition::READY.into(),
+        status: ConditionStatus::False,
+        reason: "SetupFailed".into(),
+        message: "a later pass failed".into(),
+        last_transition_time: None,
+    }];
+    fixture
+        .store
+        .update_status(record.id, record.agent.metadata.generation, status)
+        .await
+        .expect("status");
+
+    let Err(error) = fixture.execution.dial("worker", 8080, target.sandbox.id()).await else {
+        panic!("the memory sandbox takes no connections");
+    };
+
+    // Only the sandbox refuses it, as the memory sandbox connects to no ports.
+    assert!(error.to_string().contains("cannot connect to ports"), "{error}");
+    fixture.task.abort();
+}
+
 /// The `Ready` and `SandboxReady` conditions after one pass whose sandbox fails with a guest I/O
 /// error while the host filesystem holding it has `disk`.
 async fn conditions_after_an_io_error(disk: DiskSpace) -> Vec<(String, String, String)> {

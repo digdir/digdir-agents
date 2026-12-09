@@ -1878,6 +1878,10 @@ struct FakeStreams {
     programs: RefCell<Vec<ProgramEvents>>,
     /// What the open streams hold an upgrade back with.
     upgrade_blockers: Vec<String>,
+    /// Holds a sign-in's keeping back until notified, as a slow check with GitHub would.
+    keeping: Option<Rc<Notify>>,
+    /// How each sign-in's keeping ended.
+    kept: Rc<RefCell<Vec<Ended>>>,
 }
 
 type ProgramEvents = tokio::sync::mpsc::UnboundedSender<Result<sandbox::terminal::TerminalEvent, sandbox::Error>>;
@@ -2193,12 +2197,18 @@ impl StreamApi for FakeStreams {
             self.calls
                 .borrow_mut()
                 .push(format!("sign in to {} in {agent}", sign_in.definition));
+            let (keeping, kept) = (self.keeping.clone(), self.kept.clone());
             Ok(program.finishing(agent::sign_in::Shown::new(1024), |shown| {
                 Box::pin(async move {
+                    if let Some(keeping) = keeping {
+                        keeping.notified().await;
+                    }
                     let credential = zeroize::Zeroizing::new(String::from_utf8_lossy(shown.as_bytes()).into_owned());
-                    keep(credential)
+                    let ended = keep(credential)
                         .await
-                        .map_or_else(|error| Ended::NotKept(error.to_string()), Ended::SignedIn)
+                        .map_or_else(|error| Ended::NotKept(error.to_string()), Ended::SignedIn);
+                    kept.borrow_mut().push(ended.clone());
+                    ended
                 })
             }))
         })
@@ -2423,7 +2433,7 @@ async fn an_agentd_without_terminals_says_so() {
 }
 
 #[tokio::test(flavor = "local")]
-async fn no_terminal_starts_while_agentd_prepares_for_an_upgrade() {
+async fn no_stream_opens_while_agentd_prepares_for_an_upgrade() {
     let (fixture, streams) = api_with_streams(FakeStreams::default());
     let readiness_gate = Rc::new(Notify::new());
     *fixture.upgrade_gates.readiness.borrow_mut() = Some(readiness_gate.clone());
@@ -2434,13 +2444,20 @@ async fn no_terminal_starts_while_agentd_prepares_for_an_upgrade() {
     let shutdown = tokio::task::spawn_local(async move { shutdown_client.shutdown_for_upgrade().await });
     checking.await;
 
-    let error = fixture
+    let attached = fixture
         .client
         .attach_session("worker", session_name("main"), terminal_size(24, 80))
         .await
         .expect_err("preparing for an upgrade");
+    let dialed = fixture
+        .client
+        .dial("worker", 8080, None)
+        .await
+        .expect_err("preparing for an upgrade");
 
-    assert!(matches!(&error, Error::Rpc(error) if error.code == -32010), "{error:?}");
+    for error in [attached, dialed] {
+        assert!(matches!(&error, Error::Rpc(error) if error.code == -32010), "{error:?}");
+    }
     assert_eq!(streams.calls(), Vec::<String>::new());
     // Its second look at the sessions goes through without waiting.
     *fixture.upgrade_gates.readiness.borrow_mut() = None;
@@ -2757,6 +2774,50 @@ async fn a_connection_to_a_port_carries_bytes_both_ways_and_its_end() {
     assert!(
         matches!(&error, Error::Rpc(error) if error.is_invalid_params()),
         "{error:?}"
+    );
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_sign_in_keeps_its_credential_though_its_client_leaves_while_it_does() {
+    use sandbox::terminal::TerminalEvent;
+    let fixture = bundled::Fixture::with_internal_sign_ins(&["sign-in-github"]);
+    let keeping = Rc::new(Notify::new());
+    let streams = Rc::new(FakeStreams {
+        keeping: Some(keeping.clone()),
+        ..FakeStreams::default()
+    });
+    let api = api_serving(fixture.control_plane.clone(), None, Some(streams.clone()));
+    let (ran, _lease) = api.client.run_sign_in("sign-in-github").await.expect("sign-in agent");
+    let keep = agent::sign_in::Keep::Github {
+        login: "bots".into(),
+        user: None,
+    };
+    let terminal = api
+        .client
+        .sign_in(&ran.agent.metadata.name, keep, terminal_size(24, 80))
+        .await
+        .expect("sign in");
+    let program = streams.programs.borrow()[0].clone();
+    program
+        .send(Ok(TerminalEvent::Output(bytes::Bytes::from_static(
+            b"github_pat_FAKE_good",
+        ))))
+        .expect("program");
+    program
+        .send(Ok(TerminalEvent::Exited(sandbox::execution::ExitStatus { code: 0 })))
+        .expect("program");
+
+    drop(terminal);
+    streams.wait_for("kill").await;
+    // Past the time agentd gives a program it killed, after which it stops relaying it.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    keeping.notify_one();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    assert!(
+        matches!(streams.kept.borrow().as_slice(), [Ended::SignedIn(_)]),
+        "{:?}",
+        streams.kept.borrow()
     );
 }
 

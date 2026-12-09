@@ -2,7 +2,7 @@
 //!
 //! Each frame is a type byte, a big-endian `u32` payload length and the payload. Output stays raw bytes, as it can end
 //! inside a UTF-8 character and is nearly all of the traffic. `agentd` never interprets it, only cuts it into frames.
-//! Which frames a stream takes depends on its kind, which the relay checks; the encoding is the same for all.
+//! Which frames a stream takes depends on its kind, which the relay checks. The encoding is the same for all.
 
 use std::io;
 

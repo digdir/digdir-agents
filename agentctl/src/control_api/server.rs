@@ -557,7 +557,7 @@ impl ExecutionApi for crate::sandbox::ExecutionService {
     }
 }
 
-/// Streams a client drives over the connection of the call that opened them; see [`Stream`].
+/// Streams a client drives over the connection of the call that opened them. See [`Stream`].
 pub trait StreamApi {
     /// Attaches to a session's program in a terminal, resuming the session when it is idle, and returns the session as
     /// it is then.
@@ -1157,7 +1157,7 @@ impl Server {
                     .map_err(refused)?;
                 Ok((nothing(), Stream::Program(program)))
             }
-            _ => {
+            METHOD_AGENT_DIAL => {
                 let params = serde_json::from_value::<AgentDialParams>(request.params)
                     .map_err(|_| invalid("agent name and port are required"))?;
                 if params.port == 0 {
@@ -1169,6 +1169,7 @@ impl Server {
                     .map_err(refused)?;
                 Ok((nothing(), Stream::Bytes(guest)))
             }
+            _ => Err(error_response(id, CODE_METHOD_NOT_FOUND, "method not found")),
         }
     }
 
@@ -1826,6 +1827,7 @@ fn is_mutating(method: &str) -> bool {
             | METHOD_SESSION_ATTACH
             | METHOD_AGENT_TERMINAL
             | METHOD_AGENT_EXEC
+            | METHOD_AGENT_DIAL
     )
 }
 

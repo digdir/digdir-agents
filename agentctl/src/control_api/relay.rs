@@ -115,6 +115,9 @@ impl Program {
     /// This program, but once it exits with 0, its stream ends with what `finish` makes of what it showed, as `shown`
     /// keeps it, instead of with its exit. A sign-in ends that way, with what agentd kept, as the client may not hold
     /// its credential.
+    ///
+    /// `finish` runs to its end even when the relay stops waiting for it, such as once the client has gone, so that a
+    /// credential the program signed in to is not lost halfway through being kept.
     #[must_use]
     pub fn finishing<F>(self, shown: Shown, finish: F) -> Self
     where
@@ -135,7 +138,10 @@ impl Program {
                         if let Some(finish) = finish.take()
                             && let Some(shown) = shown.take() =>
                     {
-                        Ok(ProgramEvent::Ended(finish(shown).await))
+                        let finished = tokio::task::spawn_local(finish(shown)).await;
+                        Ok(ProgramEvent::Ended(finished.unwrap_or_else(|error| {
+                            Ended::NotKept(format!("agentd could not finish: {error}"))
+                        })))
                     }
                     event => event,
                 };
@@ -550,7 +556,6 @@ async fn kill(process: &dyn ProgramProcess) {
     }
 }
 
-/// Writes output as frames made by `frame`, each at most the largest payload. `false` when the client is gone.
 /// Writes `bytes` as frames made by `frame`, and no bytes as one empty frame. Says whether the client took them.
 async fn write_output<W: AsyncWrite + Unpin>(writer: &mut W, bytes: Bytes, frame: fn(Bytes) -> Frame) -> bool {
     if bytes.is_empty() {
