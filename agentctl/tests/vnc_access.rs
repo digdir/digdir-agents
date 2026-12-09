@@ -385,6 +385,37 @@ async fn withdrawal_from_a_guest_still_starting_systemd_disables_the_units() {
     );
 }
 
+/// systemd can mark itself running after the first probe but within its time since boot, even
+/// when that time is up by the moment the uptime is read.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn withdrawal_as_the_time_since_boot_runs_out_disables_the_units_of_a_systemd_that_just_started() {
+    let fixture = Fixture::new();
+    let mut withdrawn = record("worker", "38f41de4-6ff7-4679-ae46-678bc61e4dcb", false);
+    withdrawn.agent.spec.sandbox.init_system = InitSystem::Image;
+    fixture.store(&withdrawn, 0).await;
+    let sandbox = fixture.sandbox(&withdrawn).await;
+    fixture
+        .backend
+        .queue_execution_events_matching(is_test("/run/systemd/system", "-d"), exited(1));
+    fixture.backend.queue_execution_events_matching(
+        |spec| is_command(spec, "/bin/cat", &["/proc/uptime"]),
+        output(b"30.00 1.00\n"),
+    );
+    queue_withdrawable_image(&fixture.backend);
+
+    assert!(
+        !fixture
+            .access
+            .reconcile(&withdrawn, &sandbox)
+            .await
+            .expect("withdrawal")
+    );
+    assert!(
+        fixture.backend.execution_specs().iter().any(is_disable),
+        "the units are disabled once systemd runs"
+    );
+}
+
 #[tokio::test(flavor = "local")]
 async fn a_unit_still_active_after_withdrawal_is_reported() {
     let fixture = Fixture::new();
