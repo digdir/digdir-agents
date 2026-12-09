@@ -305,12 +305,13 @@ mod tests {
             Err(Refusal::Unauthorized)
         );
         assert_eq!(guard.check(&Method::GET, "/", &request), Ok(()));
-        for wrong in [
-            "Bearer 00".to_owned(),
-            guard.secret().to_owned(),
-            format!("Basic {}", guard.secret()),
+        // Named by what is wrong with each, so a failure prints no secret.
+        for (wrong, value) in [
+            ("another secret", "Bearer 00".to_owned()),
+            ("no scheme", guard.secret().to_owned()),
+            ("the Basic scheme", format!("Basic {}", guard.secret())),
         ] {
-            let request = headers(&[("host", "localhost:4321"), ("authorization", &wrong)]);
+            let request = headers(&[("host", "localhost:4321"), ("authorization", &value)]);
             assert_eq!(
                 guard.check(&Method::GET, "/api/v1/events", &request),
                 Err(Refusal::Unauthorized),
