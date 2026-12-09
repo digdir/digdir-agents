@@ -1,20 +1,20 @@
 use std::{
     io::IsTerminal as _,
     path::{Path, PathBuf},
-    process::{Child, Command as ProcessCommand, ExitCode, Stdio},
+    process::{Command as ProcessCommand, ExitCode},
     time::Duration,
 };
 
 use agent::{
     Agent, AgentVariantName, Error, RunState,
-    control_api::Client,
+    control_api::{Client, Ended},
     control_plane::ApplyRequest,
     control_plane::WaitPolicy,
+    launch,
     local::home::ControlPlaneHome,
     manifest,
     sandbox::forward,
     sessions::{Session, SessionName, SessionRequest},
-    upgrade::InstallPaths,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -23,7 +23,6 @@ mod consent;
 mod environment_file;
 mod format;
 mod github;
-mod launch;
 mod new;
 mod progress;
 mod prompt;
@@ -31,13 +30,14 @@ mod sandbox_sign_in;
 mod secret;
 mod self_update;
 mod skills;
+mod terminal;
 mod tui;
 mod update;
 mod watch;
 
 use format::{format_age, session_state};
 use futures_util::StreamExt as _;
-use sandbox::{execution::ExecutionEvent, terminal::TerminalAttachOutcome};
+use sandbox::execution::ExecutionEvent;
 use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::LocalRuntime;
 
@@ -720,8 +720,8 @@ enum GithubCommand {
         /// and paste it.
         #[arg(long, group = "way")]
         fine_grained: bool,
-        /// Read a token from standard input instead: fine-grained, classic or a GitHub CLI login's,
-        /// such as `gh auth token | agentctl github login NAME --from-stdin`.
+        /// Read a token from standard input instead: fine-grained, classic, a GitHub App user's or a
+        /// GitHub CLI login's, such as `gh auth token | agentctl github login NAME --from-stdin`.
         #[arg(long, group = "way")]
         from_stdin: bool,
         /// Keep the token only if it acts as this GitHub user, without asking.
@@ -741,7 +741,7 @@ enum GithubCommand {
 
 fn main() -> ExitCode {
     if launch::as_browser(|name| std::env::var_os(name)) {
-        return launch::open_argument();
+        return open_argument();
     }
     match run() {
         Ok(code) => code,
@@ -755,6 +755,22 @@ fn main() -> ExitCode {
 fn report_error(error: &CommandError, stderr: &mut impl std::io::Write) {
     // Nothing is left to tell when standard error cannot be written.
     writeln!(stderr, "agentctl: {error}").ok();
+}
+
+/// Opens the one address agentctl is given when it runs as a harness's browser.
+fn open_argument() -> ExitCode {
+    let opened = launch::address_to_open(std::env::args_os().skip(1)).and_then(|url| {
+        LocalRuntime::new()
+            .map_err(|error| format!("could not start: {error}"))
+            .and_then(|runtime| runtime.block_on(launch::open_url(&url)))
+    });
+    opened.map_or_else(
+        |error| {
+            eprintln!("agentctl: {error}");
+            ExitCode::FAILURE
+        },
+        |_| ExitCode::SUCCESS,
+    )
 }
 
 fn run() -> CommandResult<ExitCode> {
@@ -1320,14 +1336,14 @@ async fn attach(
     let session = SessionName::new(require_name(name, "Session")?)?;
     let agent = resolve_agent_name(client, agent, variant).await?;
     let wait = progress::Wait::start();
-    let target = wait
+    let session = wait
         .until(
             client,
             &agent,
             client.ensure_session(&agent, session, selection.request(None), WaitPolicy::UntilConverged),
         )
         .await?;
-    agent::sessions::attach(home.path(), &target).await?;
+    terminal::attach_session(home, client, &agent, &session.name).await?;
     Ok(())
 }
 
@@ -1357,20 +1373,14 @@ async fn exec_command(
             client.ensure_execution(&agent, WaitPolicy::UntilConverged),
         )
         .await?;
-    let spec = agent::sandbox::platform::execution_spec(&target.operating_system, command, tty)?;
     let status = if tty {
-        match agent::sandbox::attach_terminal(
-            home.path(),
-            &target.sandbox,
-            ::sandbox::terminal::AttachTerminalRequest::new(spec),
-        )
-        .await?
-        {
-            TerminalAttachOutcome::Exited(status) => status,
-            TerminalAttachOutcome::Detached => return Ok(ExitCode::SUCCESS),
-            _ => return Err(Error::Session("terminal execution returned an unsupported outcome".into()).into()),
+        match terminal::run(client, &agent, command.to_vec()).await? {
+            Ended::Exited(code) => ::sandbox::execution::ExitStatus { code },
+            Ended::Detached => return Ok(ExitCode::SUCCESS),
+            Ended::Error(message) => return Err(Error::Session(message).into()),
         }
     } else {
+        let spec = agent::sandbox::platform::execution_spec(&target.operating_system, command, false)?;
         // As `ssh` does, a pipe or a file reaches the command without asking, since nothing else
         // would read it. A terminal does with `-i`, as with `kubectl exec`, so that a command does
         // not wait for typed input that nobody means to give it.
@@ -2540,78 +2550,9 @@ fn print_table(lines: &[String]) {
     }
 }
 
+/// Starts the `agentd` beside this `agentctl` unless one from this build answers.
 async fn ensure_daemon(home: &ControlPlaneHome, client: &Client) -> Result<(), Error> {
-    if let Ok(daemon) = client.health().await {
-        return daemon.require_compatible();
-    }
-    let mut daemon = spawn_daemon(home)?;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Ok(daemon) = client.health().await {
-            return daemon.require_compatible();
-        }
-        if let Some(status) = daemon.try_wait()? {
-            return Err(startup_failure(
-                home,
-                &format!("automatic startup exited with {status}"),
-            ));
-        }
-    }
-    Err(startup_failure(
-        home,
-        "automatic startup did not become ready within 10 seconds",
-    ))
-}
-
-/// An update stops agentd and keeps it stopped until it starts the new one, so a command that
-/// tries to start agentd meanwhile fails. The update need not be for this command's home, so the
-/// usual diagnostics stay.
-fn startup_failure(home: &ControlPlaneHome, failure: &str) -> Error {
-    let diagnostics = daemon_startup_diagnostics(home);
-    if InstallPaths::resolve()
-        .and_then(|paths| paths.update_running())
-        .unwrap_or(false)
-    {
-        return Error::Daemon(format!(
-            "{failure}, likely because an agentctl update is running; rerun this command once it has finished, or {diagnostics}"
-        ));
-    }
-    Error::Daemon(format!("{failure}; {diagnostics}"))
-}
-
-fn daemon_startup_diagnostics(home: &ControlPlaneHome) -> String {
-    let log = home.daemon_log_path();
-    let marker = home.pending_session_relaunch_path();
-    if marker.exists() {
-        format!(
-            "see {}; pending post-upgrade session relaunch: {}",
-            log.display(),
-            marker.display()
-        )
-    } else {
-        format!("see {}", log.display())
-    }
-}
-
-fn spawn_daemon(home: &ControlPlaneHome) -> Result<Child, Error> {
-    home.check_socket_path()?;
-    home.prepare()?;
-    let log = home.open_daemon_log()?;
-    let executable = daemon_executable(&std::env::current_exe()?);
-    let mut command = ProcessCommand::new(executable);
-    command
-        .arg("--home")
-        .arg(home.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log);
-    agent::local::process::configure_detached(&mut command);
-    agent::local::process::configure_logging(&mut command);
-    command.spawn().map_err(Error::from)
-}
-
-fn daemon_executable(agentctl: &Path) -> PathBuf {
-    agentctl.with_file_name(format!("agentd{}", std::env::consts::EXE_SUFFIX))
+    agent::local::daemon::ensure(home, client, &agent::local::daemon::beside(&std::env::current_exe()?)).await
 }
 
 fn apply_manifest_path(
@@ -2918,14 +2859,14 @@ async fn run_agent(
     let Some(session) = session else {
         return Ok(());
     };
-    let target = progress::Wait::start()
+    let session = progress::Wait::start()
         .until(
             client,
             &name,
             client.ensure_session(&name, session, selection.request(None), WaitPolicy::UntilConverged),
         )
         .await?;
-    agent::sessions::attach(home.path(), &target).await?;
+    terminal::attach_session(home, client, &name, &session.name).await?;
     Ok(())
 }
 
@@ -3466,39 +3407,6 @@ mod tests {
             .expect_err("preview daemon is incompatible");
         assert!(error.to_string().contains("protocol Some(\"v1\")"));
         assert!(!home.daemon_log_path().exists(), "no second daemon was spawned");
-    }
-
-    #[tokio::test(flavor = "local")]
-    async fn home_too_long_for_its_socket_is_reported_without_starting_agentd() {
-        let directory = tempfile::TempDir::new().expect("temporary directory");
-        let home = ControlPlaneHome::resolve(Some(&directory.path().join("a".repeat(120)))).expect("home");
-        let client = Client::for_path(home.socket_path());
-
-        let error = ensure_daemon(&home, &client)
-            .await
-            .expect_err("no agentd can listen on a socket path this long");
-
-        let message = error.to_string();
-        assert!(
-            message.contains(&home.socket_path().display().to_string()) && message.contains("too long"),
-            "the error names the socket path and the problem: {message}"
-        );
-        assert!(
-            !home.path().exists(),
-            "agentctl neither created the home nor started agentd, whose log is in it"
-        );
-    }
-
-    #[test]
-    fn startup_diagnostics_identify_a_pending_session_relaunch() {
-        let directory = tempfile::TempDir::new().expect("temporary home");
-        let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
-        std::fs::write(home.pending_session_relaunch_path(), "pending").expect("marker");
-
-        let diagnostic = daemon_startup_diagnostics(&home);
-
-        assert!(diagnostic.contains(&home.daemon_log_path().display().to_string()));
-        assert!(diagnostic.contains(&home.pending_session_relaunch_path().display().to_string()));
     }
 
     impl agent::control_api::Connector for StalledConnector {

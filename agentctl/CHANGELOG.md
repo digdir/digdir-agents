@@ -15,12 +15,20 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 ### Added
 
+- `agentctl github login` takes a GitHub App's user access token (`ghu_`), such as one from the app's device flow. agentctl doesn't refresh it, so log in again once it expires. ([#591](https://github.com/digdir/digdir-agents/pull/591))
 - `agentctl tui` shows how much host disk each agent's root filesystem takes out of its capacity in the agent's status panel, such as `Disk: 12Gi/100Gi`, and the free space on the host's disk in the status line, in yellow while it is low. ([#228](https://github.com/digdir/digdir-agents/issues/228))
 - `agentctl apply` warns when the agents' root disks can together grow past the free space on the filesystem holding them: each one's `rootFilesystem.capacity`, less what the host has already allocated to it, added up over every agent. The agent is applied either way. ([#228](https://github.com/digdir/digdir-agents/issues/228))
 - agentd refuses to make or start an agent while the host filesystem holding agents' disks is below `lowDiskThreshold`, and says how much is free: `agentctl apply` of a new agent or of a stopped one set to `runState: Running`, `agentctl start` and `agentctl run`. Pass `--allow-low-disk` to start that agent anyway. An agent already running keeps running. ([agentd configuration](https://github.com/digdir/digdir-agents/blob/main/agentctl/docs/agentd-configuration.md), [#415](https://github.com/digdir/digdir-agents/issues/415))
 
+### Changed
+
+- The Agent sandbox section at the top of an agent's instructions names `agentctl port-forward`, so an agent that starts a server for you, such as a preview, tells you how to open it from your machine. ([#630](https://github.com/digdir/digdir-agents/pull/630))
+- `agentctl attach`, and attaching to a session in `agentctl tui`, attach again on their own when agentd stops and comes back, instead of ending. agentd now runs every terminal you open in an agent and relays it, so it ends when agentd does. So `agentctl self update` refuses to stop agentd while `agentctl exec -it` or a sign-in is open, as it already did while a session was attached.
+- `agentctl exec -it` and the shell in `agentctl tui` pass `Ctrl-]` to the program like any other key, instead of leaving it. Leave the shell with `exit`.
+
 ### Fixed
 
+- On Windows, the mouse, keys with modifiers such as `Ctrl+←`, function keys, Insert and the keypad reach the program in a terminal you open in an agent, such as with `agentctl attach` or `agentctl exec -it`. The mouse wheel scrolls tmux back, and programs like htop and Midnight Commander take clicks. ([#634](https://github.com/digdir/digdir-agents/issues/634))
 - `agentctl prompt`, and `p` in `agentctl tui`, wait for a session that is still resuming and then deliver the prompt, instead of failing with `its harness is resuming`. ([#518](https://github.com/digdir/digdir-agents/issues/518))
 - `agentctl exec` passes standard input to the command when it is a pipe or a file, so `echo hello | agentctl exec agent/NAME -- cat` prints `hello`. With `-i`, it also passes a terminal's. When `agentctl exec` runs with a standard input that stays open without ending, such as a pipe a script inherited, a command that reads it now waits where it got end-of-file before. Add `</dev/null` when there is nothing to pass. ([#487](https://github.com/digdir/digdir-agents/issues/487))
 - A Claude Code session that asked you a question or for permission goes back to `Working` once you answer, instead of staying `WaitingForInput`, or "Needs you" in `agentctl tui`, until its turn ends. A session already running gets this when its harness next starts. ([#485](https://github.com/digdir/digdir-agents/issues/485))
