@@ -6,14 +6,16 @@ mod protocol;
 mod relay;
 mod server;
 mod socket;
-mod terminals;
+mod streams;
 
-pub use client::{AgentLease, Client, Connection, Connector, Output, RemoteTerminal, TerminalInput, TerminalOutput};
-pub use frames::Ended;
-pub use protocol::{DaemonInfo, PROTOCOL_VERSION, ResponseError};
-pub use relay::{Terminal, TerminalProcess};
-pub use server::{
-    AccountsApi, AgentApi, AuthenticationApi, ConvergenceApi, ErrorHandler, ExecutionApi, SecretsApi, Server,
-    SessionApi, SshAccessApi, TerminalApi, VncAccessApi, VolumeApi,
+pub use client::{
+    AgentLease, Client, Connection, Connector, GuestStream, Output, ProgramInput, ProgramOutput, RemoteProgram,
 };
-pub use terminals::Terminals;
+pub use frames::Ended;
+pub use protocol::{DaemonInfo, DialTarget, PROTOCOL_VERSION, ResponseError};
+pub use relay::{GuestBytes, Program, ProgramProcess, Stream};
+pub use server::{
+    AccountsApi, AgentApi, AuthenticationApi, ConvergenceApi, ErrorHandler, ExecutionApi, KeepCredential, SecretsApi,
+    Server, SessionApi, SshAccessApi, StreamApi, VncAccessApi, VolumeApi,
+};
+pub use streams::Streams;

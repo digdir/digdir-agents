@@ -29,10 +29,11 @@ use super::protocol::{
     error_response, read_message,
 };
 use super::protocol::{
-    AgentTerminalParams, METHOD_AGENT_TERMINAL, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET,
-    METHOD_SESSION_ATTACH, SecretRemoveResult, SecretSetParams, SessionAttachParams,
+    AgentDialParams, AgentExecParams, AgentTerminalParams, DialTarget, METHOD_AGENT_DIAL, METHOD_AGENT_EXEC,
+    METHOD_AGENT_TERMINAL, METHOD_AUTH_SIGN_IN, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET,
+    METHOD_SESSION_ATTACH, SecretRemoveResult, SecretSetParams, SessionAttachParams, SignInParams,
 };
-use super::relay::Terminal;
+use super::relay::{GuestBytes, Program, Stream};
 use crate::sandbox::TerminalSpec;
 
 /// Quiet period after a change before a progress reply, so a burst of byte
@@ -556,27 +557,152 @@ impl ExecutionApi for crate::sandbox::ExecutionService {
     }
 }
 
-/// Terminals a client drives over its connection; see [`Terminal`].
-pub trait TerminalApi {
-    /// Attaches to a session's program, resuming the session when it is idle, and returns the session as it is then.
+/// Streams a client drives over the connection of the call that opened them. See [`Stream`].
+pub trait StreamApi {
+    /// Attaches to a session's program in a terminal, resuming the session when it is idle, and returns the session as
+    /// it is then.
     fn attach_session<'a>(
         &'a self,
         agent: &'a str,
         name: &'a sessions::SessionName,
         size: sandbox::terminal::TerminalSize,
-    ) -> LocalFuture<'a, Result<(sessions::Session, Terminal), Error>>;
+    ) -> LocalFuture<'a, Result<(sessions::Session, Program), Error>>;
 
-    /// Starts a program of its own in an agent's sandbox, such as a shell.
-    fn open<'a>(
+    /// Starts a program of its own in a terminal in an agent's sandbox, such as a shell.
+    fn open_terminal<'a>(
         &'a self,
         agent: &'a str,
         spec: TerminalSpec,
         size: sandbox::terminal::TerminalSize,
-    ) -> LocalFuture<'a, Result<Terminal, Error>>;
+    ) -> LocalFuture<'a, Result<Program, Error>>;
 
-    /// The open terminals that hold an upgrade back: those of programs of their own. Such a program ends with `agentd`
-    /// and nothing starts it again, while an attached session holds the upgrade back by itself.
+    /// Starts `command` in an agent's sandbox without a terminal, taking standard input from the client when `input`
+    /// says so.
+    fn exec<'a>(
+        &'a self,
+        agent: &'a str,
+        command: &'a [String],
+        input: bool,
+    ) -> LocalFuture<'a, Result<Program, Error>>;
+
+    /// Connects to `port` on the loopback interface of an agent's guest. With `sandbox`, only while the agent still
+    /// runs in that sandbox.
+    fn dial<'a>(
+        &'a self,
+        agent: &'a str,
+        port: u16,
+        sandbox: Option<&'a ::sandbox::SandboxId>,
+    ) -> LocalFuture<'a, Result<Box<dyn GuestBytes>, Error>>;
+
+    /// Runs `sign_in` in a terminal in the agent it runs in. Once it exits signed in, its credential goes to `keep`,
+    /// and the stream ends with what that kept, or why it kept nothing.
+    fn sign_in<'a>(
+        &'a self,
+        agent: &'a str,
+        sign_in: crate::sign_in::SandboxSignIn,
+        size: sandbox::terminal::TerminalSize,
+        keep: KeepCredential,
+    ) -> LocalFuture<'a, Result<Program, Error>>;
+
+    /// The open streams that hold an upgrade back: those whose program ends with `agentd` and that nothing starts
+    /// again, a terminal's of its own, a command's or a sign-in's. A session's terminal holds none back, as an
+    /// attached session holds the upgrade back by itself, and neither does a connection to a port, whose server in
+    /// the guest outlives `agentd`.
     fn upgrade_blockers(&self) -> Vec<String>;
+}
+
+/// Keeps a sign-in's credential, and says what it kept. No error it returns contains the credential.
+pub type KeepCredential =
+    Box<dyn FnOnce(zeroize::Zeroizing<String>) -> LocalFuture<'static, Result<crate::sign_in::Kept, Error>>>;
+
+/// Keeps logins, and re-converges the agents that use them so they need not wait for their next periodic pass.
+struct Keeper {
+    agents: Rc<dyn AgentApi>,
+    authentication: Rc<dyn AuthenticationApi>,
+    accounts: Option<Rc<dyn AccountsApi>>,
+    convergence: Rc<dyn ConvergenceApi>,
+    on_error: ErrorHandler,
+}
+
+impl Keeper {
+    /// Keeps `credential` as a harness's login `login`.
+    async fn harness(
+        &self,
+        harness: harness::Harness,
+        login: harness::LoginName,
+        credential: &str,
+        imported: bool,
+    ) -> Result<harness::ImportedAuthentication, Error> {
+        let stored = self.authentication.login(harness, login, credential, imported).await?;
+        // An agent may be waiting on this login, such as one whose optional installation of the harness was left
+        // out.
+        self.wake_all().await;
+        Ok(stored)
+    }
+
+    /// Checks `credential` and keeps it as the login `login` of an account of `account_type`.
+    async fn account(
+        &self,
+        account_type: AccountType,
+        login: &str,
+        credential: &str,
+    ) -> Result<crate::accounts::Login, Error> {
+        let accounts = self.accounts.as_ref().ok_or_else(accounts_missing)?;
+        let kept = accounts.login(account_type, login, credential).await?;
+        self.wake_account(&kept.account()).await;
+        Ok(kept)
+    }
+
+    /// What keeps a sign-in's credential as `keep` says. It holds the sign-in's agent, as `hold` does, until it has
+    /// kept it, or is dropped unused.
+    fn keep(self, keep: crate::sign_in::Keep, hold: SignInHold) -> KeepCredential {
+        use crate::sign_in::{Keep, Kept};
+        Box::new(move |credential| {
+            Box::pin(async move {
+                let _hold = hold;
+                match keep {
+                    Keep::Harness { harness, login } => {
+                        Ok(Kept::Harness(self.harness(harness, login, &credential, false).await?))
+                    }
+                    Keep::Github { login, user } => {
+                        if let Some(user) = user {
+                            let acts_as = crate::github::check(&credential, &login).await?.account.identity.login;
+                            if !acts_as.eq_ignore_ascii_case(&user) {
+                                return Err(Error::Invalid(format!("the token acts as {acts_as}, not {user}")));
+                            }
+                        }
+                        Ok(Kept::Account(
+                            self.account(AccountType::Github, &login, &credential).await?,
+                        ))
+                    }
+                }
+            })
+        })
+    }
+
+    async fn wake_all(&self) {
+        if let Err(error) = self.convergence.wake_all().await {
+            (self.on_error)(&error);
+        }
+    }
+
+    /// Re-converges the agents that ask for `account`, so their setup acts as the account now kept.
+    async fn wake_account(&self, account: &crate::accounts::Account) {
+        let agents = match self.agents.list().await {
+            Ok(agents) => agents,
+            Err(error) => return (self.on_error)(&error),
+        };
+        for agent in agents {
+            if agent
+                .spec
+                .account(account.account_type())
+                .is_some_and(|declared| declared.eq_ignore_ascii_case(account.name()))
+                && let Err(error) = self.convergence.wake(&agent.metadata.name).await
+            {
+                (self.on_error)(&error);
+            }
+        }
+    }
 }
 
 /// SSH access descriptors exposed through the local control API.
@@ -689,10 +815,11 @@ pub struct Server {
     volumes: Option<Rc<dyn VolumeApi>>,
     accounts: Option<Rc<dyn AccountsApi>>,
     secrets: Option<Rc<dyn SecretsApi>>,
-    terminals: Option<Rc<dyn TerminalApi>>,
+    streams: Option<Rc<dyn StreamApi>>,
     changes: Changes,
     on_error: ErrorHandler,
     lifecycle: Lifecycle,
+    signing_in: Rc<SigningIn>,
 }
 
 impl Server {
@@ -724,10 +851,11 @@ impl Server {
             volumes: None,
             accounts: None,
             secrets: None,
-            terminals: None,
+            streams: None,
             changes,
             on_error,
             lifecycle: Lifecycle::default(),
+            signing_in: Rc::default(),
         }
     }
 
@@ -752,10 +880,10 @@ impl Server {
         self
     }
 
-    /// Serves terminals as well.
+    /// Serves streams as well.
     #[must_use]
-    pub fn with_terminals(mut self, terminals: Rc<dyn TerminalApi>) -> Self {
-        self.terminals = Some(terminals);
+    pub fn with_streams(mut self, streams: Rc<dyn StreamApi>) -> Self {
+        self.streams = Some(streams);
         self
     }
 
@@ -779,10 +907,11 @@ impl Server {
     {
         let owned = std::cell::RefCell::new(Vec::new());
         let result = self.serve_requests(stream, &owned).await;
-        // The ephemeral agents this connection asked for live as long as it does, however it ends.
-        for id in owned.take() {
-            if let Err(error) = self.agents.release(id).await {
-                tracing::warn!(agent = %id, %error, "deleting an ephemeral agent failed; agentd deletes it when it starts");
+        // The ephemeral agents this connection asked for live as long as it does, however it ends, or as long as a
+        // sign-in in one does.
+        for (id, name) in owned.take() {
+            if !self.signing_in.defer_release(&name, id) {
+                release(&*self.agents, id).await;
             }
         }
         result
@@ -790,7 +919,7 @@ impl Server {
 
     /// Serves one JSON object per line until the client closes its stream, recording in `owned`
     /// the ephemeral agents it asks for.
-    async fn serve_requests<S>(&self, stream: S, owned: &std::cell::RefCell<Vec<crate::AgentId>>) -> Result<(), Error>
+    async fn serve_requests<S>(&self, stream: S, owned: &Owned) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -829,13 +958,13 @@ impl Server {
                     return Err(Error::Json(error));
                 }
             };
-            if upgrades_connection(&request.method) {
-                match self.open_terminal(request).await {
-                    // The connection carries the terminal from here on, and closes when it ends.
-                    Ok((response, terminal)) => {
-                        // A client already gone is the relay's to notice, so that the terminal it started stops.
+            if opens_stream(&request.method) {
+                match self.open_stream(request).await {
+                    // The connection carries the stream from here on, and closes when it ends.
+                    Ok((response, opened)) => {
+                        // A client already gone is the relay's to notice, so that what it opened stops.
                         let answered = write_response(stream.get_mut(), &response, None).await;
-                        super::relay::serve(stream, terminal, self).await;
+                        super::relay::serve(stream, opened, self).await;
                         return answered;
                     }
                     Err(response) => {
@@ -892,7 +1021,7 @@ impl Server {
             .ok_or_else(|| error_response(request.id, CODE_UPDATING, "Agent daemon is preparing for an upgrade"))
     }
 
-    async fn handle(&self, request: Request, owned: &std::cell::RefCell<Vec<crate::AgentId>>) -> Response {
+    async fn handle(&self, request: Request, owned: &Owned) -> Response {
         let _mutation = match self.admit(&request) {
             Ok(mutation) => mutation,
             Err(response) => return response,
@@ -960,55 +1089,113 @@ impl Server {
         }
     }
 
-    /// Starts the terminal a request asks for. `Err` is the response refusing it, after which the connection stays
-    /// JSON. Starting it holds an upgrade back, and so does a program's terminal while it is open.
-    async fn open_terminal(&self, request: Request) -> Result<(Response, Terminal), Response> {
+    /// Opens the stream a request asks for. `Err` is the response refusing it, after which the connection stays JSON.
+    /// Opening it holds an upgrade back, and so does a stream while it is open, as [`StreamApi::upgrade_blockers`]
+    /// says.
+    async fn open_stream(&self, request: Request) -> Result<(Response, Stream), Response> {
         let id = request.id;
         let _mutation = self.admit(&request)?;
-        let Some(terminals) = &self.terminals else {
+        let Some(streams) = &self.streams else {
             return Err(error_response(
                 id,
                 CODE_METHOD_NOT_FOUND,
-                "this agentd serves no terminals",
+                "this agentd serves no streams",
             ));
         };
         let refused = |error| result_response::<()>(id, Err(error));
-        if request.method == METHOD_SESSION_ATTACH {
-            let params = serde_json::from_value::<SessionAttachParams>(request.params)
-                .map_err(|_| error_response(id, CODE_INVALID_PARAMS, "agent, session name and size are required"))?;
-            let size = params
-                .size
-                .size()
-                .map_err(|error| error_response(id, CODE_INVALID_PARAMS, error.to_string()))?;
-            let (session, terminal) = terminals
-                .attach_session(&params.agent, &params.name, size)
-                .await
-                .map_err(refused)?;
-            return Ok((result_response(id, Ok(session)), terminal));
-        }
-        let params = serde_json::from_value::<AgentTerminalParams>(request.params)
-            .map_err(|_| error_response(id, CODE_INVALID_PARAMS, "agent name, command and size are required"))?;
-        if params.command.is_empty() {
-            return Err(error_response(id, CODE_INVALID_PARAMS, "command is required"));
-        }
-        let size = params
-            .size
-            .size()
-            .map_err(|error| error_response(id, CODE_INVALID_PARAMS, error.to_string()))?;
-        let spec = TerminalSpec {
-            command: params.command,
-            environment: params.environment,
-            working_directory: params.working_directory,
+        let invalid = |message: &str| error_response(id, CODE_INVALID_PARAMS, message);
+        let terminal_size = |size: super::protocol::TerminalSizeParams| {
+            size.size()
+                .map_err(|error| error_response(id, CODE_INVALID_PARAMS, error.to_string()))
         };
-        let terminal = terminals.open(&params.name, spec, size).await.map_err(refused)?;
-        Ok((result_response(id, Ok(serde_json::json!({}))), terminal))
+        let nothing = || result_response(id, Ok(serde_json::json!({})));
+        match request.method.as_str() {
+            METHOD_SESSION_ATTACH => {
+                let params = serde_json::from_value::<SessionAttachParams>(request.params)
+                    .map_err(|_| invalid("agent, session name and size are required"))?;
+                let size = terminal_size(params.size)?;
+                let (session, program) = streams
+                    .attach_session(&params.agent, &params.name, size)
+                    .await
+                    .map_err(refused)?;
+                Ok((result_response(id, Ok(session)), Stream::Program(program)))
+            }
+            METHOD_AGENT_TERMINAL => {
+                let params = serde_json::from_value::<AgentTerminalParams>(request.params)
+                    .map_err(|_| invalid("agent name, command and size are required"))?;
+                if params.command.is_empty() {
+                    return Err(invalid("command is required"));
+                }
+                let size = terminal_size(params.size)?;
+                let spec = TerminalSpec {
+                    command: params.command,
+                    environment: params.environment,
+                    working_directory: params.working_directory,
+                };
+                let program = streams.open_terminal(&params.name, spec, size).await.map_err(refused)?;
+                Ok((nothing(), Stream::Program(program)))
+            }
+            METHOD_AGENT_EXEC => {
+                let params = serde_json::from_value::<AgentExecParams>(request.params)
+                    .map_err(|_| invalid("agent name and command are required"))?;
+                if params.command.is_empty() {
+                    return Err(invalid("command is required"));
+                }
+                let program = streams
+                    .exec(&params.name, &params.command, params.input)
+                    .await
+                    .map_err(refused)?;
+                Ok((nothing(), Stream::Program(program)))
+            }
+            METHOD_AUTH_SIGN_IN => {
+                let params = serde_json::from_value::<SignInParams>(request.params)
+                    .map_err(|_| invalid("agent, what to keep and size are required"))?;
+                let size = terminal_size(params.size)?;
+                let sign_in = params.keep.sign_in().map_err(refused)?;
+                self.signs_in(&params.agent, sign_in.definition)
+                    .await
+                    .map_err(refused)?;
+                let hold = self.signing_in.hold(&params.agent, self.agents.clone());
+                let keep = self.keeper().keep(params.keep, hold);
+                let program = streams
+                    .sign_in(&params.agent, sign_in, size, keep)
+                    .await
+                    .map_err(refused)?;
+                Ok((nothing(), Stream::Program(program)))
+            }
+            METHOD_AGENT_DIAL => {
+                let params = serde_json::from_value::<AgentDialParams>(request.params)
+                    .map_err(|error| invalid(&format!("a dial takes an agent name and a target: {error}")))?;
+                let DialTarget::Tcp { port } = params.target;
+                if port == 0 {
+                    return Err(invalid("port must not be zero"));
+                }
+                let guest = streams
+                    .dial(&params.name, port, params.sandbox.as_ref())
+                    .await
+                    .map_err(refused)?;
+                Ok((nothing(), Stream::Bytes(guest)))
+            }
+            _ => Err(error_response(id, CODE_METHOD_NOT_FOUND, "method not found")),
+        }
     }
 
-    /// What holds an upgrade back, and what it costs: the sessions', then the open terminals'.
+    /// What holds an upgrade back, and what it costs: the sessions', then the open streams'.
     async fn upgrade_readiness(&self) -> Result<sessions::UpgradeReadiness, Error> {
         let mut readiness = self.sessions.upgrade_readiness().await?;
-        if let Some(terminals) = &self.terminals {
-            readiness.blockers.extend(terminals.upgrade_blockers());
+        if let Some(streams) = &self.streams {
+            readiness.blockers.extend(streams.upgrade_blockers());
+        }
+        // A sign-in still running is named once, as a program.
+        for blocker in self.signing_in.upgrade_blockers() {
+            let agent = blocker.split(' ').next().unwrap_or_default();
+            if !readiness
+                .blockers
+                .iter()
+                .any(|named| named.split(' ').next() == Some(agent))
+            {
+                readiness.blockers.push(blocker);
+            }
         }
         Ok(readiness)
     }
@@ -1046,7 +1233,7 @@ impl Server {
                 id,
                 CODE_INVALID_PARAMS,
                 format!(
-                    "active sessions and terminals block the upgrade: {}",
+                    "active sessions and programs block the upgrade: {}",
                     readiness.blockers.join(", ")
                 ),
             ),
@@ -1062,19 +1249,14 @@ impl Server {
         result_response(id, self.agents.apply(params).await)
     }
 
-    async fn handle_run(&self, id: u64, value: Value, owned: &std::cell::RefCell<Vec<crate::AgentId>>) -> Response {
+    async fn handle_run(&self, id: u64, value: Value, owned: &Owned) -> Response {
         let Ok(params) = serde_json::from_value::<control_plane::RunRequest>(value) else {
             return error_response(id, CODE_INVALID_PARAMS, "invalid run parameters");
         };
         result_response(id, owning(owned, self.agents.run(params).await))
     }
 
-    async fn handle_sign_in_agent(
-        &self,
-        id: u64,
-        value: Value,
-        owned: &std::cell::RefCell<Vec<crate::AgentId>>,
-    ) -> Response {
+    async fn handle_sign_in_agent(&self, id: u64, value: Value, owned: &Owned) -> Response {
         let Ok(params) = serde_json::from_value::<SignInAgentParams>(value) else {
             return error_response(id, CODE_INVALID_PARAMS, "definition is required");
         };
@@ -1298,14 +1480,9 @@ impl Server {
             return error_response(id, CODE_INVALID_PARAMS, "harness and credential are required");
         };
         let stored = self
-            .authentication
-            .login(params.harness, params.login, &params.credential, params.imported)
+            .keeper()
+            .harness(params.harness, params.login, &params.credential, params.imported)
             .await;
-        if stored.is_ok() {
-            // An agent may be waiting on this login, such as one whose optional installation of
-            // the harness was left out, so it need not wait for its next periodic pass.
-            self.wake_all().await;
-        }
         result_response(id, stored)
     }
 
@@ -1316,15 +1493,9 @@ impl Server {
         let forgotten = self.authentication.logout(params.harness, &params.login).await;
         if matches!(forgotten, Ok(true)) {
             // The agents using the login lose it now rather than at their next periodic pass.
-            self.wake_all().await;
+            self.keeper().wake_all().await;
         }
         result_response(id, forgotten.map(|forgotten| LogoutResult { forgotten }))
-    }
-
-    async fn wake_all(&self) {
-        if let Err(error) = self.convergence.wake_all().await {
-            (self.on_error)(&error);
-        }
     }
 
     async fn handle_account_login(&self, id: u64, value: Value) -> Response {
@@ -1332,15 +1503,13 @@ impl Server {
         let Ok(params) = serde_json::from_value::<AccountLoginParams>(value) else {
             return error_response(id, CODE_INVALID_PARAMS, "type, login and credential are required");
         };
-        let Some(accounts) = &self.accounts else {
+        if self.accounts.is_none() {
             return accounts_unavailable(id);
-        };
-        let login = accounts
-            .login(params.account_type, &params.login, &params.credential)
-            .await;
-        if let Ok(login) = &login {
-            self.wake_account(&login.account()).await;
         }
+        let login = self
+            .keeper()
+            .account(params.account_type, &params.login, &params.credential)
+            .await;
         result_response(id, login)
     }
 
@@ -1353,27 +1522,35 @@ impl Server {
         };
         let forgotten = accounts.logout(params.account_type, &params.login).await;
         if let Ok(Some(account)) = &forgotten {
-            self.wake_account(account).await;
+            self.keeper().wake_account(account).await;
         }
         result_response(id, forgotten.map(|forgotten| AccountLogoutResult { forgotten }))
     }
 
-    /// Re-converges the agents that ask for `account`, so their setup acts as the account now
-    /// kept at once instead of on the controller's next periodic pass.
-    async fn wake_account(&self, account: &crate::accounts::Account) {
-        let agents = match self.agents.list().await {
-            Ok(agents) => agents,
-            Err(error) => return self.report(&error),
-        };
-        for agent in agents {
-            if agent
-                .spec
-                .account(account.account_type())
-                .is_some_and(|declared| declared.eq_ignore_ascii_case(account.name()))
-                && let Err(error) = self.convergence.wake(&agent.metadata.name).await
-            {
-                self.report(&error);
-            }
+    /// What keeps the logins clients hand agentd and those its sign-ins sign in to.
+    fn keeper(&self) -> Keeper {
+        Keeper {
+            agents: self.agents.clone(),
+            authentication: self.authentication.clone(),
+            accounts: self.accounts.clone(),
+            convergence: self.convergence.clone(),
+            on_error: self.on_error.clone(),
+        }
+    }
+
+    /// Checks that `agent` is a sign-in agent run from `definition`, so that a sign-in runs only where its program
+    /// is and leaves nothing behind once it ends.
+    async fn signs_in(&self, agent: &str, definition: &str) -> Result<(), Error> {
+        let found = self.agents.get(agent).await?;
+        let from = crate::DefinitionReference::Bundled(definition.to_owned()).to_string();
+        let runs_it = found.status.lifetime == Some(crate::Lifetime::Ephemeral)
+            && matches!(&found.status.origin, Some(crate::Origin::Reference { reference }) if *reference == from);
+        if runs_it {
+            Ok(())
+        } else {
+            Err(Error::Invalid(format!(
+                "Agent {agent:?} is not a sign-in agent run from {definition:?}"
+            )))
         }
     }
 
@@ -1628,9 +1805,12 @@ async fn disconnected<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
     }
 }
 
-/// Whether a request turns its connection into a terminal once it succeeds.
-fn upgrades_connection(method: &str) -> bool {
-    matches!(method, METHOD_SESSION_ATTACH | METHOD_AGENT_TERMINAL)
+/// Whether a request turns its connection into a stream once it succeeds.
+fn opens_stream(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_SESSION_ATTACH | METHOD_AGENT_TERMINAL | METHOD_AGENT_EXEC | METHOD_AGENT_DIAL | METHOD_AUTH_SIGN_IN
+    )
 }
 
 fn is_mutating(method: &str) -> bool {
@@ -1647,6 +1827,7 @@ fn is_mutating(method: &str) -> bool {
             | METHOD_AUTH_LOGIN
             | METHOD_AUTH_LOGOUT
             | METHOD_AUTH_SIGN_IN_AGENT
+            | METHOD_AUTH_SIGN_IN
             | METHOD_ACCOUNT_LOGIN
             | METHOD_ACCOUNT_LOGOUT
             | METHOD_SECRET_SET
@@ -1658,21 +1839,106 @@ fn is_mutating(method: &str) -> bool {
             | METHOD_SESSION_UNARCHIVE
             | METHOD_SESSION_ATTACH
             | METHOD_AGENT_TERMINAL
+            | METHOD_AGENT_EXEC
+            | METHOD_AGENT_DIAL
     )
 }
+
+/// The ephemeral agents a connection asked for, by ID and name, which live only as long as it does.
+type Owned = std::cell::RefCell<Vec<(crate::AgentId, String)>>;
 
 /// The agent a run made, recorded in `owned`, the agents of the connection that asked for it, when
 /// it is ephemeral, so that it lives only as long as that connection.
 fn owning(
-    owned: &std::cell::RefCell<Vec<crate::AgentId>>,
+    owned: &Owned,
     ran: Result<(control_plane::Ran, crate::AgentId), Error>,
 ) -> Result<control_plane::Ran, Error> {
     ran.map(|(ran, agent)| {
         if ran.agent.status.is_ephemeral() {
-            owned.borrow_mut().push(agent);
+            owned.borrow_mut().push((agent, ran.agent.metadata.name.clone()));
         }
         ran
     })
+}
+
+/// Deletes the ephemeral agent `id`, whose client is gone.
+async fn release(agents: &dyn AgentApi, id: crate::AgentId) {
+    if let Err(error) = agents.release(id).await {
+        tracing::warn!(agent = %id, %error, "deleting an ephemeral agent failed; agentd deletes it when it starts");
+    }
+}
+
+/// The sign-ins agentd runs or may still keep the credential of, each until its keeping has ended.
+///
+/// A client leaving deletes the sign-in agent it ran, but the credential is in that agent until agentd has read it,
+/// and the service has issued it by then. So the agent is deleted only once no sign-in holds it, and an upgrade waits.
+#[derive(Default)]
+struct SigningIn {
+    /// How many sign-ins hold each agent, by name.
+    holds: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
+    /// The agents whose client left while a sign-in held them, deleted once none does.
+    released: std::cell::RefCell<std::collections::BTreeMap<String, crate::AgentId>>,
+}
+
+impl SigningIn {
+    /// Holds `agent` until the hold is dropped.
+    fn hold(self: &Rc<Self>, agent: &str, agents: Rc<dyn AgentApi>) -> SignInHold {
+        *self.holds.borrow_mut().entry(agent.to_owned()).or_default() += 1;
+        SignInHold {
+            signing_in: self.clone(),
+            agents,
+            agent: agent.to_owned(),
+        }
+    }
+
+    /// Leaves the agent `name`, whose client is gone, to the sign-ins that hold it, if any do.
+    fn defer_release(&self, name: &str, id: crate::AgentId) -> bool {
+        let held = self.holds.borrow().contains_key(name);
+        if held {
+            self.released.borrow_mut().insert(name.to_owned(), id);
+        }
+        held
+    }
+
+    /// What holds an upgrade back: a sign-in whose credential agentd may still be keeping.
+    fn upgrade_blockers(&self) -> Vec<String> {
+        self.holds
+            .borrow()
+            .keys()
+            .map(|agent| format!("agent/{agent} (signing in)"))
+            .collect()
+    }
+}
+
+/// A sign-in's hold on its agent, from the call that starts it until agentd has kept its credential or the sign-in
+/// ended without one.
+struct SignInHold {
+    signing_in: Rc<SigningIn>,
+    agents: Rc<dyn AgentApi>,
+    agent: String,
+}
+
+impl Drop for SignInHold {
+    fn drop(&mut self) {
+        let mut holds = self.signing_in.holds.borrow_mut();
+        let Some(count) = holds.get_mut(&self.agent) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        holds.remove(&self.agent);
+        drop(holds);
+        let Some(id) = self.signing_in.released.borrow_mut().remove(&self.agent) else {
+            return;
+        };
+        // Without a runtime, agentd is stopping, and deletes the agent when it next starts.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let agents = self.agents.clone();
+            drop(tokio::task::spawn_local(async move { release(&*agents, id).await }));
+        }
+    }
 }
 
 fn name_params(value: Value) -> Result<NameParams, Response> {
@@ -1683,7 +1949,13 @@ fn name_params(value: Value) -> Result<NameParams, Response> {
 }
 
 fn accounts_unavailable(id: u64) -> Response {
-    error_response(id, CODE_METHOD_NOT_FOUND, "this agentd keeps no account logins")
+    error_response(id, CODE_METHOD_NOT_FOUND, ACCOUNTS_MISSING)
+}
+
+const ACCOUNTS_MISSING: &str = "this agentd keeps no account logins";
+
+fn accounts_missing() -> Error {
+    Error::Invalid(ACCOUNTS_MISSING.into())
 }
 
 fn secrets_unavailable(id: u64) -> Response {

@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     rc::Rc,
 };
 
@@ -12,13 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, control_plane::AgentRecord};
 
 mod execution;
-pub mod forward;
 pub mod microsandbox;
 pub mod platform;
 pub mod responsiveness;
 mod trim;
 
-pub use execution::{ExecutionService, ExecutionTarget, TerminalSpec, start_execution};
+pub use execution::{DialedConnection, ExecutionService, ExecutionTarget, TerminalSpec};
 pub use microsandbox::{GuestConnection, GuestDialer};
 pub use responsiveness::UNRESPONSIVE_AFTER;
 pub use trim::{TRIM_INTERVAL, TRIM_SCRIPT, Trimmer};
@@ -219,6 +217,17 @@ pub trait Provider {
     /// Reports the space on the host filesystem that holds this Provider's sandbox disks, or `None`
     /// when it keeps them elsewhere.
     fn host_disk(&self) -> LocalFuture<'_, Result<Option<crate::local::disk::DiskSpace>, Error>>;
+
+    /// Opens a dialer for TCP connections made from inside the running sandbox `id`, such as to a
+    /// port its guest serves on loopback.
+    fn guest_dialer<'a>(&'a self, id: &'a SandboxId) -> LocalFuture<'a, Result<GuestDialer, Error>> {
+        Box::pin(async move {
+            Err(Error::Invalid(format!(
+                "sandbox provider {:?} cannot connect to ports in sandbox {id}",
+                self.id().as_str()
+            )))
+        })
+    }
 }
 
 /// Provider result retaining lifecycle information needed by dependent sessions.
@@ -493,6 +502,19 @@ impl Service {
         Ok(())
     }
 
+    /// Opens a dialer for TCP connections made from inside the agent's running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the assignment is materialized through a configured Provider whose
+    /// sandbox runs.
+    pub async fn guest_dialer(&self, record: &AgentRecord) -> Result<GuestDialer, Error> {
+        let Some(Assignment::Materialized { provider, id, .. }) = &record.agent.status.sandbox else {
+            return Err(Error::Invalid("Agent has no materialized sandbox assignment".into()));
+        };
+        self.provider(provider)?.guest_dialer(id).await
+    }
+
     /// Opens the persisted materialized sandbox without lifecycle or setup effects.
     ///
     /// It records the heartbeat it sees, so that [`Self::guard_guest`] judges the guest by the
@@ -751,21 +773,6 @@ impl Service {
             .find(|provider| provider.id() == id)
             .map(Rc::as_ref)
             .ok_or_else(|| Error::Invalid(format!("assigned sandbox provider {id:?} is not configured")))
-    }
-}
-
-/// Connects a guest TCP dialer through the recorded sandbox provider.
-///
-/// # Errors
-///
-/// Returns an error when the Provider is unsupported by this client or the
-/// sandbox is not running.
-pub async fn guest_tcp_dialer(home: &Path, assignment: &Assignment) -> Result<GuestDialer, Error> {
-    match assignment.provider().as_str() {
-        microsandbox::PROVIDER_ID => microsandbox::guest_tcp_dialer(home, assignment).await,
-        provider => Err(Error::Invalid(format!(
-            "guest TCP forwarding is not supported through sandbox provider {provider:?}"
-        ))),
     }
 }
 

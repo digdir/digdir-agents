@@ -1,13 +1,17 @@
-//! Transient command execution against an agent-owned sandbox.
+//! Transient command execution against an agent-owned sandbox, and connections to its guest's ports.
 
-use std::{collections::BTreeMap, path::Path, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    rc::{Rc, Weak},
+};
 
-use ::sandbox::execution;
+use ::sandbox::SandboxId;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, control_plane, control_plane::WaitPolicy};
 
-use super::Assignment;
+use super::{Assignment, GuestConnection, GuestDialer};
 
 /// Exact materialized sandbox selected after agent convergence.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -35,12 +39,23 @@ pub struct ExecutionService {
     agents: Rc<dyn control_plane::AgentStore>,
     convergence: control_plane::Convergence,
     sandboxes: Rc<super::Service>,
+    /// The dialer of each sandbox while a connection it made is open. One dialer carries every connection to its
+    /// sandbox, so a browser's many connections cost one connection to the sandbox, and it goes once none is left.
+    dialers: RefCell<HashMap<SandboxId, Weak<GuestDialer>>>,
+}
+
+/// A TCP connection made from inside a sandbox, and the dialer it came through, kept while the connection is open.
+pub struct DialedConnection {
+    /// The connection.
+    pub connection: GuestConnection,
+    /// Keeps the dialer for the next connection to the same sandbox.
+    pub dialer: Rc<GuestDialer>,
 }
 
 impl ExecutionService {
     /// Creates an execution-target resolver over the agent controller, opening sandboxes through `sandboxes`.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         agents: Rc<dyn control_plane::AgentStore>,
         convergence: control_plane::Convergence,
         sandboxes: Rc<super::Service>,
@@ -49,7 +64,92 @@ impl ExecutionService {
             agents,
             convergence,
             sandboxes,
+            dialers: RefCell::default(),
         }
+    }
+
+    /// Starts `command` in the sandbox of the agent `name` without a terminal, with standard input when `input`
+    /// asks for it, for agentd to relay to a client. It does not converge the agent, as [`Self::open_terminal`]
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the agent is missing, deleting, stopped or not Ready, or the command cannot start.
+    pub async fn exec(
+        &self,
+        name: &str,
+        command: &[String],
+        input: bool,
+    ) -> Result<(::sandbox::SandboxHandle, ::sandbox::execution::StartedExecution), Error> {
+        let (record, target) = self.ready(name).await?;
+        let spec = super::platform::execution_spec(&target.operating_system, command, false)?;
+        let mut request = ::sandbox::execution::StartExecutionRequest::new(spec);
+        if input {
+            request = request.with_input();
+        }
+        let sandbox = self.sandboxes.open(&record).await?;
+        let execution = sandbox.start_execution(request).await?;
+        Ok((sandbox, execution))
+    }
+
+    /// Connects to `port` on the loopback interface of the agent `name`'s guest. It does not converge the agent,
+    /// as [`Self::open_terminal`] says. Nor does it ask for the agent to be Ready, as a forward made while it was
+    /// keeps working while its sandbox runs, such as when a later pass fails.
+    ///
+    /// A sandbox whose runtime restarted no longer answers its old dialer, so a connection that fails through the
+    /// dialer kept for it is tried once more through a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the agent is missing, deleting, stopped or has no sandbox, or nothing in the guest
+    /// accepts the connection.
+    pub async fn dial(&self, name: &str, port: u16, expected: Option<&SandboxId>) -> Result<DialedConnection, Error> {
+        let record = self.running(name).await?;
+        let id = record
+            .agent
+            .status
+            .sandbox
+            .as_ref()
+            .and_then(Assignment::id)
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("Agent {name:?} has no materialized sandbox")))?;
+        if expected.is_some_and(|expected| *expected != id) {
+            return Err(Error::Invalid(format!(
+                "Agent {name:?} now runs in another sandbox than when this connection was asked for. Start it again"
+            )));
+        }
+        let kept = self.dialers.borrow().get(&id).and_then(Weak::upgrade);
+        if let Some(dialer) = kept {
+            match dialer.connect(GUEST_LOOPBACK, port).await {
+                Ok(connection) => return Ok(DialedConnection { connection, dialer }),
+                Err(error) => tracing::debug!(%error, sandbox = %id, "connecting through a sandbox's dialer failed"),
+            }
+        }
+        let dialer = Rc::new(self.sandboxes.guest_dialer(&record).await?);
+        let connection = dialer.connect(GUEST_LOOPBACK, port).await?;
+        // Kept only once it has connected, so a port nothing listens on does not replace a dialer that works.
+        let mut dialers = self.dialers.borrow_mut();
+        dialers.retain(|_, dialer| dialer.strong_count() > 0);
+        dialers.insert(id, Rc::downgrade(&dialer));
+        drop(dialers);
+        Ok(DialedConnection { connection, dialer })
+    }
+
+    /// The agent `name` and where it runs, when it is Ready and neither stopped nor being deleted.
+    async fn ready(&self, name: &str) -> Result<(control_plane::AgentRecord, ExecutionTarget), Error> {
+        let record = self.running(name).await?;
+        let target = target(record.clone(), name)?;
+        Ok((record, target))
+    }
+
+    /// The agent `name`, when it is neither stopped nor being deleted.
+    async fn running(&self, name: &str) -> Result<control_plane::AgentRecord, Error> {
+        let record = self.agents.get_by_name(name).await?;
+        if record.agent.metadata.deletion_timestamp.is_some() {
+            return Err(Error::Conflict);
+        }
+        record.reject_stopped()?;
+        Ok(record)
     }
 
     /// Starts `spec` in a terminal in the sandbox of the agent `name`, for agentd to relay to a client. The program
@@ -65,12 +165,7 @@ impl ExecutionService {
         spec: TerminalSpec,
         size: ::sandbox::terminal::TerminalSize,
     ) -> Result<(::sandbox::SandboxHandle, ::sandbox::terminal::StartedTerminalExecution), Error> {
-        let record = self.agents.get_by_name(name).await?;
-        if record.agent.metadata.deletion_timestamp.is_some() {
-            return Err(Error::Conflict);
-        }
-        record.reject_stopped()?;
-        let target = target(record.clone(), name)?;
+        let (record, target) = self.ready(name).await?;
         let mut execution = super::platform::execution_spec(&target.operating_system, &spec.command, true)?
             .with_environment(spec.environment);
         if let Some(directory) = spec.working_directory {
@@ -103,6 +198,9 @@ impl ExecutionService {
     }
 }
 
+/// Where a connection to a guest port goes: the guest's own loopback interface, as the port is usually served there.
+const GUEST_LOOPBACK: &str = "127.0.0.1";
+
 fn target(record: control_plane::AgentRecord, name: &str) -> Result<ExecutionTarget, Error> {
     let ready = record.agent.status.ready_condition();
     if !record.agent.status.is_ready() {
@@ -122,26 +220,4 @@ fn target(record: control_plane::AgentRecord, name: &str) -> Result<ExecutionTar
         sandbox,
         operating_system: record.agent.spec.sandbox.platform.os,
     })
-}
-
-/// Starts a non-interactive Execution through the recorded sandbox provider.
-///
-/// The returned stream belongs to the exact sandbox lifecycle ID in `target`;
-/// this function does not create, start, or otherwise reconcile a sandbox.
-///
-/// # Errors
-///
-/// Returns an error when the Provider is unsupported by this client or the
-/// exact sandbox cannot start the Execution.
-pub async fn start_execution(
-    home: &Path,
-    target: &ExecutionTarget,
-    request: execution::StartExecutionRequest,
-) -> Result<execution::StartedExecution, Error> {
-    match target.sandbox.provider().as_str() {
-        super::microsandbox::PROVIDER_ID => super::microsandbox::start_execution(home, &target.sandbox, request).await,
-        provider => Err(Error::Invalid(format!(
-            "command execution is not supported through sandbox provider {provider:?}"
-        ))),
-    }
 }

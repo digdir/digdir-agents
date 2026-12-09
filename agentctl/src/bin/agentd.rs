@@ -269,7 +269,7 @@ async fn run_control_plane(
         session_wakeup,
     ));
     agent::upgrade::consume_pending_session_relaunch(&home, &sessions).await?;
-    let terminals = Rc::new(agent::control_api::Terminals::new(sessions.clone(), executions.clone()));
+    let streams = Rc::new(agent::control_api::Streams::new(sessions.clone(), executions.clone()));
     let server = Rc::new(
         Server::new(
             control_plane,
@@ -285,7 +285,7 @@ async fn run_control_plane(
         .with_volumes(volumes)
         .with_accounts(Rc::new(agent::accounts::Accounts::new(database.clone())))
         .with_secrets(Rc::new(agent::secrets::Secrets::new(database.clone())))
-        .with_terminals(terminals),
+        .with_streams(streams),
     );
     let mut controller_task = tokio::task::spawn_local(controller.run());
     let mut session_controller_task = tokio::task::spawn_local(session_controller.run());

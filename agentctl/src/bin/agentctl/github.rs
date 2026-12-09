@@ -8,7 +8,6 @@ use agent::{
     accounts::{self, AccountType},
     control_api::Client,
     github::{Account, Login},
-    local::home::ControlPlaneHome,
     names,
 };
 use time::OffsetDateTime;
@@ -55,13 +54,7 @@ const PICKED: [(Way, &str); 3] = [
 /// Returns an error when the name or user is invalid, there is no terminal for a way that needs
 /// one, no token is had, GitHub rejects it or it belongs to another user, the person declines, or
 /// agentd cannot keep it.
-pub(crate) async fn login(
-    client: &Client,
-    home: &ControlPlaneHome,
-    name: &str,
-    way: Option<Way>,
-    user: Option<&str>,
-) -> CommandResult<()> {
+pub(crate) async fn login(client: &Client, name: &str, way: Option<Way>, user: Option<&str>) -> CommandResult<()> {
     let name = token_name(name)?;
     let user = user.map(user_login).transpose()?;
     let way = match way {
@@ -79,15 +72,14 @@ pub(crate) async fn login(
     };
     let token = match way {
         Way::Stdin => crate::read_token_from_stdin()?,
-        Way::Web => sign_in(client, home, user.as_deref()).await?,
+        Way::Web => return sign_in(client, &name, user.as_deref()).await,
         Way::FineGrained => {
             let owner = ask_owner()?;
             paste_from_form(&owner, &name).await?
         }
         Way::Paste => prompt::secret(&format!("Paste the GitHub token for {name} (it is not shown)"))?,
     };
-    let kept = keep(client, &name, &token, way, user.as_deref()).await;
-    with_unkept_sign_in(way, kept)
+    keep(client, &name, &token, way, user.as_deref()).await
 }
 
 /// Checks `token` with GitHub and has agentd keep it as `name`, once it acts as `user`, or, at a
@@ -121,18 +113,8 @@ pub(crate) async fn keep(client: &Client, name: &str, token: &str, way: Way, use
     Ok(())
 }
 
-/// `kept`, saying what becomes of a browser sign-in's token when it was not kept, however that
-/// happened: it is stored nowhere, but works on GitHub until it is revoked.
-fn with_unkept_sign_in(way: Way, kept: CommandResult<()>) -> CommandResult<()> {
-    match kept {
-        Err(error) if way == Way::Web => Err(CommandError::Message(format!("{error}. {}", unkept_sign_in(true)))),
-        kept => kept,
-    }
-}
-
 /// What becomes of a browser sign-in's token that was not kept: it is stored nowhere, but works
-/// on GitHub until it is revoked. When the sign-in failed after GitHub `issued` it, without
-/// agentctl getting it, it says the token may exist.
+/// on GitHub until it is revoked. Unless GitHub surely `issued` one, it says that one may exist.
 fn unkept_sign_in(issued: bool) -> String {
     let page = agent::github::SIGN_IN_REVOKE_PAGE;
     let what = if issued {
@@ -169,8 +151,9 @@ fn user_login(value: &str) -> Result<String, Error> {
 }
 
 /// Signs in through the browser with the GitHub CLI in a short-lived agent, as `user` when given,
-/// and returns its token.
-async fn sign_in(client: &Client, home: &ControlPlaneHome, user: Option<&str>) -> CommandResult<Zeroizing<String>> {
+/// and has agentd keep the token as the login `name`. Without a `user`, the person confirms in the
+/// sign-in whom the token acts as.
+async fn sign_in(client: &Client, name: &str, user: Option<&str>) -> CommandResult<()> {
     let who = user.map_or_else(
         || "the GitHub user agents should act as, such as a bot".to_owned(),
         str::to_owned,
@@ -179,16 +162,28 @@ async fn sign_in(client: &Client, home: &ControlPlaneHome, user: Option<&str>) -
         "\nApprove the sign-in as {who}. GitHub approves it as whoever the browser is signed in as, \
          so if that is you, sign out first or open the link in a private window.\n"
     );
-    let recipe = agent::github::sandbox_sign_in();
-    match crate::sandbox_sign_in::sign_in(client, home, "GitHub", &recipe).await? {
-        Ok(token) => Ok(token),
-        // gh signed in, so GitHub issued a token, which this machine didn't get.
-        Err(failure) if failure.signed_in => Err(CommandError::Message(format!(
+    let keep = agent::sign_in::Keep::Github {
+        login: name.to_owned(),
+        user: user.map(str::to_owned),
+    };
+    match crate::sandbox_sign_in::sign_in(client, "GitHub", keep).await? {
+        Ok(agent::sign_in::Kept::Account(accounts::Login::Github(login))) => {
+            let now = OffsetDateTime::now_utc();
+            eprint!("{}", summary(&login, &warnings(&login, now), now));
+            println!("{}", stored_line(&login));
+            println!("{}", manifest_line(&login.account.name));
+            Ok(())
+        }
+        Ok(agent::sign_in::Kept::Harness(_)) => Err(Error::Invalid(
+            "agentd kept something other than a GitHub login; is agentctl the same build as agentd?".into(),
+        )
+        .into()),
+        // `gh` may have signed in, and then GitHub issued a token that nobody holds.
+        Err(failure) => Err(CommandError::Message(format!(
             "{}. {}",
             failure.error,
-            unkept_sign_in(false)
+            unkept_sign_in(failure.signed_in)
         ))),
-        Err(failure) => Err((*failure.error).into()),
     }
 }
 
@@ -491,31 +486,14 @@ mod tests {
     #[test]
     fn the_browser_sign_in_is_the_default_and_an_unkept_token_from_it_is_explained() {
         assert_eq!(PICKED[0].0, Way::Web);
-        let failures = [
-            CommandError::Message("the token was not kept".into()),
-            CommandError::Agent(Error::Invalid("cancelled".into())),
-            CommandError::Agent(Error::Invalid("could not reach GitHub to check the token".into())),
-        ];
-        for failure in failures {
-            let first = failure.to_string();
-            let message = with_unkept_sign_in(Way::Web, Err(failure))
-                .expect_err("still failed")
-                .to_string();
-            assert!(message.starts_with(&first), "{message}");
+        for issued in [false, true] {
             assert!(
-                message.contains("https://github.com/settings/applications"),
-                "{message}"
+                unkept_sign_in(issued).contains("https://github.com/settings/applications"),
+                "{issued}"
             );
         }
-        for way in [Way::FineGrained, Way::Paste, Way::Stdin] {
-            let message = with_unkept_sign_in(way, Err(CommandError::Message("the token was not kept".into())))
-                .expect_err("still failed")
-                .to_string();
-            assert_eq!(message, "the token was not kept");
-        }
-        assert!(with_unkept_sign_in(Way::Web, Ok(())).is_ok());
         assert!(unkept_sign_in(false).starts_with("GitHub may have issued a token"));
-        assert!(unkept_sign_in(false).contains("https://github.com/settings/applications"));
+        assert!(unkept_sign_in(true).starts_with("The token from the browser sign-in is stored nowhere"));
     }
 
     #[test]
@@ -607,15 +585,11 @@ altinn  altinn-bot  classic       none stated
         assert!(forgotten(&token("digdir", TokenKind::Classic, None)).contains("https://github.com/settings/tokens\n"));
     }
 
-    fn home() -> ControlPlaneHome {
-        ControlPlaneHome::resolve(Some(std::path::Path::new("/nonexistent/agentctl"))).expect("home")
-    }
-
     #[tokio::test(flavor = "local")]
     async fn a_token_given_as_the_name_is_refused_without_being_repeated() {
         let client = Client::for_path("/nonexistent/agentctl.sock".into());
         for result in [
-            login(&client, &home(), "ghp_FAKE_canary", Some(Way::Stdin), None).await,
+            login(&client, "ghp_FAKE_canary", Some(Way::Stdin), None).await,
             logout(&client, "ghp_FAKE_canary").await,
         ] {
             let Err(error) = result else {
@@ -636,8 +610,7 @@ altinn  altinn-bot  classic       none stated
         assert!(!prompt::interactive(), "tests run without a terminal");
         let client = Client::for_path("/nonexistent/agentctl.sock".into());
         for way in [None, Some(Way::Web), Some(Way::FineGrained), Some(Way::Paste)] {
-            let Err(crate::CommandError::Agent(Error::Invalid(message))) =
-                login(&client, &home(), "digdir", way, None).await
+            let Err(crate::CommandError::Agent(Error::Invalid(message))) = login(&client, "digdir", way, None).await
             else {
                 panic!("refused before reaching agentd");
             };
