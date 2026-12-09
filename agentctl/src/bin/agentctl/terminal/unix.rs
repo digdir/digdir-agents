@@ -21,6 +21,9 @@ pub(super) struct Input {
     tty: AsyncFd<File>,
     buffer: Vec<u8>,
     resized: Signal,
+    /// Whether the terminal's size is still to be sent. It can change after the relayed terminal took it and before
+    /// `resized` listens.
+    size_unsent: bool,
 }
 
 impl Input {
@@ -52,12 +55,16 @@ impl Input {
             tty,
             buffer: vec![0; READ_SIZE],
             resized: signal(SignalKind::window_change())?,
+            size_unsent: true,
         })
     }
 
     /// What the terminal does next, or `None` when its input ends. Dropping the call before it completes loses
     /// nothing.
     pub(super) async fn next(&mut self) -> Result<Option<Local>, Error> {
+        if std::mem::take(&mut self.size_unsent) {
+            return Ok(Some(Local::Resize(super::size())));
+        }
         loop {
             tokio::select! {
                 readable = self.tty.readable() => {

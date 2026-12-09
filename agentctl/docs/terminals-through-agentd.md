@@ -145,10 +145,12 @@ it tries to attach again, and asks the person to start it again.
 
 ## On Windows
 
-The relay passes a Unix terminal's bytes as they are, so mouse reports, keys with modifiers and pastes reach the
-program unchanged. On Windows it still turns crossterm's key events into the bytes a terminal sends, which covers
-typing, pasting and resizing but not the mouse. The console's virtual terminal input mode would pass everything as it
-is, and needs trying on a real console before it replaces that.
+The relay passes the local terminal's input to the program as it is, so mouse reports, keys with modifiers and pastes
+arrive as the terminal sent them, with nothing in between that knows only some keys. A Windows console sends such
+bytes only in its virtual terminal input mode, so the relay turns that on while it runs. It reads the console's input
+records rather than its bytes, because a size change reaches it only as a record. It leaves Quick Edit as it was: the
+console sends the mouse to a program that asks for it either way, and otherwise keeps selecting and pasting with it.
+The relay puts the console's mode back as it found it when it ends.
 
 ## What still opens the sandbox
 
