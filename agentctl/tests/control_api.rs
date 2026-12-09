@@ -1882,6 +1882,8 @@ struct FakeStreams {
     keeping: Option<Rc<Notify>>,
     /// How each sign-in's keeping ended.
     kept: Rc<RefCell<Vec<Ended>>>,
+    /// Reads the credential only while the sign-in's agent is there, as a sign-in that leaves it in a file does.
+    reads_its_agent: Option<Rc<ControlPlane>>,
 }
 
 type ProgramEvents = tokio::sync::mpsc::UnboundedSender<Result<sandbox::terminal::TerminalEvent, sandbox::Error>>;
@@ -2198,10 +2200,19 @@ impl StreamApi for FakeStreams {
                 .borrow_mut()
                 .push(format!("sign in to {} in {agent}", sign_in.definition));
             let (keeping, kept) = (self.keeping.clone(), self.kept.clone());
+            let (reads_its_agent, agent) = (self.reads_its_agent.clone(), agent.to_owned());
             Ok(program.finishing(agent::sign_in::Shown::new(1024), |shown| {
                 Box::pin(async move {
                     if let Some(keeping) = keeping {
                         keeping.notified().await;
+                    }
+                    if let Some(control_plane) = reads_its_agent {
+                        let there = control_plane.get(&agent).await;
+                        if !there.is_ok_and(|agent| agent.metadata.deletion_timestamp.is_none()) {
+                            let ended = Ended::NotKept("the sign-in's agent is gone".into());
+                            kept.borrow_mut().push(ended.clone());
+                            return ended;
+                        }
                     }
                     let credential = zeroize::Zeroizing::new(String::from_utf8_lossy(shown.as_bytes()).into_owned());
                     let ended = keep(credential)
@@ -2784,17 +2795,19 @@ async fn a_sign_in_keeps_its_credential_though_its_client_leaves_while_it_does()
     let keeping = Rc::new(Notify::new());
     let streams = Rc::new(FakeStreams {
         keeping: Some(keeping.clone()),
+        reads_its_agent: Some(fixture.control_plane.clone()),
         ..FakeStreams::default()
     });
     let api = api_serving(fixture.control_plane.clone(), None, Some(streams.clone()));
-    let (ran, _lease) = api.client.run_sign_in("sign-in-github").await.expect("sign-in agent");
+    let (ran, lease) = api.client.run_sign_in("sign-in-github").await.expect("sign-in agent");
+    let agent = ran.agent.metadata.name;
     let keep = agent::sign_in::Keep::Github {
         login: "bots".into(),
         user: None,
     };
     let terminal = api
         .client
-        .sign_in(&ran.agent.metadata.name, keep, terminal_size(24, 80))
+        .sign_in(&agent, keep, terminal_size(24, 80))
         .await
         .expect("sign in");
     let program = streams.programs.borrow()[0].clone();
@@ -2807,10 +2820,20 @@ async fn a_sign_in_keeps_its_credential_though_its_client_leaves_while_it_does()
         .send(Ok(TerminalEvent::Exited(sandbox::execution::ExitStatus { code: 0 })))
         .expect("program");
 
-    drop(terminal);
+    // As when agentctl exits, which closes both the stream and its lease on the agent.
+    drop((terminal, lease));
     streams.wait_for("kill").await;
     // Past the time agentd gives a program it killed, after which it stops relaying it.
     tokio::time::sleep(Duration::from_secs(10)).await;
+    let error = api
+        .client
+        .shutdown_for_upgrade()
+        .await
+        .expect_err("a sign-in being kept blocks an upgrade");
+    assert!(
+        error.to_string().contains(&format!("agent/{agent} (signing in)")),
+        "{error}"
+    );
     keeping.notify_one();
     tokio::time::sleep(Duration::from_millis(10)).await;
 
@@ -2819,6 +2842,16 @@ async fn a_sign_in_keeps_its_credential_though_its_client_leaves_while_it_does()
         "{:?}",
         streams.kept.borrow()
     );
+    let gone = fixture.control_plane.get(&agent).await;
+    assert!(
+        gone.as_ref()
+            .map_or(true, |agent| agent.metadata.deletion_timestamp.is_some()),
+        "the sign-in agent is deleted once kept: {gone:?}"
+    );
+    api.client
+        .shutdown_for_upgrade()
+        .await
+        .expect("nothing holds the upgrade back once the sign-in is kept");
 }
 
 #[tokio::test(flavor = "local")]

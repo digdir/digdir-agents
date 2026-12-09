@@ -151,7 +151,8 @@ agent whose image has it, so the host needs none of these programs. `agentd` kee
 open the pages.
 
 1. The client runs the sign-in's agent with `authentication.v1.signInAgent` and waits until it is ready. The agent is
-   ephemeral, so it is deleted with everything in it once the client's connection for it closes.
+   ephemeral, so it is deleted with everything in it once the client's connection for it closes. A sign-in in it holds
+   it until `agentd` has kept the credential, so a client that leaves once the program has signed in loses nothing.
 2. The client calls `authentication.v1.signIn` with that agent and what to keep: a harness's login, or a GitHub login.
    What to keep decides the sign-in, and `agentd` refuses an agent that was not run from that sign-in's definition.
 3. The program runs in a terminal relayed to the client, which opens each sign-in page it shows in the person's
@@ -202,7 +203,7 @@ A stream lives in `agentd`, so it ends when `agentd` does.
 
 An upgrade refuses to start while a stream is open whose program would end with `agentd` and that nothing starts
 again: a terminal of its own, a command or a sign-in. The person would lose it, and a sign-in the credential it is
-signing in to. A session's terminal holds no upgrade back by itself, since the session's attached client does: after
+signing in to. A sign-in holds it back until `agentd` has kept its credential, even when its client has left. A session's terminal holds no upgrade back by itself, since the session's attached client does: after
 an upgrade `agentd` relaunches every quiescent session so that its harness runs with the new hooks, which would restart
 the harness under the person using it. A connection to a port holds none back either. The server in the guest
 outlives `agentd`, and `agentctl port-forward`, `ssh` and VNC clients connect again. `agentd` also refuses new streams

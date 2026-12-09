@@ -653,11 +653,13 @@ impl Keeper {
         Ok(kept)
     }
 
-    /// What keeps a sign-in's credential as `keep` says.
-    fn keep(self, keep: crate::sign_in::Keep) -> KeepCredential {
+    /// What keeps a sign-in's credential as `keep` says. It holds the sign-in's agent, as `hold` does, until it has
+    /// kept it, or is dropped unused.
+    fn keep(self, keep: crate::sign_in::Keep, hold: SignInHold) -> KeepCredential {
         use crate::sign_in::{Keep, Kept};
         Box::new(move |credential| {
             Box::pin(async move {
+                let _hold = hold;
                 match keep {
                     Keep::Harness { harness, login } => {
                         Ok(Kept::Harness(self.harness(harness, login, &credential, false).await?))
@@ -817,6 +819,7 @@ pub struct Server {
     changes: Changes,
     on_error: ErrorHandler,
     lifecycle: Lifecycle,
+    signing_in: Rc<SigningIn>,
 }
 
 impl Server {
@@ -852,6 +855,7 @@ impl Server {
             changes,
             on_error,
             lifecycle: Lifecycle::default(),
+            signing_in: Rc::default(),
         }
     }
 
@@ -903,10 +907,11 @@ impl Server {
     {
         let owned = std::cell::RefCell::new(Vec::new());
         let result = self.serve_requests(stream, &owned).await;
-        // The ephemeral agents this connection asked for live as long as it does, however it ends.
-        for id in owned.take() {
-            if let Err(error) = self.agents.release(id).await {
-                tracing::warn!(agent = %id, %error, "deleting an ephemeral agent failed; agentd deletes it when it starts");
+        // The ephemeral agents this connection asked for live as long as it does, however it ends, or as long as a
+        // sign-in in one does.
+        for (id, name) in owned.take() {
+            if !self.signing_in.defer_release(&name, id) {
+                release(&*self.agents, id).await;
             }
         }
         result
@@ -914,7 +919,7 @@ impl Server {
 
     /// Serves one JSON object per line until the client closes its stream, recording in `owned`
     /// the ephemeral agents it asks for.
-    async fn serve_requests<S>(&self, stream: S, owned: &std::cell::RefCell<Vec<crate::AgentId>>) -> Result<(), Error>
+    async fn serve_requests<S>(&self, stream: S, owned: &Owned) -> Result<(), Error>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -1016,7 +1021,7 @@ impl Server {
             .ok_or_else(|| error_response(request.id, CODE_UPDATING, "Agent daemon is preparing for an upgrade"))
     }
 
-    async fn handle(&self, request: Request, owned: &std::cell::RefCell<Vec<crate::AgentId>>) -> Response {
+    async fn handle(&self, request: Request, owned: &Owned) -> Response {
         let _mutation = match self.admit(&request) {
             Ok(mutation) => mutation,
             Err(response) => return response,
@@ -1150,7 +1155,8 @@ impl Server {
                 self.signs_in(&params.agent, sign_in.definition)
                     .await
                     .map_err(refused)?;
-                let keep = self.keeper().keep(params.keep);
+                let hold = self.signing_in.hold(&params.agent, self.agents.clone());
+                let keep = self.keeper().keep(params.keep, hold);
                 let program = streams
                     .sign_in(&params.agent, sign_in, size, keep)
                     .await
@@ -1178,6 +1184,17 @@ impl Server {
         let mut readiness = self.sessions.upgrade_readiness().await?;
         if let Some(streams) = &self.streams {
             readiness.blockers.extend(streams.upgrade_blockers());
+        }
+        // A sign-in still running is named once, as a program.
+        for blocker in self.signing_in.upgrade_blockers() {
+            let agent = blocker.split(' ').next().unwrap_or_default();
+            if !readiness
+                .blockers
+                .iter()
+                .any(|named| named.split(' ').next() == Some(agent))
+            {
+                readiness.blockers.push(blocker);
+            }
         }
         Ok(readiness)
     }
@@ -1231,19 +1248,14 @@ impl Server {
         result_response(id, self.agents.apply(params).await)
     }
 
-    async fn handle_run(&self, id: u64, value: Value, owned: &std::cell::RefCell<Vec<crate::AgentId>>) -> Response {
+    async fn handle_run(&self, id: u64, value: Value, owned: &Owned) -> Response {
         let Ok(params) = serde_json::from_value::<control_plane::RunRequest>(value) else {
             return error_response(id, CODE_INVALID_PARAMS, "invalid run parameters");
         };
         result_response(id, owning(owned, self.agents.run(params).await))
     }
 
-    async fn handle_sign_in_agent(
-        &self,
-        id: u64,
-        value: Value,
-        owned: &std::cell::RefCell<Vec<crate::AgentId>>,
-    ) -> Response {
+    async fn handle_sign_in_agent(&self, id: u64, value: Value, owned: &Owned) -> Response {
         let Ok(params) = serde_json::from_value::<SignInAgentParams>(value) else {
             return error_response(id, CODE_INVALID_PARAMS, "definition is required");
         };
@@ -1831,18 +1843,101 @@ fn is_mutating(method: &str) -> bool {
     )
 }
 
+/// The ephemeral agents a connection asked for, by ID and name, which live only as long as it does.
+type Owned = std::cell::RefCell<Vec<(crate::AgentId, String)>>;
+
 /// The agent a run made, recorded in `owned`, the agents of the connection that asked for it, when
 /// it is ephemeral, so that it lives only as long as that connection.
 fn owning(
-    owned: &std::cell::RefCell<Vec<crate::AgentId>>,
+    owned: &Owned,
     ran: Result<(control_plane::Ran, crate::AgentId), Error>,
 ) -> Result<control_plane::Ran, Error> {
     ran.map(|(ran, agent)| {
         if ran.agent.status.is_ephemeral() {
-            owned.borrow_mut().push(agent);
+            owned.borrow_mut().push((agent, ran.agent.metadata.name.clone()));
         }
         ran
     })
+}
+
+/// Deletes the ephemeral agent `id`, whose client is gone.
+async fn release(agents: &dyn AgentApi, id: crate::AgentId) {
+    if let Err(error) = agents.release(id).await {
+        tracing::warn!(agent = %id, %error, "deleting an ephemeral agent failed; agentd deletes it when it starts");
+    }
+}
+
+/// The sign-ins agentd runs or may still keep the credential of, each until its keeping has ended.
+///
+/// A client leaving deletes the sign-in agent it ran, but the credential is in that agent until agentd has read it,
+/// and the service has issued it by then. So the agent is deleted only once no sign-in holds it, and an upgrade waits.
+#[derive(Default)]
+struct SigningIn {
+    /// How many sign-ins hold each agent, by name.
+    holds: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
+    /// The agents whose client left while a sign-in held them, deleted once none does.
+    released: std::cell::RefCell<std::collections::BTreeMap<String, crate::AgentId>>,
+}
+
+impl SigningIn {
+    /// Holds `agent` until the hold is dropped.
+    fn hold(self: &Rc<Self>, agent: &str, agents: Rc<dyn AgentApi>) -> SignInHold {
+        *self.holds.borrow_mut().entry(agent.to_owned()).or_default() += 1;
+        SignInHold {
+            signing_in: self.clone(),
+            agents,
+            agent: agent.to_owned(),
+        }
+    }
+
+    /// Leaves the agent `name`, whose client is gone, to the sign-ins that hold it, if any do.
+    fn defer_release(&self, name: &str, id: crate::AgentId) -> bool {
+        let held = self.holds.borrow().contains_key(name);
+        if held {
+            self.released.borrow_mut().insert(name.to_owned(), id);
+        }
+        held
+    }
+
+    /// What holds an upgrade back: a sign-in whose credential agentd may still be keeping.
+    fn upgrade_blockers(&self) -> Vec<String> {
+        self.holds
+            .borrow()
+            .keys()
+            .map(|agent| format!("agent/{agent} (signing in)"))
+            .collect()
+    }
+}
+
+/// A sign-in's hold on its agent, from the call that starts it until agentd has kept its credential or the sign-in
+/// ended without one.
+struct SignInHold {
+    signing_in: Rc<SigningIn>,
+    agents: Rc<dyn AgentApi>,
+    agent: String,
+}
+
+impl Drop for SignInHold {
+    fn drop(&mut self) {
+        let mut holds = self.signing_in.holds.borrow_mut();
+        let Some(count) = holds.get_mut(&self.agent) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        holds.remove(&self.agent);
+        drop(holds);
+        let Some(id) = self.signing_in.released.borrow_mut().remove(&self.agent) else {
+            return;
+        };
+        // Without a runtime, agentd is stopping, and deletes the agent when it next starts.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let agents = self.agents.clone();
+            drop(tokio::task::spawn_local(async move { release(&*agents, id).await }));
+        }
+    }
 }
 
 fn name_params(value: Value) -> Result<NameParams, Response> {
