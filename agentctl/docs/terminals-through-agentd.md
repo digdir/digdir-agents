@@ -137,9 +137,9 @@ than losing the session. Against an `agentd` from another build they say why ins
 ## A client from another build
 
 The Control API takes only a client of the same protocol and build (`DaemonInfo::require_compatible`), and the frames
-are part of the protocol. Nothing negotiates frame types, because both ends always come from one build. A client
-still running from before an upgrade finds the new `agentd` incompatible when it tries to attach again, and asks the
-person to start it again.
+are part of the protocol. Nothing negotiates frame types, because a change to them is a change to the protocol, and
+gets a new protocol version. A client still running from before an upgrade finds the new `agentd` incompatible when
+it tries to attach again, and asks the person to start it again.
 
 ## On Windows
 
