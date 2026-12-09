@@ -62,6 +62,9 @@ The value only reaches the secret's hosts, and `allowedHosts` on the entry narro
 replaces it for every agent at once, and `agentctl secret list` shows the agents that use each secret. A value that is
 not secret goes in the manifest, as `value` on an entry of `spec.environment`.
 
+Logins and secrets can expire. [Renewing logins and secrets](docs/renewing-logins.md) says how to see that one has
+and how to store it again.
+
 agentctl stops reading an agent's environment file in a later release. [Moving off the environment
 file](docs/moving-off-the-environment-file.md) says where each of its values goes.
 
