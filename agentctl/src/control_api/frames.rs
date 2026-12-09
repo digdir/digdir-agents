@@ -216,6 +216,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         }
     }
 
+    /// Reads what is left of the stream and drops it, until the stream ends.
+    ///
+    /// # Errors
+    ///
+    /// Reading the stream failed.
+    pub(crate) async fn skip_to_end(&mut self) -> io::Result<()> {
+        self.buffer.clear();
+        tokio::io::copy(&mut self.reader, &mut tokio::io::sink()).await?;
+        Ok(())
+    }
+
     /// Takes one whole frame from the buffer, if it holds one. Refuses a bad header before its payload arrives.
     fn parse(&mut self) -> io::Result<Option<Frame>> {
         let Some(header) = self.buffer.get(..HEADER_LENGTH) else {

@@ -69,7 +69,11 @@ interprets the output, which comes from the untrusted sandbox. It only cuts it i
 | `end of input` | client | none | an execution with input | Standard input ended |
 | `output` | `agentd` | bytes | | What the program drew, or wrote to standard output. An empty one shows nothing, as below |
 | `error output` | `agentd` | bytes | | What an execution wrote to standard error. A terminal mixes it into its output |
-| `ended` | `agentd` | JSON with one field: `exited`, `detached`, `error`, `signedIn` or `notKept` | | The last frame before `agentd` closes the connection |
+| `ended` | `agentd` | JSON with one field: `exited`, `detached`, `error`, `signedIn` or `notKept` | | The last frame `agentd` sends |
+
+After `ended`, `agentd` reads and drops what the client still sends until the client closes, for at most two seconds,
+so a client closes once it has read `ended`. A command can exit with its input still on the way, and a connection
+closed with input unread is reset, which on Windows drops what the client has not read yet, `ended` included.
 
 A frame the program does not take ends the stream with an `error` that names the frame, since what the client meant by
 it cannot be done. A plain byte stream, as `docker attach` uses with a TTY, would need side channels for the size, the

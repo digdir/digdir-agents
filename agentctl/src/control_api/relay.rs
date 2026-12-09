@@ -331,6 +331,8 @@ where
         let _told = tokio::time::timeout(DETACH_GRACE, async {
             if write_frame(&mut stream, &Frame::Ended(ended)).await.is_ok() {
                 let _closed = stream.shutdown().await;
+                // Until the client closes, as the design says, so that unread input does not reset the connection.
+                let _skipped = frames.skip_to_end().await;
             }
         })
         .await;

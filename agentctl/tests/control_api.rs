@@ -1876,6 +1876,8 @@ struct FakeStreams {
     greeting: Option<&'static [u8]>,
     /// Each program started, to make it draw or exit by itself.
     programs: RefCell<Vec<ProgramEvents>>,
+    /// Each command started, to make it exit by itself.
+    commands: RefCell<Vec<CommandEvents>>,
     /// What the open streams hold an upgrade back with.
     upgrade_blockers: Vec<String>,
     /// Holds a sign-in's keeping back until notified, as a slow check with GitHub would.
@@ -2151,6 +2153,7 @@ impl StreamApi for FakeStreams {
             if !input {
                 let _sent = events.send(Ok(ExecutionEvent::Stdout(command.join(" ").into())));
             }
+            self.commands.borrow_mut().push(events.clone());
             let stdin = input.then(|| {
                 if self.deaf {
                     Rc::new(DeafStdin) as Rc<dyn sandbox::execution::ExecutionInput>
@@ -2241,6 +2244,34 @@ fn api_with_streams(streams: FakeStreams) -> (ApiFixture, Rc<FakeStreams>) {
         Some(streams.clone()),
     );
     (fixture, streams)
+}
+
+/// A client of `fixture`'s server over the socket agentd listens on, rather than a stream in memory, for what the
+/// system's sockets decide, such as how a connection's end reaches the other side. The directory holds the socket.
+async fn over_socket(fixture: &ApiFixture) -> (Client, tempfile::TempDir) {
+    // Not the system's temporary directory, since Windows can refuse to connect to a socket under the user's
+    // `AppData`, where that is. Short names keep the path within what a socket's address holds.
+    let directory = tempfile::Builder::new()
+        .prefix("s")
+        .rand_bytes(4)
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("a directory for the socket");
+    let path = directory.path().join("s");
+    let server = fixture.server.clone();
+    let serving = path.clone();
+    let mut serve = tokio::task::spawn_local(async move { server.serve_path(&serving).await });
+    let client = Client::for_path(path);
+    let listening = async {
+        while client.health().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        () = listening => {}
+        stopped = &mut serve => panic!("the server stopped: {stopped:?}"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the server does not listen within 5 s"),
+    }
+    (client, directory)
 }
 
 fn session_name(name: &str) -> agent::sessions::SessionName {
@@ -2749,6 +2780,63 @@ async fn closing_a_commands_connection_ends_the_command_while_its_input_waits() 
     drop((input, output));
 
     streams.wait_for("terminate").await;
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_command_that_leaves_its_input_unread_ends_with_its_code_over_agentds_socket() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        deaf: true,
+        ..FakeStreams::default()
+    });
+    let (client, _directory) = over_socket(&fixture).await;
+    let command = client.exec("worker", vec!["head".into()], true).await.expect("exec");
+    let (mut input, mut output) = command.split();
+    // More than the relay holds, so agentd has input it never read when the command exits.
+    let piece = bytes::Bytes::from(vec![b'x'; 16 * 1024]);
+    for _ in 0..8 {
+        if tokio::time::timeout(Duration::from_secs(1), input.input(piece.clone()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    streams.commands.borrow()[0]
+        .send(Ok(sandbox::execution::ExecutionEvent::Exited(
+            sandbox::execution::ExitStatus { code: 3 },
+        )))
+        .expect("command");
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Output::Ended(ended) = output.next().await? {
+                return Ok::<_, Error>(ended);
+            }
+        }
+    })
+    .await
+    .expect("the command's end within 5 s");
+    assert_eq!(ended.expect("how the command ended"), Ended::Exited(3));
+    drop(input);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_connection_to_a_port_passes_on_each_end_over_agentds_socket() {
+    use tokio::io::AsyncReadExt as _;
+    let (fixture, _streams) = api_with_streams(FakeStreams::default());
+    let (client, _directory) = over_socket(&fixture).await;
+    let mut connection = client.dial("worker", 8080, None).await.expect("dial");
+
+    connection.write_all(b"ping").await.expect("write");
+    connection.shutdown().await.expect("end of what the client sends");
+    let mut echoed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), connection.read_to_end(&mut echoed))
+        .await
+        .expect("the guest's end within 5 s")
+        .expect("read until the guest closes");
+
+    assert_eq!(echoed, b"ping");
 }
 
 #[tokio::test(flavor = "local")]
