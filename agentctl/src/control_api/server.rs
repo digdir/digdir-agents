@@ -29,9 +29,9 @@ use super::protocol::{
     error_response, read_message,
 };
 use super::protocol::{
-    AgentDialParams, AgentExecParams, AgentTerminalParams, METHOD_AGENT_DIAL, METHOD_AGENT_EXEC, METHOD_AGENT_TERMINAL,
-    METHOD_AUTH_SIGN_IN, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET, METHOD_SESSION_ATTACH,
-    SecretRemoveResult, SecretSetParams, SessionAttachParams, SignInParams,
+    AgentDialParams, AgentExecParams, AgentTerminalParams, DialTarget, METHOD_AGENT_DIAL, METHOD_AGENT_EXEC,
+    METHOD_AGENT_TERMINAL, METHOD_AUTH_SIGN_IN, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET,
+    METHOD_SESSION_ATTACH, SecretRemoveResult, SecretSetParams, SessionAttachParams, SignInParams,
 };
 use super::relay::{GuestBytes, Program, Stream};
 use crate::sandbox::TerminalSpec;
@@ -1165,12 +1165,13 @@ impl Server {
             }
             METHOD_AGENT_DIAL => {
                 let params = serde_json::from_value::<AgentDialParams>(request.params)
-                    .map_err(|_| invalid("agent name and port are required"))?;
-                if params.port == 0 {
+                    .map_err(|error| invalid(&format!("a dial takes an agent name and a target: {error}")))?;
+                let DialTarget::Tcp { port } = params.target;
+                if port == 0 {
                     return Err(invalid("port must not be zero"));
                 }
                 let guest = streams
-                    .dial(&params.name, params.port, params.sandbox.as_ref())
+                    .dial(&params.name, port, params.sandbox.as_ref())
                     .await
                     .map_err(refused)?;
                 Ok((nothing(), Stream::Bytes(guest)))

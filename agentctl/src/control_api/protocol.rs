@@ -260,10 +260,19 @@ pub(crate) struct AgentExecParams {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgentDialParams {
     pub name: String,
-    pub port: u16,
+    pub target: DialTarget,
     /// The sandbox the agent must still run in, so a connection never reaches another agent of the same name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<::sandbox::SandboxId>,
+}
+
+/// What a dial connects to in the guest, named by its one key, such as `{"tcp":{"port":22}}`, so that a kind added later
+/// needs no new protocol version. `agentctl/docs/streams-through-agentd.md` says why.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) enum DialTarget {
+    /// A TCP port on the guest's loopback interface.
+    Tcp { port: u16 },
 }
 
 #[derive(Deserialize, Serialize)]

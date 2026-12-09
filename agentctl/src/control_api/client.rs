@@ -24,8 +24,8 @@ use super::protocol::{
     ShutdownResult, SignInAgentParams, SignInParams, StartParams, read_message,
 };
 use super::protocol::{
-    AgentDialParams, AgentExecParams, AgentTerminalParams, METHOD_AGENT_DIAL, METHOD_AGENT_EXEC, METHOD_AGENT_TERMINAL,
-    METHOD_SESSION_ATTACH, SessionAttachParams, TerminalSizeParams,
+    AgentDialParams, AgentExecParams, AgentTerminalParams, DialTarget, METHOD_AGENT_DIAL, METHOD_AGENT_EXEC,
+    METHOD_AGENT_TERMINAL, METHOD_SESSION_ATTACH, SessionAttachParams, TerminalSizeParams,
 };
 use crate::sandbox::TerminalSpec;
 
@@ -862,7 +862,7 @@ impl Client {
                 METHOD_AGENT_DIAL,
                 AgentDialParams {
                     name: name.into(),
-                    port,
+                    target: DialTarget::Tcp { port },
                     sandbox: sandbox.cloned(),
                 },
             )

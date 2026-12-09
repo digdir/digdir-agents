@@ -2410,6 +2410,49 @@ async fn a_terminal_of_its_own_carries_its_command_environment_and_folder() {
 }
 
 #[tokio::test(flavor = "local")]
+async fn a_dial_names_what_it_connects_to_and_refuses_a_kind_it_does_not_know() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let (mut raw_client, raw_server) = tokio::io::duplex(4096);
+    let api = fixture.server.clone();
+    tokio::task::spawn_local(async move {
+        let _ignored = api.serve_connection(raw_server).await;
+    });
+    let mut reader = BufReader::new(&mut raw_client);
+    for (id, params, expected) in [
+        (
+            1,
+            r#"{"name":"worker","target":{"unix":{"path":"/run/app.sock"}}}"#,
+            "unknown variant `unix`",
+        ),
+        (2, r#"{"name":"worker","port":8080}"#, "unknown field `port`"),
+        (
+            3,
+            r#"{"name":"worker","target":{"tcp":{"port":8080,"host":"10.0.0.1"}}}"#,
+            "unknown field `host`",
+        ),
+        (
+            4,
+            r#"{"name":"worker","target":{"tcp":{"port":0}}}"#,
+            "port must not be zero",
+        ),
+    ] {
+        let request = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"agents.v1.dial","params":{params}}}"#);
+        reader
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        reader.read_line(&mut response).await.expect("read response");
+        let response: serde_json::Value = serde_json::from_str(&response).expect("JSON-RPC response");
+        assert_eq!(response["error"]["code"], -32602, "{params}: {response}");
+        let message = response["error"]["message"].as_str().expect("message");
+        assert!(message.contains(expected), "{params}: {message}");
+    }
+    assert!(streams.calls.borrow().is_empty(), "nothing is dialed");
+}
+
+#[tokio::test(flavor = "local")]
 async fn a_refused_terminal_leaves_the_connection_serving_json() {
     let (fixture, streams) = api_with_streams(FakeStreams::default());
     let (mut raw_client, raw_server) = tokio::io::duplex(4096);

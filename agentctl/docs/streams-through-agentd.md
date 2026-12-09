@@ -179,9 +179,14 @@ and both ends keep it in memory they zero once done.
 `agentd` checks. An agent deleted and made again under the same name is another sandbox, so a forward never reaches
 it.
 
+A call names what it connects to by its kind, as `{"tcp":{"port":22}}`, rather than by a bare port. Peers on other
+machines need the same protocol version to talk, and they don't upgrade together, so a kind added later, such as a
+Unix socket in the guest, should not need a new version. An `agentd` that doesn't know a kind refuses the call and
+names it.
+
 `agentd` keeps one guest dialer per sandbox, whose one connection to the sandbox carries every connection to its ports.
 A sandbox whose runtime restarted no longer answers its old dialer, so a connection that fails through the kept dialer
-is tried once more through a new one, which replaces it.
+is tried once more through a new one, which replaces it once it connects.
 
 ## Limits and where relays run
 
