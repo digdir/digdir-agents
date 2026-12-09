@@ -126,12 +126,12 @@ impl ExecutionService {
             }
         }
         let dialer = Rc::new(self.sandboxes.guest_dialer(&record).await?);
-        {
-            let mut dialers = self.dialers.borrow_mut();
-            dialers.retain(|_, dialer| dialer.strong_count() > 0);
-            dialers.insert(id, Rc::downgrade(&dialer));
-        }
         let connection = dialer.connect(GUEST_LOOPBACK, port).await?;
+        // Kept only once it has connected, so a port nothing listens on does not replace a dialer that works.
+        let mut dialers = self.dialers.borrow_mut();
+        dialers.retain(|_, dialer| dialer.strong_count() > 0);
+        dialers.insert(id, Rc::downgrade(&dialer));
+        drop(dialers);
         Ok(DialedConnection { connection, dialer })
     }
 

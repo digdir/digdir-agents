@@ -5,6 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
+    time::Duration,
 };
 
 use futures_util::StreamExt as _;
@@ -293,20 +294,50 @@ impl Streams {
     }
 }
 
-/// The contents of the file at `path` in the agent `agent`'s sandbox.
+/// The most of a sign-in's credential file agentd reads. A credential is far smaller, and the bytes are read into memory
+/// allocated once, so a copy is never left unzeroed when it grows.
+const MAX_ARTIFACT: usize = 1024 * 1024;
+
+/// How long agentd waits to read a sign-in's credential file. Until it has, the sign-in holds its agent and any upgrade.
+const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The contents of the file at `path` in the agent `agent`'s sandbox, which must be read within [`ARTIFACT_TIMEOUT`]
+/// and hold no more than [`MAX_ARTIFACT`] bytes. The command reading it is killed when it is not.
 async fn read_file(executions: &ExecutionService, agent: &str, path: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let (_sandbox, mut execution) = executions.exec(agent, &["/bin/cat".into(), path.into()], false).await?;
-    let mut contents = Zeroizing::new(Vec::new());
-    while let Some(event) = execution.events.next().await {
-        match event? {
-            ExecutionEvent::Stdout(bytes) => contents.extend_from_slice(&bytes),
-            ExecutionEvent::Exited(status) if status.success() => return Ok(contents),
-            ExecutionEvent::Exited(_) => return Err(Error::Invalid("the sign-in left no credential file".into())),
-            ExecutionEvent::Failed { message } => return Err(Error::Invalid(message)),
-            _ => {}
+    let (sandbox, mut execution) = executions.exec(agent, &["/bin/cat".into(), path.into()], false).await?;
+    let mut contents = Zeroizing::new(Vec::with_capacity(MAX_ARTIFACT));
+    let read = async {
+        while let Some(event) = execution.events.next().await {
+            match event? {
+                ExecutionEvent::Stdout(bytes) if contents.len() + bytes.len() > MAX_ARTIFACT => {
+                    return Err(Error::Invalid(format!(
+                        "the sign-in's credential file is larger than {MAX_ARTIFACT} bytes"
+                    )));
+                }
+                ExecutionEvent::Stdout(bytes) => contents.extend_from_slice(&bytes),
+                ExecutionEvent::Exited(status) if status.success() => return Ok(()),
+                ExecutionEvent::Exited(_) => return Err(Error::Invalid("the sign-in left no credential file".into())),
+                ExecutionEvent::Failed { message } => return Err(Error::Invalid(message)),
+                _ => {}
+            }
+        }
+        Err(Error::Invalid("the sign-in agent stopped answering".into()))
+    };
+    let read = tokio::time::timeout(ARTIFACT_TIMEOUT, read).await.unwrap_or_else(|_| {
+        Err(Error::Invalid(format!(
+            "the sign-in's credential file was not read within {} seconds",
+            ARTIFACT_TIMEOUT.as_secs()
+        )))
+    });
+    match read {
+        Ok(()) => Ok(contents),
+        Err(error) => {
+            if let Err(kill) = sandbox.kill_execution(&execution.id).await {
+                tracing::debug!(error = %kill, "killing the read of a sign-in's credential file failed");
+            }
+            Err(error)
         }
     }
-    Err(Error::Invalid("the sign-in agent stopped answering".into()))
 }
 
 fn terminal(sandbox: SandboxHandle, started: StartedTerminalExecution, admitted: Admitted) -> Program {
