@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::BTreeMap,
     rc::Rc,
 };
 
@@ -40,13 +40,16 @@ pub struct Terminals {
 /// The terminals open now, by agent.
 #[derive(Default)]
 struct Open {
-    by_agent: RefCell<HashMap<String, usize>>,
+    by_agent: RefCell<BTreeMap<String, usize>>,
     total: Cell<usize>,
+    /// Those of programs of their own, by agent.
+    programs: RefCell<BTreeMap<String, usize>>,
 }
 
 impl Open {
-    /// Takes a place for a terminal of `agent`, before anything starts.
-    fn admit(self: &Rc<Self>, agent: &str) -> Result<Admitted, Error> {
+    /// Takes a place for a terminal of `agent`, before anything starts. `program` says it is a program of its own
+    /// rather than a session's.
+    fn admit(self: &Rc<Self>, agent: &str, program: bool) -> Result<Admitted, Error> {
         if self.total.get() >= MAX_TOTAL {
             return Err(Error::Invalid(format!(
                 "agentd has {MAX_TOTAL} terminals open, the most it allows. Close one first"
@@ -61,10 +64,26 @@ impl Open {
         }
         *count += 1;
         self.total.set(self.total.get() + 1);
+        if program {
+            *self.programs.borrow_mut().entry(agent.to_owned()).or_default() += 1;
+        }
         Ok(Admitted {
             open: self.clone(),
             agent: agent.to_owned(),
+            program,
         })
+    }
+
+    /// The agents with programs of their own in a terminal, and how many.
+    fn upgrade_blockers(&self) -> Vec<String> {
+        self.programs
+            .borrow()
+            .iter()
+            .map(|(agent, count)| match count {
+                1 => format!("agent/{agent} (a terminal open)"),
+                count => format!("agent/{agent} ({count} terminals open)"),
+            })
+            .collect()
     }
 }
 
@@ -72,17 +91,25 @@ impl Open {
 struct Admitted {
     open: Rc<Open>,
     agent: String,
+    program: bool,
 }
 
 impl Drop for Admitted {
     fn drop(&mut self) {
         self.open.total.set(self.open.total.get() - 1);
-        let mut by_agent = self.open.by_agent.borrow_mut();
-        if let Some(count) = by_agent.get_mut(&self.agent) {
-            *count -= 1;
-            if *count == 0 {
-                by_agent.remove(&self.agent);
-            }
+        release(&mut self.open.by_agent.borrow_mut(), &self.agent);
+        if self.program {
+            release(&mut self.open.programs.borrow_mut(), &self.agent);
+        }
+    }
+}
+
+/// Counts one terminal of `agent` fewer in `counts`, which holds only agents with some.
+fn release(counts: &mut BTreeMap<String, usize>, agent: &str) {
+    if let Some(count) = counts.get_mut(agent) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(agent);
         }
     }
 }
@@ -107,7 +134,7 @@ impl TerminalApi for Terminals {
         size: TerminalSize,
     ) -> LocalFuture<'a, Result<(sessions::Session, Terminal), Error>> {
         Box::pin(async move {
-            let admitted = self.open.admit(agent)?;
+            let admitted = self.open.admit(agent, false)?;
             let (session, sandbox, started) = self.sessions.attach(agent, name, size).await?;
             Ok((session, terminal(sandbox, started, admitted)))
         })
@@ -120,10 +147,14 @@ impl TerminalApi for Terminals {
         size: TerminalSize,
     ) -> LocalFuture<'a, Result<Terminal, Error>> {
         Box::pin(async move {
-            let admitted = self.open.admit(agent)?;
+            let admitted = self.open.admit(agent, true)?;
             let (sandbox, started) = self.executions.open_terminal(agent, spec, size).await?;
             Ok(terminal(sandbox, started, admitted))
         })
+    }
+
+    fn upgrade_blockers(&self) -> Vec<String> {
+        self.open.upgrade_blockers()
     }
 }
 
@@ -163,27 +194,48 @@ mod tests {
     #[test]
     fn an_agent_has_at_most_its_share_and_a_closed_terminal_frees_its_place() {
         let open = Rc::new(Open::default());
-        let first = open.admit("worker").expect("under the cap");
+        let first = open.admit("worker", false).expect("under the cap");
         let _rest: Vec<_> = (1..MAX_PER_AGENT)
-            .map(|_| open.admit("worker").expect("under the cap"))
+            .map(|_| open.admit("worker", false).expect("under the cap"))
             .collect();
 
-        let refused = open.admit("worker").err().expect("over the cap");
+        let refused = open.admit("worker", false).err().expect("over the cap");
         assert!(refused.to_string().contains("16 terminals open"), "{refused}");
-        let _other = open.admit("reviewer").expect("another agent has its own share");
+        let _other = open.admit("reviewer", false).expect("another agent has its own share");
 
         drop(first);
-        let _again = open.admit("worker").expect("a closed terminal frees its place");
+        let _again = open.admit("worker", false).expect("a closed terminal frees its place");
     }
 
     #[test]
     fn agentd_has_at_most_its_total() {
         let open = Rc::new(Open::default());
         let _admitted: Vec<_> = (0..MAX_TOTAL)
-            .map(|index| open.admit(&format!("agent-{}", index % 8)).expect("under the cap"))
+            .map(|index| {
+                open.admit(&format!("agent-{}", index % 8), false)
+                    .expect("under the cap")
+            })
             .collect();
 
-        let refused = open.admit("another").err().expect("over the total");
+        let refused = open.admit("another", false).err().expect("over the total");
         assert!(refused.to_string().contains("64 terminals open"), "{refused}");
+    }
+
+    #[test]
+    fn only_programs_of_their_own_hold_an_upgrade_back_while_they_are_open() {
+        let open = Rc::new(Open::default());
+        let _session = open.admit("worker", false).expect("under the cap");
+        assert_eq!(open.upgrade_blockers(), Vec::<String>::new());
+
+        let shell = open.admit("worker", true).expect("under the cap");
+        let sign_in = open.admit("worker", true).expect("under the cap");
+        let _other = open.admit("reviewer", true).expect("under the cap");
+        assert_eq!(
+            open.upgrade_blockers(),
+            ["agent/reviewer (a terminal open)", "agent/worker (2 terminals open)"]
+        );
+
+        drop((shell, sign_in));
+        assert_eq!(open.upgrade_blockers(), ["agent/reviewer (a terminal open)"]);
     }
 }

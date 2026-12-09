@@ -85,8 +85,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an error when active sessions block the transition or the daemon
-    /// cannot drain its listeners and in-flight calls.
+    /// Returns an error when active sessions or open terminals block the
+    /// transition or the daemon cannot drain its listeners and in-flight calls.
     pub async fn shutdown_for_upgrade(&self) -> Result<Vec<String>, Error> {
         let result: ShutdownResult = self
             .call(

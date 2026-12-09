@@ -573,6 +573,10 @@ pub trait TerminalApi {
         spec: TerminalSpec,
         size: sandbox::terminal::TerminalSize,
     ) -> LocalFuture<'a, Result<Terminal, Error>>;
+
+    /// The open terminals that hold an upgrade back: those of programs of their own. Such a program ends with `agentd`
+    /// and nothing starts it again, while an attached session holds the upgrade back by itself.
+    fn upgrade_blockers(&self) -> Vec<String>;
 }
 
 /// SSH access descriptors exposed through the local control API.
@@ -957,7 +961,7 @@ impl Server {
     }
 
     /// Starts the terminal a request asks for. `Err` is the response refusing it, after which the connection stays
-    /// JSON. Only starting it holds an upgrade back. An attached session blocks the upgrade by itself.
+    /// JSON. Starting it holds an upgrade back, and so does a program's terminal while it is open.
     async fn open_terminal(&self, request: Request) -> Result<(Response, Terminal), Response> {
         let id = request.id;
         let _mutation = self.admit(&request)?;
@@ -1000,6 +1004,15 @@ impl Server {
         Ok((result_response(id, Ok(serde_json::json!({}))), terminal))
     }
 
+    /// What holds an upgrade back, and what it costs: the sessions', then the open terminals'.
+    async fn upgrade_readiness(&self) -> Result<sessions::UpgradeReadiness, Error> {
+        let mut readiness = self.sessions.upgrade_readiness().await?;
+        if let Some(terminals) = &self.terminals {
+            readiness.blockers.extend(terminals.upgrade_blockers());
+        }
+        Ok(readiness)
+    }
+
     async fn handle_shutdown(&self, id: u64, value: Value) -> Response {
         let Ok(params) = serde_json::from_value::<ShutdownParams>(value) else {
             return error_response(id, CODE_INVALID_PARAMS, "shutdown reason is required");
@@ -1016,12 +1029,12 @@ impl Server {
             committed: false,
         };
         let readiness = tokio::time::timeout(Duration::from_mins(1), async {
-            let readiness = self.sessions.upgrade_readiness().await?;
+            let readiness = self.upgrade_readiness().await?;
             if !readiness.blockers.is_empty() {
                 return Ok(readiness);
             }
             self.lifecycle.wait_for_mutations().await;
-            self.sessions.upgrade_readiness().await
+            self.upgrade_readiness().await
         })
         .await;
         match readiness {
@@ -1032,7 +1045,10 @@ impl Server {
             Ok(Ok(readiness)) => error_response(
                 id,
                 CODE_INVALID_PARAMS,
-                format!("active sessions block the upgrade: {}", readiness.blockers.join(", ")),
+                format!(
+                    "active sessions and terminals block the upgrade: {}",
+                    readiness.blockers.join(", ")
+                ),
             ),
             Ok(Err(error)) => result_response::<serde_json::Value>(id, Err(error)),
             Err(_) => error_response(id, CODE_UPDATING, "Agent did not finish preparing for an upgrade"),

@@ -121,7 +121,9 @@ An attachment lives in `agentd`, so it ends when `agentd` does.
 
 An upgrade refuses to start while a session is attached. The relay is not why. After an upgrade `agentd` relaunches
 every quiescent session so that its harness runs with the new hooks, and that would restart the harness under the
-person using it. `agentd` also refuses new terminals while it prepares for an upgrade, as it refuses other changes.
+person using it. An upgrade also refuses to start while a program of its own has a terminal open, such as
+`agentctl exec -it` or a sign-in. Such a program ends with `agentd`, and unlike a session nothing starts it again.
+`agentd` also refuses new terminals while it prepares for an upgrade, as it refuses other changes.
 
 When `agentd` shuts down for another reason, it detaches every terminal so the sessions stay, and sends `ended` with
 an error saying it is stopping. When it crashes, Microsandbox ends its Executions for it: the guest kills the process
