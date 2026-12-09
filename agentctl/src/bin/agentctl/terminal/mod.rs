@@ -1,4 +1,7 @@
 //! Relays this terminal to a terminal agentd serves, such as a session's or a sign-in's.
+//!
+//! Only what a client that owns a real terminal needs is here. What any client does when a stream ends, such as
+//! attaching again after agentd stops, is in [`agent::client`], so other clients such as the GUI behave the same.
 
 #[cfg(unix)]
 mod unix;
