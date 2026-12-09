@@ -12,7 +12,7 @@ pub use client::{
     AgentLease, Client, Connection, Connector, GuestStream, Output, ProgramInput, ProgramOutput, RemoteProgram,
 };
 pub use frames::Ended;
-pub use protocol::{DaemonInfo, PROTOCOL_VERSION, ResponseError};
+pub use protocol::{DaemonInfo, DialTarget, PROTOCOL_VERSION, ResponseError};
 pub use relay::{GuestBytes, Program, ProgramProcess, Stream};
 pub use server::{
     AccountsApi, AgentApi, AuthenticationApi, ConvergenceApi, ErrorHandler, ExecutionApi, KeepCredential, SecretsApi,

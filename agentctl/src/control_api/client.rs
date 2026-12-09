@@ -843,18 +843,18 @@ impl Client {
         Ok(RemoteProgram::new(stream))
     }
 
-    /// Connects to `port` on the loopback interface of the agent `name`'s guest. The stream then carries the
-    /// connection's bytes both ways, and shutting down its writing ends what this side sends, as with TCP. With
-    /// `sandbox`, only while the agent still runs in that sandbox.
+    /// Connects to `target` in the guest of the agent `name`. The stream then carries the connection's bytes both ways,
+    /// and shutting down its writing ends what this side sends, as with TCP. With `sandbox`, only while the agent still
+    /// runs in that sandbox.
     ///
     /// # Errors
     ///
-    /// Returns an error when the agent is stopped or has no sandbox, runs in another sandbox than `sandbox`, nothing
-    /// in the guest accepts the connection, or the call fails.
+    /// Returns an error when the agent is stopped or has no sandbox, runs in another sandbox than `sandbox`, its `agentd`
+    /// doesn't know the kind of `target`, nothing in the guest accepts the connection, or the call fails.
     pub async fn dial(
         &self,
         name: &str,
-        port: u16,
+        target: DialTarget,
         sandbox: Option<&::sandbox::SandboxId>,
     ) -> Result<GuestStream, Error> {
         let (_result, stream): (serde_json::Value, _) = self
@@ -862,7 +862,7 @@ impl Client {
                 METHOD_AGENT_DIAL,
                 AgentDialParams {
                     name: name.into(),
-                    target: DialTarget::Tcp { port },
+                    target,
                     sandbox: sandbox.cloned(),
                 },
             )

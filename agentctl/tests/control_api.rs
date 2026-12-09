@@ -12,9 +12,9 @@ use agent::{
     Error,
     accounts::AccountType,
     control_api::{
-        AccountsApi, AuthenticationApi, Client, Connection, Connector, ConvergenceApi, Ended, ExecutionApi, GuestBytes,
-        KeepCredential, Output, Program, ProgramProcess, SecretsApi, Server, SessionApi, SshAccessApi, StreamApi,
-        VncAccessApi, VolumeApi,
+        AccountsApi, AuthenticationApi, Client, Connection, Connector, ConvergenceApi, DialTarget, Ended, ExecutionApi,
+        GuestBytes, KeepCredential, Output, Program, ProgramProcess, SecretsApi, Server, SessionApi, SshAccessApi,
+        StreamApi, VncAccessApi, VolumeApi,
     },
     control_plane::WaitPolicy,
     control_plane::{ApplyRequest, ControlPlane, HostDisk, memory::InMemoryAgentStore},
@@ -2536,7 +2536,7 @@ async fn no_stream_opens_while_agentd_prepares_for_an_upgrade() {
         .expect_err("preparing for an upgrade");
     let dialed = fixture
         .client
-        .dial("worker", 8080, None)
+        .dial("worker", DialTarget::Tcp { port: 8080 }, None)
         .await
         .expect_err("preparing for an upgrade");
 
@@ -2869,7 +2869,10 @@ async fn a_connection_to_a_port_passes_on_each_end_over_agentds_socket() {
     use tokio::io::AsyncReadExt as _;
     let (fixture, _streams) = api_with_streams(FakeStreams::default());
     let (client, _directory) = over_socket(&fixture).await;
-    let mut connection = client.dial("worker", 8080, None).await.expect("dial");
+    let mut connection = client
+        .dial("worker", DialTarget::Tcp { port: 8080 }, None)
+        .await
+        .expect("dial");
 
     connection.write_all(b"ping").await.expect("write");
     connection.shutdown().await.expect("end of what the client sends");
@@ -2886,7 +2889,11 @@ async fn a_connection_to_a_port_passes_on_each_end_over_agentds_socket() {
 async fn a_connection_to_a_port_carries_bytes_both_ways_and_its_end() {
     use tokio::io::AsyncReadExt as _;
     let (fixture, streams) = api_with_streams(FakeStreams::default());
-    let mut connection = fixture.client.dial("worker", 8080, None).await.expect("dial");
+    let mut connection = fixture
+        .client
+        .dial("worker", DialTarget::Tcp { port: 8080 }, None)
+        .await
+        .expect("dial");
 
     connection.write_all(b"GET / HTTP/1.0\r\n\r\n").await.expect("write");
     connection.shutdown().await.expect("end of what the client sends");
@@ -2898,7 +2905,13 @@ async fn a_connection_to_a_port_carries_bytes_both_ways_and_its_end() {
 
     assert_eq!(echoed, b"GET / HTTP/1.0\r\n\r\n");
     let sandbox: ::sandbox::SandboxId = "00000000-0000-4000-8000-000000000001".parse().expect("a sandbox ID");
-    drop(fixture.client.dial("worker", 8080, Some(&sandbox)).await.expect("dial"));
+    drop(
+        fixture
+            .client
+            .dial("worker", DialTarget::Tcp { port: 8080 }, Some(&sandbox))
+            .await
+            .expect("dial"),
+    );
     assert_eq!(
         streams.calls(),
         [
@@ -2908,11 +2921,15 @@ async fn a_connection_to_a_port_carries_bytes_both_ways_and_its_end() {
     );
     let refused = fixture
         .client
-        .dial("worker", 9, None)
+        .dial("worker", DialTarget::Tcp { port: 9 }, None)
         .await
         .expect_err("nothing listens");
     assert!(refused.to_string().contains("nothing listens on port 9"), "{refused}");
-    let error = fixture.client.dial("worker", 0, None).await.expect_err("port 0");
+    let error = fixture
+        .client
+        .dial("worker", DialTarget::Tcp { port: 0 }, None)
+        .await
+        .expect_err("port 0");
     assert!(
         matches!(&error, Error::Rpc(error) if error.is_invalid_params()),
         "{error:?}"

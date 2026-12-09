@@ -9,7 +9,11 @@ use std::{cell::RefCell, net::IpAddr, rc::Rc};
 
 use tokio::net::TcpListener;
 
-use crate::{Error, control_api::Client, sandbox::Assignment};
+use crate::{
+    Error,
+    control_api::{Client, DialTarget},
+    sandbox::Assignment,
+};
 
 /// One requested local-to-guest port mapping.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,7 +191,9 @@ async fn accept_loop(
         // Connecting waits for agentd and the guest, which must not hold up the next connection.
         relays.spawn_local(async move {
             let relayed = async {
-                let mut guest = client.dial(&agent, guest_port, sandbox.as_ref()).await?;
+                let mut guest = client
+                    .dial(&agent, DialTarget::Tcp { port: guest_port }, sandbox.as_ref())
+                    .await?;
                 *status.borrow_mut() = None;
                 tokio::io::copy_bidirectional(&mut stream, &mut guest).await?;
                 Ok::<(), Error>(())
@@ -216,7 +222,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut guest = client.dial(agent, guest_port, None).await?;
+    let mut guest = client.dial(agent, DialTarget::Tcp { port: guest_port }, None).await?;
     tokio::io::copy_bidirectional(&mut tokio::io::join(reader, writer), &mut guest).await?;
     Ok(())
 }

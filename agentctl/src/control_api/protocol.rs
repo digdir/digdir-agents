@@ -266,11 +266,15 @@ pub(crate) struct AgentDialParams {
     pub sandbox: Option<::sandbox::SandboxId>,
 }
 
-/// What a dial connects to in the guest, named by its one key, such as `{"tcp":{"port":22}}`, so that a kind added later
-/// needs no new protocol version. `agentctl/docs/streams-through-agentd.md` says why.
-#[derive(Deserialize, Serialize)]
+/// What a dial connects to in the guest.
+///
+/// More kinds may come, such as a Unix socket in the guest, so a `match` on it needs an arm for the rest. On the wire it
+/// is named by its one key, such as `{"tcp":{"port":22}}`, so that a kind added later needs no new protocol version.
+/// `agentctl/docs/streams-through-agentd.md` says why.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) enum DialTarget {
+#[non_exhaustive]
+pub enum DialTarget {
     /// A TCP port on the guest's loopback interface.
     Tcp { port: u16 },
 }
