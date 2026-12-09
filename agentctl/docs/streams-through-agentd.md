@@ -37,6 +37,12 @@ to send messages it never sends today. A second connection, redeemed with a tick
 trip and a ticket store. With the call's own connection, the stream is allowed by whatever allowed the call, and there
 is no ticket to hold or leak.
 
+Each stream takes a connection of its own, and nothing carries several over one. Locally a connection is cheap, and
+the budgets below keep their number under what `agentd` accepts. For a client on another machine each would cost its
+own setup and handshake over the network, and a browser opens half a dozen through one forward. Carrying several
+streams over one connection is the transport's job, below JSON-RPC, as HTTP/2 and QUIC do it, so it can come with such
+a transport without changing the methods or the frames.
+
 Both ends read past the response line: the stream can follow it at once, so neither drops what its buffered reader
 holds.
 
