@@ -30,7 +30,8 @@ client does, however it ends.
 
 Two alternatives were weighed. JSON-RPC notifications would grow every output byte by a third in base64 and need the
 server to send messages it never sends today. A second connection, redeemed with a ticket from a first call, would add
-a round trip and a ticket store, and protect nothing, since only the user can reach the socket anyway.
+a round trip and a ticket store. With the call's own connection, the terminal is allowed by whatever allowed the call,
+and there is no ticket to hold or leak.
 
 Both ends read past the response line: frames can follow it at once, so neither drops what its buffered reader holds.
 
@@ -136,9 +137,9 @@ than losing the session. Against an `agentd` from another build they say why ins
 ## A client from another build
 
 The Control API takes only a client of the same protocol and build (`DaemonInfo::require_compatible`), and the frames
-are part of the protocol. Nothing negotiates frame types, because both ends always come from one build. A client
-still running from before an upgrade finds the new `agentd` incompatible when it tries to attach again, and asks the
-person to start it again.
+are part of the protocol. Nothing negotiates frame types, because a change to them is a change to the protocol, and
+gets a new protocol version. A client still running from before an upgrade finds the new `agentd` incompatible when
+it tries to attach again, and asks the person to start it again.
 
 ## On Windows
 
@@ -152,7 +153,7 @@ The relay puts the console's mode back as it found it when it ends.
 ## What still opens the sandbox
 
 A client still opens Microsandbox for what is not a terminal: `agentctl exec` without `-t`, the sign-in's read of its
-credential file, and port forwards for `agentctl port-forward`, SSH and VNC. Each can move the same way, on a connection
+credential file, and port forwards for `agentctl forward`, SSH and VNC. Each can move the same way, on a connection
 its call upgrades: executions without a terminal with frames for standard input, output and error, then port forwards
 as the bare byte stream. The Sandbox SDK keeps its own terminal attach, since a program that embeds the SDK and owns
 its terminal still needs it.
