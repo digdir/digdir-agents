@@ -38,9 +38,9 @@ mkdir -p "${userdata}"
 
 # Install the T3 Code build, once per version. It is the fork's release, downloaded unless the home brings the archive.
 # Workers install the same release, since T3 Code gives them the server of its own version.
-version=0.1.14-preview.20261206.76
+version=0.1.15-preview.20261208.78
 build=t3-${version}-linux-x64
-sha256=c25901763acec0485eeb4fda3b7f43da15f86421532ba887909c1beecebcecd4
+sha256=f67418a46db9b23c4221a77f792529372c74739c4e669628c92e486e6b6d58b4
 archive=/home/agent/.local/share/t3-build/${build}.tar.gz
 install=/home/agent/.local/opt/t3
 if [[ ! -x "${install}/${build}/t3" ]]; then

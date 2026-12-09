@@ -26,7 +26,7 @@ The steps were run on Windows 11 with a build of `main` at `2d646ba` plus
   `agentd` refuses to start it elsewhere.
 - Room for it: 10 CPUs, 24 GiB of memory and up to 160 GiB of disk as the manifest is written. Lower them in a
   variant when you run fewer or smaller workers.
-- Nothing for T3 Code itself. The orchestrator downloads the fork's release `0.1.14-preview.20261206.76` at its
+- Nothing for T3 Code itself. The orchestrator downloads the fork's release `0.1.15-preview.20261208.78` at its
   first boot and checks its checksum. To run a build with no release, put its archive in
   `agents/t3-master/home/.local/share/t3-build/`, which Git ignores, and set `version` and `sha256` in
   [t3-server](../../agents/t3-master/rootfs/usr/local/libexec/t3-server).
@@ -66,7 +66,7 @@ agentctl ssh t3-master -- agentctl claude list
 ```text
 ● t3-server.service - T3 Code server and web client on the guest loopback
      Active: active (running)
-             ├─ 687 /home/agent/.local/opt/t3/t3-0.1.14-preview.20261206.76-linux-x64/t3 serve --host 127.0.0.1 --port 3773 --base-dir /home/agent/.t3
+             ├─ 687 /home/agent/.local/opt/t3/t3-0.1.15-preview.20261208.78-linux-x64/t3 serve --host 127.0.0.1 --port 3773 --base-dir /home/agent/.t3
              ├─ 877 /usr/local/bin/agentd --home /home/agent/.agent
 NAME     STORED  AGENTS
 default  yes     -
