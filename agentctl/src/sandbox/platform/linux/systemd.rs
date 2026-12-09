@@ -102,13 +102,17 @@ pub(super) async fn systemd_is_init(sandbox: &SandboxHandle) -> Result<bool, Err
         return Ok(false);
     }
     let deadline = tokio::time::Instant::now() + SYSTEMD_INIT_TIMEOUT.saturating_sub(uptime(sandbox).await?);
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(SYSTEMD_INIT_POLL).await;
+    loop {
+        // Probe again before giving up, also when the time is already up, since systemd may have
+        // started after the first probe and before the uptime was read.
         if path_exists(sandbox, "-d", SYSTEMD_RUNNING).await? {
             return Ok(true);
         }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(SYSTEMD_INIT_POLL).await;
     }
-    Ok(false)
 }
 
 /// How long the guest has run since it booted. A guest whose uptime can't be read counts as one
