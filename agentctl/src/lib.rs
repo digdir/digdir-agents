@@ -13,6 +13,7 @@ pub mod definitions;
 mod dockerfile;
 pub mod environment;
 pub mod exposed;
+pub mod forward;
 pub mod github;
 pub mod harness;
 mod host_pattern;

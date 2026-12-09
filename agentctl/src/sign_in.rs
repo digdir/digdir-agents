@@ -5,9 +5,54 @@
 //! the sign-in's own business: each one names its program, the pages it may open and where its
 //! credential is left.
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::Error;
+use crate::{Error, harness::Harness};
+
+/// What a sign-in signs in to, and the login agentd keeps it as. agentd keeps it itself, so the credential never
+/// leaves agentd and the sign-in's sandbox.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Keep {
+    /// A harness's login, for the agents that run the harness.
+    Harness {
+        harness: Harness,
+        login: crate::harness::LoginName,
+    },
+    /// A GitHub login, for the agents that act on GitHub. With a `user`, a token that acts as anyone else is refused.
+    /// Without one, the person confirms in the sign-in whom it acts as, as nobody else can tell.
+    Github {
+        login: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+    },
+}
+
+impl Keep {
+    /// The sign-in that signs in to it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a harness that has no login to sign in to.
+    pub fn sign_in(&self) -> Result<SandboxSignIn, Error> {
+        match self {
+            Self::Harness { harness, .. } => crate::harness::sandbox_sign_in(*harness)
+                .ok_or_else(|| Error::Invalid(format!("{} has no login to sign in to", harness.display_name()))),
+            Self::Github { login, user } => Ok(crate::github::sandbox_sign_in(user.is_none().then_some(login))),
+        }
+    }
+}
+
+/// What agentd kept from a sign-in, without its credential.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kept {
+    /// A harness's login.
+    Harness(crate::harness::ImportedAuthentication),
+    /// The login of an account agents act as.
+    Account(crate::accounts::Login),
+}
 
 /// A sign-in that runs in a short-lived sandbox.
 ///

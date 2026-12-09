@@ -18,7 +18,7 @@ use std::{io::Write as _, time::Duration};
 
 use agent::{
     Error,
-    control_api::{Client, Ended, Output, RemoteTerminal, TerminalInput},
+    control_api::{Client, Ended, Output, ProgramInput, RemoteProgram},
     local::home::ControlPlaneHome,
     sandbox::TerminalSpec,
     sessions::SessionName,
@@ -62,6 +62,7 @@ pub(crate) async fn attach_session(
             }
             Ok(ended) if ended.agentd_stopped() => {}
             Ok(Ended::Error(message)) => return Err(Error::Session(message)),
+            Ok(Ended::SignedIn(_) | Ended::NotKept(_)) => return Err(Error::Session(crate::AS_A_SIGN_IN.into())),
             // agentd went away without saying so, such as when it was killed.
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
             Err(error) => return Err(error),
@@ -120,7 +121,7 @@ pub(crate) fn size() -> TerminalSize {
 /// # Errors
 ///
 /// Returns an error when this is not an interactive terminal, or the connection to agentd fails.
-pub(crate) async fn relay(terminal: RemoteTerminal, mut on_output: impl AsyncFnMut(&[u8])) -> Result<Ended, Error> {
+pub(crate) async fn relay(terminal: RemoteProgram, mut on_output: impl AsyncFnMut(&[u8])) -> Result<Ended, Error> {
     // Dropped last, after raw mode, since on Windows it puts back the console's whole input mode as it found it.
     let mut local = Input::open()?;
     // Dropped after raw mode, whose last sequences it still interprets.
@@ -139,7 +140,8 @@ pub(crate) async fn relay(terminal: RemoteTerminal, mut on_output: impl AsyncFnM
     loop {
         tokio::select! {
             piece = output.next() => match piece? {
-                Output::Bytes(bytes) => {
+                // A terminal mixes standard error into its output, so agentd sends none apart.
+                Output::Bytes(bytes) | Output::ErrorBytes(bytes) => {
                     #[cfg(windows)]
                     if let Some(console) = console.as_mut() {
                         stdout.write_all(console.decode(&bytes).as_bytes()).await?;
@@ -184,10 +186,10 @@ pub(crate) async fn relay(terminal: RemoteTerminal, mut on_output: impl AsyncFnM
 }
 
 /// Input on its way to agentd, which gives the input back once it is sent.
-type Sending = std::pin::Pin<Box<dyn std::future::Future<Output = (TerminalInput, Result<(), Error>)>>>;
+type Sending = std::pin::Pin<Box<dyn std::future::Future<Output = (ProgramInput, Result<(), Error>)>>>;
 
 /// Completes with what `pending` completes with, and never when there is nothing pending.
-async fn in_flight(pending: &mut Option<Sending>) -> (TerminalInput, Result<(), Error>) {
+async fn in_flight(pending: &mut Option<Sending>) -> (ProgramInput, Result<(), Error>) {
     match pending {
         Some(pending) => pending.await,
         None => std::future::pending().await,

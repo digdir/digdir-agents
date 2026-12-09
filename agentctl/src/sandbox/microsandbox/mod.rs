@@ -2,17 +2,16 @@
 
 use std::{path::Path, rc::Rc};
 
-use ::sandbox::{EnsureSandboxRequest, ErrorKind, LocalFuture, Platform, SandboxHandle, SandboxService, SandboxState};
+use ::sandbox::{
+    EnsureSandboxRequest, ErrorKind, LocalFuture, Platform, SandboxHandle, SandboxId, SandboxService, SandboxState,
+};
 use sandbox_microsandbox::{MicrosandboxNetworkBackend, MicrosandboxProvider};
 
 use crate::{Error, authorization::AgentPolicyEngine, control_plane::AgentRecord, persistence};
 
-mod execution;
 mod forward;
 mod preparation;
 
-pub(super) use execution::start_execution;
-pub(super) use forward::guest_tcp_dialer;
 pub use forward::{GuestConnection, GuestDialer};
 
 use preparation::{NetworkStep, Preparation};
@@ -130,6 +129,10 @@ impl Adapter {
 impl Provider for Adapter {
     fn id(&self) -> &ProviderId {
         &self.id
+    }
+
+    fn guest_dialer<'a>(&'a self, id: &'a SandboxId) -> LocalFuture<'a, Result<GuestDialer, Error>> {
+        Box::pin(async move { Ok(GuestDialer(self.provider.guest_tcp_dialer(id).await?)) })
     }
 
     fn supports<'a>(&'a self, record: &'a AgentRecord) -> LocalFuture<'a, Result<bool, Error>> {

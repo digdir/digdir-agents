@@ -1,7 +1,8 @@
-//! The frames a connection carries once a call has turned it into a terminal.
+//! The frames a connection carries once a call has turned it into a program's stream: a terminal or an execution.
 //!
 //! Each frame is a type byte, a big-endian `u32` payload length and the payload. Output stays raw bytes, as it can end
 //! inside a UTF-8 character and is nearly all of the traffic. `agentd` never interprets it, only cuts it into frames.
+//! Which frames a stream takes depends on its kind, which the relay checks; the encoding is the same for all.
 
 use std::io;
 
@@ -10,7 +11,7 @@ use sandbox::terminal::TerminalSize;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-/// The largest payload one frame carries. `agentd` splits larger output, so a reader never buffers more than this.
+/// The largest payload one frame carries. Larger input and output are split, so a reader never buffers more than this.
 pub(crate) const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
 
 const HEADER_LENGTH: usize = 5;
@@ -18,41 +19,67 @@ const HEADER_LENGTH: usize = 5;
 const TYPE_INPUT: u8 = 0x01;
 const TYPE_RESIZE: u8 = 0x02;
 const TYPE_DETACH: u8 = 0x03;
+const TYPE_END_OF_INPUT: u8 = 0x04;
 const TYPE_OUTPUT: u8 = 0x81;
 const TYPE_ENDED: u8 = 0x82;
+const TYPE_ERROR_OUTPUT: u8 = 0x83;
 
 /// One frame in either direction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Frame {
-    /// Bytes typed or pasted, as the client's terminal sends them.
+    /// Bytes typed or pasted, as the client's terminal sends them, or an execution's standard input.
     Input(Bytes),
     /// The client's terminal changed size.
     Resize(TerminalSize),
     /// The client is leaving and wants its terminal put back first.
     Detach,
-    /// What the program drew.
+    /// An execution's standard input has ended.
+    EndOfInput,
+    /// What the program drew, or an execution's standard output.
     Output(Bytes),
-    /// Why the terminal ended. `agentd` closes the connection after it.
+    /// An execution's standard error.
+    ErrorOutput(Bytes),
+    /// Why the program ended. `agentd` closes the connection after it.
     Ended(Ended),
 }
 
-/// Why a terminal ends when agentd stops, which [`Ended::agentd_stopped`] recognizes.
+impl Frame {
+    /// The frame's name, as the Control API's documentation gives it.
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::Input(_) => "input",
+            Self::Resize(_) => "resize",
+            Self::Detach => "detach",
+            Self::EndOfInput => "end of input",
+            Self::Output(_) => "output",
+            Self::ErrorOutput(_) => "error output",
+            Self::Ended(_) => "ended",
+        }
+    }
+}
+
+/// Why a program's stream ends when agentd stops, which [`Ended::agentd_stopped`] recognizes.
 pub(crate) const AGENTD_STOPPING: &str = "agentd is stopping";
 
-/// Why a terminal ended.
+/// Why a program's stream ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Ended {
     /// The program exited with this code.
     Exited(i32),
     /// The client detached, and a session's program keeps running.
     Detached,
-    /// The terminal could not go on, such as when `agentd` stops.
+    /// The stream could not go on, such as when `agentd` stops.
     Error(String),
+    /// A sign-in's program signed in, and agentd kept what it signed in to.
+    SignedIn(crate::sign_in::Kept),
+    /// A sign-in's program signed in, but agentd kept nothing, for this reason. The service may have issued a
+    /// credential that nobody holds.
+    NotKept(String),
 }
 
 /// `Ended` as JSON: an object with exactly one of the fields, so a later reason is a new field a client can refuse.
 #[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct EndedJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exited: Option<i32>,
@@ -60,10 +87,14 @@ struct EndedJson {
     detached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_in: Option<crate::sign_in::Kept>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_kept: Option<String>,
 }
 
 impl Ended {
-    /// Whether the terminal ended because agentd stopped, as it does for an upgrade, so that a client can attach
+    /// Whether the stream ended because agentd stopped, as it does for an upgrade, so that a client can attach
     /// again once agentd is back.
     #[must_use]
     pub fn agentd_stopped(&self) -> bool {
@@ -71,42 +102,36 @@ impl Ended {
     }
 
     fn to_json(&self) -> Vec<u8> {
-        let json = match self {
-            Self::Exited(code) => EndedJson {
-                exited: Some(*code),
-                ..EndedJson::default()
-            },
-            Self::Detached => EndedJson {
-                detached: Some(true),
-                ..EndedJson::default()
-            },
-            Self::Error(message) => EndedJson {
-                error: Some(message.clone()),
-                ..EndedJson::default()
-            },
-        };
+        let mut json = EndedJson::default();
+        match self {
+            Self::Exited(code) => json.exited = Some(*code),
+            Self::Detached => json.detached = Some(true),
+            Self::Error(message) => json.error = Some(message.clone()),
+            Self::SignedIn(kept) => json.signed_in = Some(kept.clone()),
+            Self::NotKept(reason) => json.not_kept = Some(reason.clone()),
+        }
         serde_json::to_vec(&json).unwrap_or_default()
     }
 
     fn from_json(payload: &[u8]) -> io::Result<Self> {
-        let json: EndedJson = serde_json::from_slice(payload).map_err(|error| invalid(error.to_string()))?;
-        match json {
-            EndedJson {
-                exited: Some(code),
-                detached: None,
-                error: None,
-            } => Ok(Self::Exited(code)),
-            EndedJson {
-                exited: None,
-                detached: Some(true),
-                error: None,
-            } => Ok(Self::Detached),
-            EndedJson {
-                exited: None,
-                detached: None,
-                error: Some(message),
-            } => Ok(Self::Error(message)),
-            EndedJson { .. } => Err(invalid("an ended frame must say exactly one reason")),
+        let EndedJson {
+            exited,
+            detached,
+            error,
+            signed_in,
+            not_kept,
+        } = serde_json::from_slice(payload).map_err(|error| invalid(error.to_string()))?;
+        if detached == Some(false) {
+            return Err(invalid("an ended frame's detached is always true"));
+        }
+        let mut reasons = (exited.map(Self::Exited).into_iter())
+            .chain(detached.map(|_| Self::Detached))
+            .chain(error.map(Self::Error))
+            .chain(signed_in.map(Self::SignedIn))
+            .chain(not_kept.map(Self::NotKept));
+        match (reasons.next(), reasons.next()) {
+            (Some(ended), None) => Ok(ended),
+            _ => Err(invalid("an ended frame must say exactly one reason")),
         }
     }
 }
@@ -122,7 +147,9 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &F
             (TYPE_RESIZE, Bytes::copy_from_slice(&payload))
         }
         Frame::Detach => (TYPE_DETACH, Bytes::new()),
+        Frame::EndOfInput => (TYPE_END_OF_INPUT, Bytes::new()),
         Frame::Output(bytes) => (TYPE_OUTPUT, bytes.clone()),
+        Frame::ErrorOutput(bytes) => (TYPE_ERROR_OUTPUT, bytes.clone()),
         Frame::Ended(ended) => (TYPE_ENDED, Bytes::from(ended.to_json())),
     };
     if payload.len() > MAX_FRAME_PAYLOAD {
@@ -137,15 +164,14 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &F
     writer.flush().await
 }
 
-/// `bytes` as output frames of at most [`MAX_FRAME_PAYLOAD`] each, without copying.
-pub(crate) fn output_frames(bytes: Bytes) -> impl Iterator<Item = Frame> {
+/// `bytes` in pieces of at most [`MAX_FRAME_PAYLOAD`] each, one per frame, without copying.
+pub(crate) fn pieces(bytes: Bytes) -> impl Iterator<Item = Bytes> {
     let mut rest = bytes;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
-        let chunk = rest.split_to(rest.len().min(MAX_FRAME_PAYLOAD));
-        Some(Frame::Output(chunk))
+        Some(rest.split_to(rest.len().min(MAX_FRAME_PAYLOAD)))
     })
 }
 
@@ -215,7 +241,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
 fn known_type(kind: u8) -> io::Result<u8> {
     match kind {
-        TYPE_INPUT | TYPE_RESIZE | TYPE_DETACH | TYPE_OUTPUT | TYPE_ENDED => Ok(kind),
+        TYPE_INPUT | TYPE_RESIZE | TYPE_DETACH | TYPE_END_OF_INPUT | TYPE_OUTPUT | TYPE_ENDED | TYPE_ERROR_OUTPUT => {
+            Ok(kind)
+        }
         _ => Err(invalid(format!("unknown frame type {kind:#04x}"))),
     }
 }
@@ -236,7 +264,10 @@ fn frame(kind: u8, payload: Bytes) -> io::Result<Frame> {
         }
         TYPE_DETACH if payload.is_empty() => Ok(Frame::Detach),
         TYPE_DETACH => Err(invalid("a detach frame carries nothing")),
+        TYPE_END_OF_INPUT if payload.is_empty() => Ok(Frame::EndOfInput),
+        TYPE_END_OF_INPUT => Err(invalid("an end of input frame carries nothing")),
         TYPE_OUTPUT => Ok(Frame::Output(payload)),
+        TYPE_ERROR_OUTPUT => Ok(Frame::ErrorOutput(payload)),
         _ => Ended::from_json(&payload).map(Frame::Ended),
     }
 }
@@ -296,13 +327,37 @@ mod tests {
             Frame::Input(Bytes::new()),
             Frame::Resize(TerminalSize::new(50, 132).expect("size")),
             Frame::Detach,
+            Frame::EndOfInput,
             Frame::Output(Bytes::from_static(b"\xe2\x94")),
             Frame::Output(Bytes::new()),
+            Frame::ErrorOutput(Bytes::from_static(b"oops\n")),
             Frame::Ended(Ended::Exited(-1)),
             Frame::Ended(Ended::Detached),
             Frame::Ended(Ended::Error("agentd is stopping".into())),
+            Frame::Ended(Ended::SignedIn(crate::sign_in::Kept::Harness(
+                crate::harness::ImportedAuthentication {
+                    provider: "example".into(),
+                    login: crate::harness::LoginName::new("work").expect("login name"),
+                    ready: true,
+                },
+            ))),
+            Frame::Ended(Ended::NotKept("GitHub rejected the token".into())),
         ];
         assert_eq!(decoded(&encoded(&frames).await).await.expect("read"), frames);
+    }
+
+    #[tokio::test]
+    async fn an_ended_frame_with_more_or_less_than_one_reason_is_refused() {
+        for payload in [&b"{}"[..], br#"{"exited":0,"notKept":"no"}"#, br#"{"detached":false}"#] {
+            let mut frame = header(TYPE_ENDED, u32::try_from(payload.len()).expect("length"));
+            frame.extend_from_slice(payload);
+            assert_eq!(
+                refused(&frame).await.kind(),
+                io::ErrorKind::InvalidData,
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
     }
 
     #[tokio::test]
@@ -316,15 +371,12 @@ mod tests {
     #[test]
     fn output_is_cut_at_the_largest_payload() {
         let output = Bytes::from(vec![7; MAX_FRAME_PAYLOAD + 1]);
-        let frames: Vec<_> = output_frames(output).collect();
+        let pieces: Vec<_> = pieces(output).collect();
         assert_eq!(
-            frames,
-            [
-                Frame::Output(Bytes::from(vec![7; MAX_FRAME_PAYLOAD])),
-                Frame::Output(Bytes::from_static(&[7])),
-            ]
+            pieces,
+            [Bytes::from(vec![7; MAX_FRAME_PAYLOAD]), Bytes::from_static(&[7])]
         );
-        assert_eq!(output_frames(Bytes::new()).count(), 0);
+        assert_eq!(super::pieces(Bytes::new()).count(), 0);
     }
 
     #[tokio::test]
@@ -366,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_type_is_refused_from_its_first_byte() {
-        assert_eq!(refused(&[0x04]).await.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(refused(&[0x05]).await.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]
@@ -380,10 +432,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_detach_with_a_payload_is_refused() {
-        let mut detach = header(TYPE_DETACH, 1);
-        detach.push(0);
-        assert_eq!(refused(&detach).await.kind(), io::ErrorKind::InvalidData);
+    async fn a_detach_or_end_of_input_with_a_payload_is_refused() {
+        for kind in [TYPE_DETACH, TYPE_END_OF_INPUT] {
+            let mut frame = header(kind, 1);
+            frame.push(0);
+            assert_eq!(refused(&frame).await.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[tokio::test]

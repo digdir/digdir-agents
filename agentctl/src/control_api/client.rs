@@ -11,20 +11,21 @@ use super::protocol::{
     AccountLoginParams, AccountLogoutResult, AccountParams, AgentListParams, CODE_EXPOSED_FILES, DaemonInfo,
     DefinitionListParams, DirectoryParams, ExecutionEnsureParams, ExposedFilesParams, JSON_RPC_VERSION, LoginParams,
     LogoutParams, LogoutResult, MAX_RESPONSE_BYTES, METHOD_ACCOUNT_LIST, METHOD_ACCOUNT_LOGIN, METHOD_ACCOUNT_LOGOUT,
-    METHOD_APPLY, METHOD_AUTH_LOGIN, METHOD_AUTH_LOGINS, METHOD_AUTH_LOGOUT, METHOD_AUTH_SIGN_IN_AGENT,
-    METHOD_CONVERGE, METHOD_DEFINITIONS, METHOD_DELETE, METHOD_EXECUTION_ENSURE, METHOD_EXPOSED_FILES, METHOD_GET,
-    METHOD_HEALTH, METHOD_LIST, METHOD_PROGRESS, METHOD_RESOLVE_DIRECTORY, METHOD_RESOURCES_WATCH, METHOD_RESTART,
-    METHOD_RUN, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET, METHOD_SESSION_ARCHIVE,
-    METHOD_SESSION_DELETE, METHOD_SESSION_ENSURE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PROMPT,
-    METHOD_SESSION_TURNS, METHOD_SESSION_UNARCHIVE, METHOD_SHUTDOWN, METHOD_SSH_ACCESS, METHOD_START, METHOD_STOP,
-    METHOD_STOP_NOW, METHOD_VNC_ACCESS, METHOD_VOLUME_APPLY, METHOD_VOLUME_DELETE, METHOD_VOLUME_GET,
-    METHOD_VOLUME_LIST, METHOD_VOLUME_MANIFESTS, ManifestListParams, NameParams, ProgressParams, ReadMessage, Request,
-    ResourcesWatchParams, Response, RestartParams, SecretRemoveResult, SecretSetParams, SessionEnsureParams,
-    SessionListParams, SessionParams, SessionPromptParams, SessionTurnsParams, ShutdownParams, ShutdownResult,
-    SignInAgentParams, StartParams, read_message,
+    METHOD_APPLY, METHOD_AUTH_LOGIN, METHOD_AUTH_LOGINS, METHOD_AUTH_LOGOUT, METHOD_AUTH_SIGN_IN,
+    METHOD_AUTH_SIGN_IN_AGENT, METHOD_CONVERGE, METHOD_DEFINITIONS, METHOD_DELETE, METHOD_EXECUTION_ENSURE,
+    METHOD_EXPOSED_FILES, METHOD_GET, METHOD_HEALTH, METHOD_LIST, METHOD_PROGRESS, METHOD_RESOLVE_DIRECTORY,
+    METHOD_RESOURCES_WATCH, METHOD_RESTART, METHOD_RUN, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET,
+    METHOD_SESSION_ARCHIVE, METHOD_SESSION_DELETE, METHOD_SESSION_ENSURE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_TURNS, METHOD_SESSION_UNARCHIVE, METHOD_SHUTDOWN, METHOD_SSH_ACCESS,
+    METHOD_START, METHOD_STOP, METHOD_STOP_NOW, METHOD_VNC_ACCESS, METHOD_VOLUME_APPLY, METHOD_VOLUME_DELETE,
+    METHOD_VOLUME_GET, METHOD_VOLUME_LIST, METHOD_VOLUME_MANIFESTS, ManifestListParams, NameParams, ProgressParams,
+    ReadMessage, Request, ResourcesWatchParams, Response, RestartParams, SecretRemoveResult, SecretSetParams,
+    SessionEnsureParams, SessionListParams, SessionParams, SessionPromptParams, SessionTurnsParams, ShutdownParams,
+    ShutdownResult, SignInAgentParams, SignInParams, StartParams, read_message,
 };
 use super::protocol::{
-    AgentTerminalParams, METHOD_AGENT_TERMINAL, METHOD_SESSION_ATTACH, SessionAttachParams, TerminalSizeParams,
+    AgentDialParams, AgentExecParams, AgentTerminalParams, METHOD_AGENT_DIAL, METHOD_AGENT_EXEC, METHOD_AGENT_TERMINAL,
+    METHOD_SESSION_ATTACH, SessionAttachParams, TerminalSizeParams,
 };
 use crate::sandbox::TerminalSpec;
 
@@ -40,6 +41,7 @@ pub trait Connector {
 }
 
 /// Calls an agent control plane over a local stream transport.
+#[derive(Clone)]
 pub struct Client {
     connector: Rc<dyn Connector>,
     next_id: Cell<u64>,
@@ -85,7 +87,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an error when active sessions or open terminals block the
+    /// Returns an error when active sessions or running programs block the
     /// transition or the daemon cannot drain its listeners and in-flight calls.
     pub async fn shutdown_for_upgrade(&self) -> Result<Vec<String>, Error> {
         let result: ShutdownResult = self
@@ -753,7 +755,7 @@ impl Client {
         agent: &str,
         name: sessions::SessionName,
         size: sandbox::terminal::TerminalSize,
-    ) -> Result<(sessions::Session, RemoteTerminal), Error> {
+    ) -> Result<(sessions::Session, RemoteProgram), Error> {
         let (session, stream) = self
             .exchange_buffered(
                 METHOD_SESSION_ATTACH,
@@ -764,7 +766,7 @@ impl Client {
                 },
             )
             .await?;
-        Ok((session, RemoteTerminal::new(stream)))
+        Ok((session, RemoteProgram::new(stream)))
     }
 
     /// Starts a program of its own in the sandbox of the agent `name`, such as a shell, in a terminal.
@@ -777,7 +779,7 @@ impl Client {
         name: &str,
         spec: TerminalSpec,
         size: sandbox::terminal::TerminalSize,
-    ) -> Result<RemoteTerminal, Error> {
+    ) -> Result<RemoteProgram, Error> {
         let (_result, stream): (serde_json::Value, _) = self
             .exchange_buffered(
                 METHOD_AGENT_TERMINAL,
@@ -790,7 +792,74 @@ impl Client {
                 },
             )
             .await?;
-        Ok(RemoteTerminal::new(stream))
+        Ok(RemoteProgram::new(stream))
+    }
+
+    /// Runs the sign-in `keep` names in a terminal in `agent`, the sign-in agent [`Self::run_sign_in`] ran for it.
+    /// Once its program exits signed in, agentd keeps its credential, which never reaches this client, and the
+    /// program's stream ends with [`Ended::SignedIn`], or [`Ended::NotKept`] when agentd could not keep it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `agent` is not that sign-in's agent, cannot run it, or the call fails.
+    pub async fn sign_in(
+        &self,
+        agent: &str,
+        keep: crate::sign_in::Keep,
+        size: sandbox::terminal::TerminalSize,
+    ) -> Result<RemoteProgram, Error> {
+        let (_result, stream): (serde_json::Value, _) = self
+            .exchange_buffered(
+                METHOD_AUTH_SIGN_IN,
+                SignInParams {
+                    agent: agent.into(),
+                    keep,
+                    size: TerminalSizeParams::from(size),
+                },
+            )
+            .await?;
+        Ok(RemoteProgram::new(stream))
+    }
+
+    /// Starts `command` in the sandbox of the agent `name` without a terminal. With `input` it reads standard input,
+    /// which [`ProgramInput::input`] passes it and [`ProgramInput::end_of_input`] ends. Without it, it reads none.
+    ///
+    /// Closing the program's connection ends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the agent cannot run it or the call fails.
+    pub async fn exec(&self, name: &str, command: Vec<String>, input: bool) -> Result<RemoteProgram, Error> {
+        let (_result, stream): (serde_json::Value, _) = self
+            .exchange_buffered(
+                METHOD_AGENT_EXEC,
+                AgentExecParams {
+                    name: name.into(),
+                    command,
+                    input,
+                },
+            )
+            .await?;
+        Ok(RemoteProgram::new(stream))
+    }
+
+    /// Connects to `port` on the loopback interface of the agent `name`'s guest. The stream then carries the
+    /// connection's bytes both ways, and shutting down its writing ends what this side sends, as with TCP.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the agent is not Ready, nothing in the guest accepts the connection, or the call fails.
+    pub async fn dial(&self, name: &str, port: u16) -> Result<GuestStream, Error> {
+        let (_result, stream): (serde_json::Value, _) = self
+            .exchange_buffered(
+                METHOD_AGENT_DIAL,
+                AgentDialParams {
+                    name: name.into(),
+                    port,
+                },
+            )
+            .await?;
+        Ok(GuestStream(stream))
     }
 
     async fn call<P: Serialize, R: DeserializeOwned>(&self, method: &str, params: P) -> Result<R, Error> {
@@ -859,52 +928,54 @@ impl Client {
     }
 }
 
-/// A terminal `agentd` relays to this client; see [`Client::attach_session`] and [`Client::open_terminal`].
+/// A program `agentd` relays to this client, in a terminal or not; see [`Client::attach_session`],
+/// [`Client::open_terminal`] and [`Client::exec`].
 ///
-/// Keep reading the output while sending input. A program that is busy drawing may take no input until its output is
+/// Keep reading the output while sending input. A program that is busy writing may take no input until its output is
 /// read, and input waits for the program to take it.
 ///
-/// `agentd` takes the connection closing as a detach, which happens once both halves are dropped.
-pub struct RemoteTerminal {
+/// `agentd` takes the connection closing as a detach from a terminal, and as the end of a program without one, which
+/// happens once both halves are dropped.
+pub struct RemoteProgram {
     stream: BufReader<Box<dyn Connection>>,
 }
 
-impl RemoteTerminal {
+impl RemoteProgram {
     fn new(stream: BufReader<Box<dyn Connection>>) -> Self {
         Self { stream }
     }
 
-    /// Splits the terminal so input and output can be driven apart.
+    /// Splits the program so input and output can be driven apart.
     #[must_use]
-    pub fn split(self) -> (TerminalInput, TerminalOutput) {
+    pub fn split(self) -> (ProgramInput, ProgramOutput) {
         let (reader, writer) = tokio::io::split(self.stream);
         (
-            TerminalInput { writer },
-            TerminalOutput {
+            ProgramInput { writer },
+            ProgramOutput {
                 frames: FrameReader::new(reader),
             },
         )
     }
 }
 
-impl std::fmt::Debug for RemoteTerminal {
+impl std::fmt::Debug for RemoteProgram {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("RemoteTerminal").finish_non_exhaustive()
+        formatter.debug_struct("RemoteProgram").finish_non_exhaustive()
     }
 }
 
-/// What a client sends a [`RemoteTerminal`].
-pub struct TerminalInput {
+/// What a client sends a [`RemoteProgram`].
+pub struct ProgramInput {
     writer: tokio::io::WriteHalf<BufReader<Box<dyn Connection>>>,
 }
 
-impl TerminalInput {
-    /// Sends bytes typed or pasted, as the terminal sends them. Each call is one frame, so larger input is sent in
-    /// pieces of at most 64 KiB.
+impl ProgramInput {
+    /// Sends bytes typed or pasted, as the terminal sends them, or standard input. Each call is one frame, so larger
+    /// input is sent in pieces of at most 64 KiB.
     ///
     /// # Errors
     ///
-    /// Returns an error when the connection is gone, as [`TerminalOutput::next`] describes.
+    /// Returns an error when the connection is gone, as [`ProgramOutput::next`] describes.
     pub async fn input(&mut self, bytes: bytes::Bytes) -> Result<(), Error> {
         let mut rest = bytes;
         loop {
@@ -916,23 +987,32 @@ impl TerminalInput {
         }
     }
 
-    /// Tells the program the terminal's new size.
+    /// Tells a program in a terminal the terminal's new size.
     ///
     /// # Errors
     ///
-    /// Returns an error when the connection is gone, as [`TerminalOutput::next`] describes.
+    /// Returns an error when the connection is gone, as [`ProgramOutput::next`] describes.
     pub async fn resize(&mut self, size: sandbox::terminal::TerminalSize) -> Result<(), Error> {
         self.send(&Frame::Resize(size)).await
     }
 
-    /// Asks to leave. The program's last output, such as a session's sequences that put the terminal back, then
-    /// arrives, and [`Output::Ended`] last.
+    /// Asks to leave a terminal. The program's last output, such as a session's sequences that put the terminal back,
+    /// then arrives, and [`Output::Ended`] last.
     ///
     /// # Errors
     ///
-    /// Returns an error when the connection is gone, as [`TerminalOutput::next`] describes.
+    /// Returns an error when the connection is gone, as [`ProgramOutput::next`] describes.
     pub async fn detach(&mut self) -> Result<(), Error> {
         self.send(&Frame::Detach).await
+    }
+
+    /// Ends the standard input of a program without a terminal, once it has taken what was sent before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the connection is gone, as [`ProgramOutput::next`] describes.
+    pub async fn end_of_input(&mut self) -> Result<(), Error> {
+        self.send(&Frame::EndOfInput).await
     }
 
     async fn send(&mut self, frame: &Frame) -> Result<(), Error> {
@@ -941,27 +1021,29 @@ impl TerminalInput {
     }
 }
 
-impl std::fmt::Debug for TerminalInput {
+impl std::fmt::Debug for ProgramInput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("TerminalInput").finish_non_exhaustive()
+        formatter.debug_struct("ProgramInput").finish_non_exhaustive()
     }
 }
 
-/// What a [`RemoteTerminal`] sends a client.
-pub struct TerminalOutput {
+/// What a [`RemoteProgram`] sends a client.
+pub struct ProgramOutput {
     frames: FrameReader<tokio::io::ReadHalf<BufReader<Box<dyn Connection>>>>,
 }
 
-/// One piece of a [`RemoteTerminal`]'s output.
+/// One piece of a [`RemoteProgram`]'s output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Output {
-    /// What the program drew, to be written to the terminal as it is.
+    /// What the program drew, to be written to the terminal as it is, or its standard output.
     Bytes(bytes::Bytes),
-    /// Why the terminal ended. Nothing follows it.
+    /// The standard error of a program without a terminal.
+    ErrorBytes(bytes::Bytes),
+    /// Why the program's stream ended. Nothing follows it.
     Ended(Ended),
 }
 
-impl TerminalOutput {
+impl ProgramOutput {
     /// The next piece of output. Dropping the call before it completes loses nothing.
     ///
     /// # Errors
@@ -972,18 +1054,73 @@ impl TerminalOutput {
     pub async fn next(&mut self) -> Result<Output, Error> {
         match self.frames.next().await.map_err(connection_lost)? {
             Some(Frame::Output(bytes)) => Ok(Output::Bytes(bytes)),
+            Some(Frame::ErrorOutput(bytes)) => Ok(Output::ErrorBytes(bytes)),
             Some(Frame::Ended(ended)) => Ok(Output::Ended(ended)),
-            Some(Frame::Input(_) | Frame::Resize(_) | Frame::Detach) => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "agentd sent a frame only a client sends",
-            )
-            .into()),
+            Some(frame @ (Frame::Input(_) | Frame::Resize(_) | Frame::Detach | Frame::EndOfInput)) => {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("agentd sent a frame only a client sends: {}", frame.name()),
+                )
+                .into())
+            }
             None => Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "agentd closed the terminal without saying why",
+                "agentd closed the program's stream without saying why",
             )
             .into()),
         }
+    }
+}
+
+impl std::fmt::Debug for ProgramOutput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ProgramOutput").finish_non_exhaustive()
+    }
+}
+
+/// A connection `agentd` made to a port in an agent's guest, relayed to this client; see [`Client::dial`].
+///
+/// Reading gives what the guest sent, and ends when the guest closed its side. Writing goes to the guest, and shutting
+/// down the writing closes this side, as with TCP. Dropping it closes the connection.
+pub struct GuestStream(BufReader<Box<dyn Connection>>);
+
+impl tokio::io::AsyncRead for GuestStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(context, buffer)
+    }
+}
+
+impl tokio::io::AsyncWrite for GuestStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(context)
+    }
+}
+
+impl std::fmt::Debug for GuestStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("GuestStream").finish_non_exhaustive()
     }
 }
 
@@ -994,12 +1131,6 @@ fn connection_lost(error: std::io::Error) -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::UnexpectedEof, error)
     } else {
         error
-    }
-}
-
-impl std::fmt::Debug for TerminalOutput {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("TerminalOutput").finish_non_exhaustive()
     }
 }
 
