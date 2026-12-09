@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod authorization;
 pub mod bundled;
+pub mod client;
 pub mod control_api;
 pub mod control_plane;
 mod controller;
