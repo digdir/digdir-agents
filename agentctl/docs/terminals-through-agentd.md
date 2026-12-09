@@ -30,7 +30,8 @@ client does, however it ends.
 
 Two alternatives were weighed. JSON-RPC notifications would grow every output byte by a third in base64 and need the
 server to send messages it never sends today. A second connection, redeemed with a ticket from a first call, would add
-a round trip and a ticket store, and protect nothing, since only the user can reach the socket anyway.
+a round trip and a ticket store. With the call's own connection, the terminal is allowed by whatever allowed the call,
+and there is no ticket to hold or leak.
 
 Both ends read past the response line: frames can follow it at once, so neither drops what its buffered reader holds.
 
