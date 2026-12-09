@@ -1879,6 +1879,8 @@ struct FakeTerminals {
     greeting: Option<&'static [u8]>,
     /// Each program started, to make it draw or exit by itself.
     programs: RefCell<Vec<ProgramEvents>>,
+    /// What the open terminals hold an upgrade back with.
+    upgrade_blockers: Vec<String>,
 }
 
 type ProgramEvents = tokio::sync::mpsc::UnboundedSender<Result<sandbox::terminal::TerminalEvent, sandbox::Error>>;
@@ -2044,6 +2046,10 @@ impl TerminalApi for FakeTerminals {
             ));
             Ok(terminal)
         })
+    }
+
+    fn upgrade_blockers(&self) -> Vec<String> {
+        self.upgrade_blockers.clone()
     }
 }
 
@@ -2284,6 +2290,26 @@ async fn no_terminal_starts_while_agentd_prepares_for_an_upgrade() {
     *fixture.upgrade_gates.readiness.borrow_mut() = None;
     readiness_gate.notify_one();
     shutdown.await.expect("shutdown task").expect("shutdown");
+}
+
+#[tokio::test(flavor = "local")]
+async fn an_open_terminal_of_a_program_holds_an_upgrade_back() {
+    let (fixture, _terminals) = api_with_terminals(FakeTerminals {
+        upgrade_blockers: vec!["agent/worker (a terminal open)".into()],
+        ..FakeTerminals::default()
+    });
+
+    let error = fixture
+        .client
+        .shutdown_for_upgrade()
+        .await
+        .expect_err("an open terminal blocks shutdown");
+
+    assert!(
+        matches!(&error, Error::Rpc(error) if error.is_invalid_params() && error.message.contains("agent/worker (a terminal open)")),
+        "{error:?}"
+    );
+    fixture.client.health().await.expect("daemon remains available");
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
