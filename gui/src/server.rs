@@ -155,10 +155,15 @@ async fn start(Extract(app): Extract<App>, Path(agent): Path<String>, Json(body)
     };
     match app.core.agent(&agent, action).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        // agentd says only in its message that it refused for low disk, and names the flag that starts anyway.
-        Err(error) if error.contains("--allow-low-disk") => failed(&error, Some("lowDisk")),
+        Err(error) if refused_for_low_disk(&error) => failed(&error, Some("lowDisk")),
         Err(error) => failed(&error, None),
     }
+}
+
+/// Whether agentd refused to start an agent because the host disk is low. agentd says so only in its message, which
+/// names the flag that starts anyway.
+pub(crate) fn refused_for_low_disk(error: &str) -> bool {
+    error.contains("--allow-low-disk")
 }
 
 async fn stop(Extract(app): Extract<App>, Path(agent): Path<String>) -> Response {

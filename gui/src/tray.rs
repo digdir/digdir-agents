@@ -244,11 +244,9 @@ impl Shown {
             "stop" => AgentAction::Stop,
             _ => return,
         };
-        // agentd refuses to start an agent while the host disk is low, which every agent says.
-        let low_disk = matches!(&self.state, State::Current { host_disk: Some(disk), .. } if disk.low.is_some());
         self.tray.runtime.spawn(async move {
             if let Err(error) = core.agent(&name, action).await {
-                let ask = if low_disk && matches!(action, AgentAction::Start { .. }) {
+                let ask = if crate::server::refused_for_low_disk(&error) {
                     vec![("ask", "start-anyway".to_owned())]
                 } else {
                     vec![("failed", error)]
@@ -271,17 +269,19 @@ impl Shown {
         });
     }
 
-    /// Opens the page with a handoff made now.
     fn page(&self) -> Page {
-        Page(agent::gui::instance::page_url(
-            self.tray.port,
-            &self.tray.guard.handoff(),
-        ))
+        Page {
+            port: self.tray.port,
+            guard: Arc::clone(&self.tray.guard),
+        }
     }
 }
 
-/// The page's address with a handoff, which the tray adds what to show to.
-struct Page(String);
+/// The page, which the tray opens on what to show.
+struct Page {
+    port: u16,
+    guard: Arc<crate::security::Guard>,
+}
 
 impl Page {
     /// Opens the page on the agent `name`, with what it should ask or say about it.
@@ -291,8 +291,9 @@ impl Page {
         self.open_with(&fields).await;
     }
 
+    /// Opens the page with a handoff made now, as an action that came first may have outlasted one made before it.
     async fn open_with(self, fields: &[(&'static str, String)]) {
-        let mut url = self.0;
+        let mut url = agent::gui::instance::page_url(self.port, &self.guard.handoff());
         for (name, value) in fields {
             url.push('&');
             url.push_str(name);
