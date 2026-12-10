@@ -2249,8 +2249,9 @@ fn api_with_streams(streams: FakeStreams) -> (ApiFixture, Rc<FakeStreams>) {
 /// A client of `fixture`'s server over the socket agentd listens on, rather than a stream in memory, for what the
 /// system's sockets decide, such as how a connection's end reaches the other side. The directory holds the socket.
 async fn over_socket(fixture: &ApiFixture) -> (Client, tempfile::TempDir) {
-    // Not the system's temporary directory, since Windows can refuse to connect to a socket under the user's
-    // `AppData`, where that is. Short names keep the path within what a socket's address holds.
+    // Not the system's temporary directory, which on Windows is under the user's `AppData`, since a test run inside a
+    // packaged app, such as from a shell the Claude desktop app starts, cannot connect to a socket there. Short names
+    // keep the path within what a socket's address holds.
     let directory = tempfile::Builder::new()
         .prefix("s")
         .rand_bytes(4)

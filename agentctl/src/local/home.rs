@@ -209,10 +209,10 @@ pub(crate) fn secure_file(path: &Path) -> Result<(), Error> {
     secure_file_for_host(path)
 }
 
-/// `~/.agent`. On Windows that is below `USERPROFILE`, not `LOCALAPPDATA`: a
-/// packaged (MSIX) app, such as the Claude desktop app, and the shells it starts
-/// can neither connect to nor delete an `AF_UNIX` socket under `AppData`, so
-/// `agentctl` run from one could not reach agentd there.
+/// `~/.agent`. On Windows that is below `USERPROFILE`, not `LOCALAPPDATA`: an
+/// `agentctl` running inside a packaged (MSIX) app, such as in a shell that app
+/// starts, can neither connect to nor delete an `AF_UNIX` socket under
+/// `AppData`.
 fn default_home() -> Result<PathBuf, Error> {
     if !cfg!(any(unix, windows)) {
         return Err(Error::Invalid("unsupported host operating system".into()));
