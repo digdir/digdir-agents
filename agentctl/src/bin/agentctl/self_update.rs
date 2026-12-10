@@ -502,8 +502,15 @@ fn gui_command(program: &Path, home: &ControlPlaneHome, open: bool, failed: Opti
             .arg("--failed-update-reason")
             .arg(reason);
     }
-    // It marks only this update, and the GUI passes its environment on, such as to the terminals it opens.
-    command.env_remove(agent::gui::instance::OPEN_AFTER_UPDATE);
+    // These describe only this update, and the GUI passes its environment on, such as to the updates it starts, which
+    // would install the archive this one did.
+    for variable in [
+        agent::gui::instance::OPEN_AFTER_UPDATE,
+        "AGENT_LOCAL_ARCHIVE",
+        "AGENT_LOCAL_ARCHIVE_SHA256",
+    ] {
+        command.env_remove(variable);
+    }
     command
 }
 
@@ -634,12 +641,18 @@ mod tests {
                 "agentd would not stop"
             ]
         );
-        assert!(
-            failed
-                .get_envs()
-                .any(|(name, value)| name == agent::gui::instance::OPEN_AFTER_UPDATE && value.is_none()),
-            "the mark of this update is not passed on"
-        );
+        for variable in [
+            agent::gui::instance::OPEN_AFTER_UPDATE,
+            "AGENT_LOCAL_ARCHIVE",
+            "AGENT_LOCAL_ARCHIVE_SHA256",
+        ] {
+            assert!(
+                failed
+                    .get_envs()
+                    .any(|(name, value)| name == variable && value.is_none()),
+                "{variable} describes only this update and is not passed on"
+            );
+        }
 
         let done = gui_command(Path::new("agent-gui"), &home, false, None);
         assert_eq!(arguments(&done), ["--home", &path, "--background"]);
