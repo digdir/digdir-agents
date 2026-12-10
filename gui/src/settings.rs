@@ -190,8 +190,9 @@ impl Settings {
         Ok(())
     }
 
-    /// Starts `agentctl self update` to `offered`, the release the page showed, in a process of its own. It stops this GUI and starts the new one, so it must
-    /// outlive this process. Its output goes to `gui-update.log` in the home, and a failure shows on the page.
+    /// Starts `agentctl self update` to `offered`, the release the page showed, in a process of its own. It stops this
+    /// GUI and starts the new one, so it must outlive this process. Its output goes to `gui-update.log` in the home,
+    /// and a failure shows on the page.
     pub(crate) fn update(self: &std::sync::Arc<Self>, offered: &str) -> Result<(), String> {
         // Marked running while the check holds the lock, so a second request, such as from another tab, finds it.
         let (available, version) = {

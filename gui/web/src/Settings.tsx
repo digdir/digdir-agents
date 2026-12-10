@@ -69,7 +69,13 @@ export function Settings(props: {
               start again afterwards.
             </Paragraph>
             <div className="row">
-              <Button data-size="sm" onClick={() => api.update(update.version).then(refresh, failed)}>
+              <Button data-size="sm" onClick={() =>
+                  // A refusal may be for an offer another tab has since replaced, so show the one there is now.
+                  api.update(update.version).then(refresh, (error: unknown) => {
+                    failed(error);
+                    return refresh();
+                  })
+                }>
                 Update now
               </Button>
               <Link href={RELEASES} target="_blank" rel="noreferrer">
