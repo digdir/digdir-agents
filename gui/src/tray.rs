@@ -126,9 +126,10 @@ impl Shown {
                     )));
                 }
             }
+            // Starting before agentd has recorded a stop would cancel it, so Start waits for the agent to stop.
             if agent.wants_running {
                 items.push(Box::new(item("stop", "Stop")));
-            } else {
+            } else if agent.phase == PhaseView::Stopped {
                 items.push(Box::new(item("start", "Start")));
             }
             let items = items.iter().map(AsRef::as_ref).collect::<Vec<_>>();
@@ -338,7 +339,15 @@ fn menu_key(state: &State, update: Option<&str>, start_at_login: bool) -> String
     let agents = state
         .agents()
         .iter()
-        .map(|agent| (&agent.name, &agent.label, agent.wants_running, &agent.views))
+        .map(|agent| {
+            (
+                &agent.name,
+                &agent.label,
+                agent.phase,
+                agent.wants_running,
+                &agent.views,
+            )
+        })
         .collect::<Vec<_>>();
     let forwards = match state {
         State::Current { forwards, .. } => forwards.as_slice(),

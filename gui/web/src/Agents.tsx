@@ -171,6 +171,7 @@ export function Agents(props: {
                     }))}
                   />
                 ) : null}
+                {/* Starting before agentd has recorded a stop would cancel it, so Start waits for the agent to stop. */}
                 {!agent.wantsRunning && agent.phase === "stopped" ? (
                   <Button data-size="sm" variant="secondary" onClick={() => void start(agent.name)}>
                     <PlayIcon aria-hidden /> Start
@@ -185,10 +186,6 @@ export function Agents(props: {
                       onSelect: () => void act(() => api.restart(agent.name)),
                     },
                     agent.wantsRunning && { label: "Stop", onSelect: () => void act(() => api.stop(agent.name)) },
-                    !agent.wantsRunning && agent.phase !== "stopped" && {
-                      label: "Start",
-                      onSelect: () => void start(agent.name),
-                    },
                     { label: "Show log", onSelect: () => setAsking({ kind: "log", agent: agent.name }) },
                     {
                       label: "Delete",

@@ -38,6 +38,13 @@ describe("Agents", () => {
     expect(actions.go).toHaveBeenCalledWith({ name: "session", agent: "altinn-studio", session: "fix-flaky-e2e" });
   });
 
+  it("offers to start an agent only once its stop is recorded", () => {
+    const stopping = { ...returning.agents[2], phase: "stopping" as const, label: "Stopping" };
+    render(<Agents state={{ ...returning, agents: [stopping] }} shell={shell()} />);
+    expect(screen.getByText("Show log")).toBeTruthy();
+    expect(screen.queryByText(/^Start$/)).toBeNull();
+  });
+
   it("says that a stopped agent's sessions start with it, and offers no terminal", async () => {
     render(<Agents state={returning} shell={shell()} />);
     await userEvent.click(screen.getByRole("button", { name: "Show details of notes" }));
