@@ -12,14 +12,16 @@ use agent::{
     Error,
     accounts::AccountType,
     control_api::{
-        AccountsApi, AuthenticationApi, Client, Connection, Connector, ConvergenceApi, ExecutionApi, SecretsApi,
-        Server, SessionApi, SshAccessApi, VncAccessApi, VolumeApi,
+        AccountsApi, AuthenticationApi, Client, Connection, Connector, ConvergenceApi, DialTarget, Ended, ExecutionApi,
+        GuestBytes, KeepCredential, Output, Program, ProgramProcess, SecretsApi, Server, SessionApi, SshAccessApi,
+        StreamApi, VncAccessApi, VolumeApi,
     },
     control_plane::WaitPolicy,
     control_plane::{ApplyRequest, ControlPlane, HostDisk, memory::InMemoryAgentStore},
     harness::{ImportedAuthentication, LoginName},
     local::disk::{DiskSpace, LowDiskThreshold},
     resources::Changes,
+    sandbox::TerminalSpec,
 };
 use sandbox::LocalFuture;
 use tokio::{
@@ -273,7 +275,7 @@ impl SessionApi for FakeSessions {
         _name: &'a agent::sessions::SessionName,
         request: agent::sessions::SessionRequest,
         _wait: WaitPolicy,
-    ) -> LocalFuture<'a, Result<agent::sessions::AttachTarget, Error>> {
+    ) -> LocalFuture<'a, Result<agent::sessions::Session, Error>> {
         self.ensured.borrow_mut().push(request);
         Box::pin(async { Err(Error::NotFound) })
     }
@@ -510,7 +512,7 @@ fn api() -> ApiFixture {
 }
 
 fn api_with(control_plane: Rc<ControlPlane>) -> ApiFixture {
-    api_serving(control_plane, None)
+    api_serving(control_plane, None, None)
 }
 
 /// Lists one volume manifest in the folder it is asked about, and serves nothing else.
@@ -554,7 +556,11 @@ impl VolumeApi for FakeVolumes {
     }
 }
 
-fn api_serving(control_plane: Rc<ControlPlane>, volumes: Option<Rc<dyn VolumeApi>>) -> ApiFixture {
+fn api_serving(
+    control_plane: Rc<ControlPlane>,
+    volumes: Option<Rc<dyn VolumeApi>>,
+    streams: Option<Rc<dyn StreamApi>>,
+) -> ApiFixture {
     let conversation = Rc::new(RefCell::new(vec![answered_turn("one", "1"), answered_turn("two", "2")]));
     let ensured = Rc::new(RefCell::new(Vec::new()));
     let sent = Rc::new(RefCell::new(Vec::new()));
@@ -596,6 +602,10 @@ fn api_serving(control_plane: Rc<ControlPlane>, volumes: Option<Rc<dyn VolumeApi
     );
     let server = match volumes {
         Some(volumes) => Rc::new(Rc::into_inner(server).expect("the only server").with_volumes(volumes)),
+        None => server,
+    };
+    let server = match streams {
+        Some(streams) => Rc::new(Rc::into_inner(server).expect("the only server").with_streams(streams)),
         None => server,
     };
     let client = Client::new(Rc::new(InProcessConnector { server: server.clone() }));
@@ -1585,6 +1595,7 @@ async fn volume_manifests_are_listed_for_the_folder_a_client_names() {
             Rc::new(IgnoreNotifications),
         )),
         Some(Rc::new(FakeVolumes)),
+        None,
     );
 
     let listed = fixture
@@ -1606,6 +1617,7 @@ async fn listing_manifests_rejects_params_that_are_not_an_object_with_a_folder()
             Rc::new(IgnoreNotifications),
         )),
         Some(Rc::new(FakeVolumes)),
+        None,
     );
     let (mut raw_client, raw_server) = tokio::io::duplex(4096);
     let api = fixture.server.clone();
@@ -1845,4 +1857,1227 @@ async fn listings_leave_out_ephemeral_agents_unless_asked_and_count_them() {
             .lifetime,
         Some(agent::Lifetime::Ephemeral)
     );
+}
+
+/// Terminals whose program echoes its input, records what agentd asks of it, and on `SIGTERM` draws `bye` and exits
+/// with code 1, as tmux's client does. Only the agent `worker` has them.
+#[derive(Default)]
+struct FakeStreams {
+    calls: Rc<RefCell<Vec<String>>>,
+    /// The program ignores `SIGTERM`, as an interactive shell does.
+    stubborn: bool,
+    /// The program takes no input, so a write to it never completes.
+    deaf: bool,
+    /// The sandbox never answers a request to terminate or kill the program.
+    hung: bool,
+    /// How long the program takes to take a new size.
+    resize_takes: Duration,
+    /// Draws this as soon as it starts.
+    greeting: Option<&'static [u8]>,
+    /// Each program started, to make it draw or exit by itself.
+    programs: RefCell<Vec<ProgramEvents>>,
+    /// Each command started, to make it exit by itself.
+    commands: RefCell<Vec<CommandEvents>>,
+    /// What the open streams hold an upgrade back with.
+    upgrade_blockers: Vec<String>,
+    /// Holds a sign-in's keeping back until notified, as a slow check with GitHub would.
+    keeping: Option<Rc<Notify>>,
+    /// How each sign-in's keeping ended.
+    kept: Rc<RefCell<Vec<Ended>>>,
+    /// Reads the credential only while the sign-in's agent is there, as a sign-in that leaves it in a file does.
+    reads_its_agent: Option<Rc<ControlPlane>>,
+}
+
+type ProgramEvents = tokio::sync::mpsc::UnboundedSender<Result<sandbox::terminal::TerminalEvent, sandbox::Error>>;
+
+struct FakeControl {
+    events: ProgramEvents,
+    calls: Rc<RefCell<Vec<String>>>,
+    deaf: bool,
+    resize_takes: Duration,
+}
+
+struct FakeProcess {
+    events: ProgramEvents,
+    calls: Rc<RefCell<Vec<String>>>,
+    stubborn: bool,
+    hung: bool,
+}
+
+impl FakeStreams {
+    fn start(&self, agent: &str, size: sandbox::terminal::TerminalSize) -> Result<Program, Error> {
+        use sandbox::terminal::TerminalEvent;
+        if agent == "missing" {
+            return Err(Error::NotFound);
+        }
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.calls
+            .borrow_mut()
+            .push(format!("start {}x{}", size.rows(), size.columns()));
+        if let Some(greeting) = self.greeting {
+            let _sent = events.send(Ok(TerminalEvent::Output(bytes::Bytes::from_static(greeting))));
+        }
+        self.programs.borrow_mut().push(events.clone());
+        Ok(Program::terminal(
+            Rc::new(FakeControl {
+                events: events.clone(),
+                calls: self.calls.clone(),
+                deaf: self.deaf,
+                resize_takes: self.resize_takes,
+            }),
+            received(receiver),
+            Box::new(FakeProcess {
+                events,
+                calls: self.calls.clone(),
+                stubborn: self.stubborn,
+                hung: self.hung,
+            }),
+        ))
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
+
+    /// Waits for agentd to ask `call` of a program, letting paused time run.
+    async fn wait_for(&self, call: &str) {
+        for _ in 0..1000 {
+            if self.calls.borrow().iter().any(|made| made == call) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{call:?} was never asked for: {:?}", self.calls());
+    }
+}
+
+impl sandbox::execution::ExecutionInput for FakeControl {
+    fn write_input(&self, bytes: bytes::Bytes) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        if self.deaf {
+            return Box::pin(std::future::pending());
+        }
+        let _sent = self.events.send(Ok(sandbox::terminal::TerminalEvent::Output(bytes)));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close_input(&self) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl sandbox::terminal::TerminalControl for FakeControl {
+    fn resize(&self, size: sandbox::terminal::TerminalSize) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        self.calls
+            .borrow_mut()
+            .push(format!("resize {}x{}", size.rows(), size.columns()));
+        let takes = self.resize_takes;
+        Box::pin(async move {
+            if !takes.is_zero() {
+                tokio::time::sleep(takes).await;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl ProgramProcess for FakeProcess {
+    fn terminate(&self) -> LocalFuture<'_, Result<(), Error>> {
+        use sandbox::terminal::TerminalEvent;
+        self.calls.borrow_mut().push("terminate".into());
+        if self.hung {
+            return Box::pin(std::future::pending());
+        }
+        if !self.stubborn {
+            let _sent = self
+                .events
+                .send(Ok(TerminalEvent::Output(bytes::Bytes::from_static(b"bye"))));
+            let _sent = self
+                .events
+                .send(Ok(TerminalEvent::Exited(sandbox::execution::ExitStatus { code: 1 })));
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn kill(&self) -> LocalFuture<'_, Result<(), Error>> {
+        self.calls.borrow_mut().push("kill".into());
+        if self.hung {
+            return Box::pin(std::future::pending());
+        }
+        let _sent = self.events.send(Ok(sandbox::terminal::TerminalEvent::Exited(
+            sandbox::execution::ExitStatus { code: 137 },
+        )));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The events sent to `receiver`, as a program's events.
+fn received<T: 'static>(
+    receiver: tokio::sync::mpsc::UnboundedReceiver<Result<T, sandbox::Error>>,
+) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<T, sandbox::Error>>>> {
+    Box::pin(futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|event| (event, receiver))
+    }))
+}
+
+type CommandEvents = tokio::sync::mpsc::UnboundedSender<Result<sandbox::execution::ExecutionEvent, sandbox::Error>>;
+
+/// The standard input of a command that echoes it to its standard output and, once it ends, says so on its
+/// standard error and exits with code 3.
+struct FakeStdin {
+    events: CommandEvents,
+}
+
+impl sandbox::execution::ExecutionInput for FakeStdin {
+    fn write_input(&self, bytes: bytes::Bytes) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        let _sent = self.events.send(Ok(sandbox::execution::ExecutionEvent::Stdout(bytes)));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close_input(&self) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        use sandbox::execution::{ExecutionEvent, ExitStatus};
+        let _sent = self.events.send(Ok(ExecutionEvent::Stderr("end of input".into())));
+        let _sent = self.events.send(Ok(ExecutionEvent::Exited(ExitStatus { code: 3 })));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The input of a command that never reads it.
+struct DeafStdin;
+
+impl sandbox::execution::ExecutionInput for DeafStdin {
+    fn write_input(&self, _bytes: bytes::Bytes) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn close_input(&self) -> LocalFuture<'_, Result<(), sandbox::Error>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A command that exits as soon as it is asked to.
+struct FakeCommand {
+    events: CommandEvents,
+    calls: Rc<RefCell<Vec<String>>>,
+}
+
+impl ProgramProcess for FakeCommand {
+    fn terminate(&self) -> LocalFuture<'_, Result<(), Error>> {
+        self.calls.borrow_mut().push("terminate".into());
+        let _sent = self.events.send(Ok(sandbox::execution::ExecutionEvent::Exited(
+            sandbox::execution::ExitStatus { code: 143 },
+        )));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn kill(&self) -> LocalFuture<'_, Result<(), Error>> {
+        self.calls.borrow_mut().push("kill".into());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A connection to a guest's port whose server echoes what it is sent, then closes once the client has.
+struct EchoConnection;
+
+impl GuestBytes for EchoConnection {
+    fn relay<'a>(
+        self: Box<Self>,
+        mut reader: Box<dyn tokio::io::AsyncRead + Unpin + 'a>,
+        mut writer: Box<dyn tokio::io::AsyncWrite + Unpin + 'a>,
+    ) -> LocalFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            tokio::io::copy(&mut reader, &mut writer).await?;
+            writer.shutdown().await?;
+            Ok(())
+        })
+    }
+}
+
+impl StreamApi for FakeStreams {
+    fn attach_session<'a>(
+        &'a self,
+        agent: &'a str,
+        name: &'a agent::sessions::SessionName,
+        size: sandbox::terminal::TerminalSize,
+    ) -> LocalFuture<'a, Result<(agent::sessions::Session, Program), Error>> {
+        Box::pin(async move {
+            let terminal = self.start(agent, size)?;
+            let session = serde_json::from_value(serde_json::json!({
+                "id": "00000000-0000-0000-0000-000000000001",
+                "agentId": "00000000-0000-0000-0000-000000000002",
+                "agent": agent,
+                "name": name,
+                "harness": "claudeCode",
+                "createdAt": "2026-08-25T00:00:00Z",
+                "status": {"state": "waitingForInput", "lifecycle": {"state": "running"}}
+            }))
+            .expect("test session");
+            Ok((session, terminal))
+        })
+    }
+
+    fn open_terminal<'a>(
+        &'a self,
+        agent: &'a str,
+        spec: TerminalSpec,
+        size: sandbox::terminal::TerminalSize,
+    ) -> LocalFuture<'a, Result<Program, Error>> {
+        Box::pin(async move {
+            let terminal = self.start(agent, size)?;
+            self.calls.borrow_mut().push(format!(
+                "open {} {:?} {:?}",
+                spec.command.join(" "),
+                spec.environment,
+                spec.working_directory
+            ));
+            Ok(terminal)
+        })
+    }
+
+    /// Starts a command that, without input, prints its command line and runs until it is stopped, and with input
+    /// echoes it, as [`FakeStdin`] says.
+    fn exec<'a>(
+        &'a self,
+        agent: &'a str,
+        command: &'a [String],
+        input: bool,
+    ) -> LocalFuture<'a, Result<Program, Error>> {
+        use sandbox::execution::ExecutionEvent;
+        Box::pin(async move {
+            if agent == "missing" {
+                return Err(Error::NotFound);
+            }
+            self.calls
+                .borrow_mut()
+                .push(format!("exec {} input={input}", command.join(" ")));
+            let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+            if !input {
+                let _sent = events.send(Ok(ExecutionEvent::Stdout(command.join(" ").into())));
+            }
+            self.commands.borrow_mut().push(events.clone());
+            let stdin = input.then(|| {
+                if self.deaf {
+                    Rc::new(DeafStdin) as Rc<dyn sandbox::execution::ExecutionInput>
+                } else {
+                    Rc::new(FakeStdin { events: events.clone() }) as Rc<dyn sandbox::execution::ExecutionInput>
+                }
+            });
+            Ok(Program::execution(
+                stdin,
+                received(receiver),
+                Box::new(FakeCommand {
+                    events,
+                    calls: self.calls.clone(),
+                }),
+            ))
+        })
+    }
+
+    /// Connects to port 8080, where [`EchoConnection`] listens, and to no other.
+    fn dial<'a>(
+        &'a self,
+        agent: &'a str,
+        port: u16,
+        sandbox: Option<&'a ::sandbox::SandboxId>,
+    ) -> LocalFuture<'a, Result<Box<dyn GuestBytes>, Error>> {
+        Box::pin(async move {
+            let in_sandbox = sandbox.map_or_else(String::new, |sandbox| format!(" in {sandbox}"));
+            self.calls.borrow_mut().push(format!("dial {agent}:{port}{in_sandbox}"));
+            if port != 8080 {
+                return Err(Error::Invalid(format!("nothing listens on port {port}")));
+            }
+            Ok(Box::new(EchoConnection) as Box<dyn GuestBytes>)
+        })
+    }
+
+    /// Runs the sign-in in a terminal, whose credential is all it shows.
+    fn sign_in<'a>(
+        &'a self,
+        agent: &'a str,
+        sign_in: agent::sign_in::SandboxSignIn,
+        size: sandbox::terminal::TerminalSize,
+        keep: KeepCredential,
+    ) -> LocalFuture<'a, Result<Program, Error>> {
+        Box::pin(async move {
+            let program = self.start(agent, size)?;
+            self.calls
+                .borrow_mut()
+                .push(format!("sign in to {} in {agent}", sign_in.definition));
+            let (keeping, kept) = (self.keeping.clone(), self.kept.clone());
+            let (reads_its_agent, agent) = (self.reads_its_agent.clone(), agent.to_owned());
+            Ok(program.finishing(agent::sign_in::Shown::new(1024), |shown| {
+                Box::pin(async move {
+                    if let Some(keeping) = keeping {
+                        keeping.notified().await;
+                    }
+                    if let Some(control_plane) = reads_its_agent {
+                        let there = control_plane.get(&agent).await;
+                        if !there.is_ok_and(|agent| agent.metadata.deletion_timestamp.is_none()) {
+                            let ended = Ended::NotKept("the sign-in's agent is gone".into());
+                            kept.borrow_mut().push(ended.clone());
+                            return ended;
+                        }
+                    }
+                    let credential = zeroize::Zeroizing::new(String::from_utf8_lossy(shown.as_bytes()).into_owned());
+                    let ended = keep(credential)
+                        .await
+                        .map_or_else(|error| Ended::NotKept(error.to_string()), Ended::SignedIn);
+                    kept.borrow_mut().push(ended.clone());
+                    ended
+                })
+            }))
+        })
+    }
+
+    fn upgrade_blockers(&self) -> Vec<String> {
+        self.upgrade_blockers.clone()
+    }
+}
+
+fn api_with_streams(streams: FakeStreams) -> (ApiFixture, Rc<FakeStreams>) {
+    let streams = Rc::new(streams);
+    let fixture = api_serving(
+        Rc::new(ControlPlane::new(
+            Rc::new(InMemoryAgentStore::new()),
+            Rc::new(IgnoreNotifications),
+        )),
+        None,
+        Some(streams.clone()),
+    );
+    (fixture, streams)
+}
+
+/// A client of `fixture`'s server over the socket agentd listens on, rather than a stream in memory, for what the
+/// system's sockets decide, such as how a connection's end reaches the other side. The directory holds the socket.
+async fn over_socket(fixture: &ApiFixture) -> (Client, tempfile::TempDir) {
+    // Not the system's temporary directory, since Windows can refuse to connect to a socket under the user's
+    // `AppData`, where that is. Short names keep the path within what a socket's address holds.
+    let directory = tempfile::Builder::new()
+        .prefix("s")
+        .rand_bytes(4)
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("a directory for the socket");
+    let path = directory.path().join("s");
+    let server = fixture.server.clone();
+    let serving = path.clone();
+    let mut serve = tokio::task::spawn_local(async move { server.serve_path(&serving).await });
+    let client = Client::for_path(path);
+    let listening = async {
+        while client.health().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        () = listening => {}
+        stopped = &mut serve => panic!("the server stopped: {stopped:?}"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the server does not listen within 5 s"),
+    }
+    (client, directory)
+}
+
+fn session_name(name: &str) -> agent::sessions::SessionName {
+    agent::sessions::SessionName::new(name).expect("session name")
+}
+
+fn terminal_size(rows: u16, columns: u16) -> sandbox::terminal::TerminalSize {
+    sandbox::terminal::TerminalSize::new(rows, columns).expect("terminal size")
+}
+
+const fn drew(bytes: &'static [u8]) -> Output {
+    Output::Bytes(bytes::Bytes::from_static(bytes))
+}
+
+#[tokio::test(flavor = "local")]
+async fn an_attached_session_relays_its_terminal_from_the_first_byte() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        greeting: Some(b"welcome"),
+        ..FakeStreams::default()
+    });
+
+    let (session, terminal) = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect("attach");
+    assert_eq!(session.name.as_str(), "main");
+    let (mut input, mut output) = terminal.split();
+    // Drawn before the client read anything, so it arrived with the response.
+    assert_eq!(output.next().await.expect("output"), drew(b"welcome"));
+
+    input.resize(terminal_size(50, 132)).await.expect("resize");
+    input.input(bytes::Bytes::from_static(b"ls\r")).await.expect("input");
+    assert_eq!(output.next().await.expect("echo"), drew(b"ls\r"));
+    assert_eq!(streams.calls(), ["start 24x80", "resize 50x132"]);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_detach_puts_the_terminal_back_then_says_it_detached() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let (_session, terminal) = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect("attach");
+    let (mut input, mut output) = terminal.split();
+
+    input.detach().await.expect("detach");
+
+    assert_eq!(output.next().await.expect("last output"), drew(b"bye"));
+    assert_eq!(
+        output.next().await.expect("ended"),
+        Output::Ended(Ended::Detached),
+        "tmux's code 1 after SIGTERM is a detach, as agentd asked for it"
+    );
+    let closed = output.next().await.expect_err("nothing follows");
+    assert!(matches!(&closed, Error::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof));
+    assert_eq!(streams.calls(), ["start 24x80", "terminate"]);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_program_that_exits_by_itself_says_its_code() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let (_session, terminal) = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect("attach");
+    let (_input, mut output) = terminal.split();
+
+    streams.programs.borrow()[0]
+        .send(Ok(sandbox::terminal::TerminalEvent::Exited(
+            sandbox::execution::ExitStatus { code: 3 },
+        )))
+        .expect("program");
+
+    assert_eq!(output.next().await.expect("ended"), Output::Ended(Ended::Exited(3)));
+    assert_eq!(streams.calls(), ["start 24x80"]);
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_client_that_goes_away_detaches_and_a_stubborn_program_is_killed() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        stubborn: true,
+        ..FakeStreams::default()
+    });
+    let spec = TerminalSpec {
+        command: vec!["bash".into(), "-l".into()],
+        ..TerminalSpec::default()
+    };
+    let terminal = fixture
+        .client
+        .open_terminal("worker", spec, terminal_size(24, 80))
+        .await
+        .expect("open");
+
+    drop(terminal);
+
+    streams.wait_for("terminate").await;
+    let asked = tokio::time::Instant::now();
+    streams.wait_for("kill").await;
+    assert!(asked.elapsed() >= Duration::from_secs(2), "the program had its grace");
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_terminal_of_its_own_carries_its_command_environment_and_folder() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let spec = TerminalSpec {
+        command: vec!["bash".into(), "-l".into()],
+        environment: [("TERM".to_owned(), "xterm-256color".to_owned())].into(),
+        working_directory: Some("/work".into()),
+    };
+
+    let _terminal = fixture
+        .client
+        .open_terminal("worker", spec, terminal_size(30, 100))
+        .await
+        .expect("open");
+
+    assert_eq!(
+        streams.calls(),
+        [
+            "start 30x100",
+            r#"open bash -l {"TERM": "xterm-256color"} Some("/work")"#
+        ]
+    );
+    let error = fixture
+        .client
+        .open_terminal("worker", TerminalSpec::default(), terminal_size(30, 100))
+        .await
+        .expect_err("no command");
+    assert!(
+        matches!(&error, Error::Rpc(error) if error.is_invalid_params()),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_dial_names_what_it_connects_to_and_refuses_a_kind_it_does_not_know() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let (mut raw_client, raw_server) = tokio::io::duplex(4096);
+    let api = fixture.server.clone();
+    tokio::task::spawn_local(async move {
+        let _ignored = api.serve_connection(raw_server).await;
+    });
+    let mut reader = BufReader::new(&mut raw_client);
+    for (id, params, expected) in [
+        (
+            1,
+            r#"{"name":"worker","target":{"unix":{"path":"/run/app.sock"}}}"#,
+            "unknown variant `unix`",
+        ),
+        (2, r#"{"name":"worker","port":8080}"#, "unknown field `port`"),
+        (
+            3,
+            r#"{"name":"worker","target":{"tcp":{"port":8080,"host":"10.0.0.1"}}}"#,
+            "unknown field `host`",
+        ),
+        (
+            4,
+            r#"{"name":"worker","target":{"tcp":{"port":0}}}"#,
+            "port must not be zero",
+        ),
+    ] {
+        let request = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"agents.v1.dial","params":{params}}}"#);
+        reader
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        reader.read_line(&mut response).await.expect("read response");
+        let response: serde_json::Value = serde_json::from_str(&response).expect("JSON-RPC response");
+        assert_eq!(response["error"]["code"], -32602, "{params}: {response}");
+        let message = response["error"]["message"].as_str().expect("message");
+        assert!(message.contains(expected), "{params}: {message}");
+    }
+    assert!(streams.calls.borrow().is_empty(), "nothing is dialed");
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_refused_terminal_leaves_the_connection_serving_json() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let (mut raw_client, raw_server) = tokio::io::duplex(4096);
+    let api = fixture.server.clone();
+    tokio::task::spawn_local(async move {
+        let _ignored = api.serve_connection(raw_server).await;
+    });
+    let mut reader = BufReader::new(&mut raw_client);
+    for (id, method, params, code) in [
+        (
+            1,
+            "sessions.v1.attach",
+            r#"{"agent":"missing","name":"main","size":{"rows":24,"columns":80}}"#,
+            -32004,
+        ),
+        (
+            2,
+            "sessions.v1.attach",
+            r#"{"agent":"worker","name":"main","size":{"rows":0,"columns":80}}"#,
+            -32602,
+        ),
+        (
+            3,
+            "agents.v1.terminal",
+            r#"{"name":"worker","command":["bash"],"size":{"rows":24,"columns":0}}"#,
+            -32602,
+        ),
+    ] {
+        let request = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#);
+        reader
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        reader.read_line(&mut response).await.expect("read response");
+        let response: serde_json::Value = serde_json::from_str(&response).expect("JSON-RPC response");
+        assert_eq!(response["error"]["code"], code, "{response}");
+    }
+
+    reader
+        .get_mut()
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"control.v1.health\"}\n")
+        .await
+        .expect("write request");
+    let mut response = String::new();
+    reader.read_line(&mut response).await.expect("read response");
+    let response: serde_json::Value = serde_json::from_str(&response).expect("JSON-RPC response");
+    assert_eq!(response["id"], 4, "{response}");
+    assert!(response["result"]["protocolVersion"].is_string(), "{response}");
+    assert_eq!(streams.calls(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "local")]
+async fn an_agentd_without_terminals_says_so() {
+    let fixture = api();
+    let error = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect_err("no terminals");
+    assert!(matches!(&error, Error::Rpc(error) if error.code == -32601), "{error:?}");
+}
+
+#[tokio::test(flavor = "local")]
+async fn no_stream_opens_while_agentd_prepares_for_an_upgrade() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let readiness_gate = Rc::new(Notify::new());
+    *fixture.upgrade_gates.readiness.borrow_mut() = Some(readiness_gate.clone());
+    let shutdown_client = Client::new(Rc::new(InProcessConnector {
+        server: fixture.server.clone(),
+    }));
+    let checking = fixture.upgrade_gates.readiness_started.notified();
+    let shutdown = tokio::task::spawn_local(async move { shutdown_client.shutdown_for_upgrade().await });
+    checking.await;
+
+    let attached = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect_err("preparing for an upgrade");
+    let dialed = fixture
+        .client
+        .dial("worker", DialTarget::Tcp { port: 8080 }, None)
+        .await
+        .expect_err("preparing for an upgrade");
+
+    for error in [attached, dialed] {
+        assert!(matches!(&error, Error::Rpc(error) if error.code == -32010), "{error:?}");
+    }
+    assert_eq!(streams.calls(), Vec::<String>::new());
+    // Its second look at the sessions goes through without waiting.
+    *fixture.upgrade_gates.readiness.borrow_mut() = None;
+    readiness_gate.notify_one();
+    shutdown.await.expect("shutdown task").expect("shutdown");
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_running_program_holds_an_upgrade_back() {
+    let (fixture, _streams) = api_with_streams(FakeStreams {
+        upgrade_blockers: vec!["agent/worker (a program running)".into()],
+        ..FakeStreams::default()
+    });
+
+    let error = fixture
+        .client
+        .shutdown_for_upgrade()
+        .await
+        .expect_err("a running program blocks shutdown");
+
+    assert!(
+        matches!(&error, Error::Rpc(error) if error.is_invalid_params() && error.message.contains("agent/worker (a program running)")),
+        "{error:?}"
+    );
+    fixture.client.health().await.expect("daemon remains available");
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn agentd_stopping_ends_a_terminal_and_says_why() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let spec = TerminalSpec {
+        command: vec!["bash".into()],
+        ..TerminalSpec::default()
+    };
+    let terminal = fixture
+        .client
+        .open_terminal("worker", spec, terminal_size(24, 80))
+        .await
+        .expect("open");
+    let (_input, mut output) = terminal.split();
+
+    fixture.client.shutdown_for_upgrade().await.expect("shutdown");
+
+    assert_eq!(output.next().await.expect("last output"), drew(b"bye"));
+    assert_eq!(
+        output.next().await.expect("ended"),
+        Output::Ended(Ended::Error("agentd is stopping".into()))
+    );
+    assert!(streams.calls().contains(&"terminate".to_owned()));
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_program_that_takes_no_input_still_draws_and_can_be_detached() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        deaf: true,
+        ..FakeStreams::default()
+    });
+    let (_session, terminal) = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect("attach");
+    let (mut input, mut output) = terminal.split();
+
+    input.input(bytes::Bytes::from_static(b"pasted")).await.expect("input");
+    streams.programs.borrow()[0]
+        .send(Ok(sandbox::terminal::TerminalEvent::Output(bytes::Bytes::from_static(
+            b"busy",
+        ))))
+        .expect("program");
+    assert_eq!(output.next().await.expect("output"), drew(b"busy"));
+
+    input.detach().await.expect("detach");
+    assert_eq!(output.next().await.expect("last output"), drew(b"bye"));
+    assert_eq!(output.next().await.expect("ended"), Output::Ended(Ended::Detached));
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_client_still_leaves_after_more_input_than_a_program_that_takes_none_is_held_for() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        deaf: true,
+        ..FakeStreams::default()
+    });
+    let (_session, terminal) = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect("attach");
+    let (mut input, output) = terminal.split();
+
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        input.input(bytes::Bytes::from(vec![b'x'; 1024 * 1024])),
+    )
+    .await
+    .expect("agentd reads the client's frames again")
+    .expect("input");
+    drop((input, output));
+
+    streams.wait_for("terminate").await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_paste_behind_a_slow_resize_reaches_the_program_whole() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        resize_takes: Duration::from_secs(6),
+        ..FakeStreams::default()
+    });
+    let (_session, terminal) = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect("attach");
+    let (mut input, mut output) = terminal.split();
+    input.resize(terminal_size(30, 100)).await.expect("resize");
+    streams.wait_for("resize 30x100").await;
+    // Most of the program's time for a full queue would be gone if it counted from the resize.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+
+    let pasted = 256 * 1024;
+    let echoed = async {
+        let mut echoed = 0;
+        while echoed < pasted {
+            match output.next().await.expect("output") {
+                Output::Bytes(bytes) => echoed += bytes.len(),
+                Output::ErrorBytes(_) => panic!("a terminal has no error output"),
+                Output::Ended(ended) => panic!("the terminal ended: {ended:?}"),
+            }
+        }
+        echoed
+    };
+    let (sent, echoed) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(input.input(bytes::Bytes::from(vec![b'x'; pasted])), echoed)
+    })
+    .await
+    .expect("the program takes the whole paste");
+    sent.expect("input");
+    assert_eq!(echoed, pasted);
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_sandbox_that_does_not_answer_still_has_its_program_killed() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        hung: true,
+        ..FakeStreams::default()
+    });
+    let (_session, terminal) = fixture
+        .client
+        .attach_session("worker", session_name("main"), terminal_size(24, 80))
+        .await
+        .expect("attach");
+    drop(terminal);
+
+    streams.wait_for("terminate").await;
+    streams.wait_for("kill").await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_client_that_stops_reading_does_not_keep_agentd_from_stopping() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        stubborn: true,
+        ..FakeStreams::default()
+    });
+    let spec = TerminalSpec {
+        command: vec!["yes".into()],
+        ..TerminalSpec::default()
+    };
+    let _unread = fixture
+        .client
+        .open_terminal("worker", spec, terminal_size(24, 80))
+        .await
+        .expect("open");
+    // Far more than the connection holds, so the relay waits on the client.
+    for _ in 0..32 {
+        streams.programs.borrow()[0]
+            .send(Ok(sandbox::terminal::TerminalEvent::Output(bytes::Bytes::from(
+                vec![b'y'; 64 * 1024],
+            ))))
+            .expect("program");
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    fixture.client.shutdown_for_upgrade().await.expect("shutdown");
+
+    streams.wait_for("terminate").await;
+    streams.wait_for("kill").await;
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_command_keeps_its_output_and_error_apart_and_ends_with_its_code() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let command = fixture
+        .client
+        .exec("worker", vec!["cat".into()], true)
+        .await
+        .expect("exec");
+    let (mut input, mut output) = command.split();
+
+    input.input(bytes::Bytes::from_static(b"hello")).await.expect("input");
+    assert_eq!(output.next().await.expect("output"), drew(b"hello"));
+    input.end_of_input().await.expect("end of input");
+    assert_eq!(
+        output.next().await.expect("error output"),
+        Output::ErrorBytes(bytes::Bytes::from_static(b"end of input"))
+    );
+    assert_eq!(output.next().await.expect("ended"), Output::Ended(Ended::Exited(3)));
+    assert_eq!(streams.calls(), ["exec cat input=true"]);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_command_without_input_refuses_what_only_input_or_a_terminal_takes() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    for (refused, name) in [(Some(bytes::Bytes::from_static(b"x")), "input"), (None, "resize")] {
+        let command = fixture
+            .client
+            .exec("worker", vec!["sleep".into(), "1".into()], false)
+            .await
+            .expect("exec");
+        let (mut input, mut output) = command.split();
+        assert_eq!(output.next().await.expect("output"), drew(b"sleep 1"));
+        match refused {
+            Some(bytes) => input.input(bytes).await.expect("input"),
+            None => input.resize(terminal_size(24, 80)).await.expect("resize"),
+        }
+        assert_eq!(
+            output.next().await.expect("ended"),
+            Output::Ended(Ended::Error(format!(
+                "the client sent a frame this stream does not take: {name}"
+            )))
+        );
+    }
+    assert_eq!(
+        streams.calls(),
+        [
+            "exec sleep 1 input=false",
+            "terminate",
+            "exec sleep 1 input=false",
+            "terminate"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn closing_a_commands_connection_ends_the_command() {
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let command = fixture
+        .client
+        .exec("worker", vec!["cat".into()], true)
+        .await
+        .expect("exec");
+
+    drop(command);
+
+    streams.wait_for("terminate").await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn closing_a_commands_connection_ends_the_command_while_its_input_waits() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        deaf: true,
+        ..FakeStreams::default()
+    });
+    let command = fixture
+        .client
+        .exec("worker", vec!["sleep".into()], true)
+        .await
+        .expect("exec");
+    let (mut input, output) = command.split();
+    // More than the relay holds, so it stops reading the client.
+    let piece = bytes::Bytes::from(vec![b'x'; 16 * 1024]);
+    for _ in 0..8 {
+        let sent = tokio::time::timeout(Duration::from_secs(1), input.input(piece.clone())).await;
+        if sent.is_err() {
+            break;
+        }
+    }
+
+    drop((input, output));
+
+    streams.wait_for("terminate").await;
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_command_that_leaves_its_input_unread_ends_with_its_code_over_agentds_socket() {
+    let (fixture, streams) = api_with_streams(FakeStreams {
+        deaf: true,
+        ..FakeStreams::default()
+    });
+    let (client, _directory) = over_socket(&fixture).await;
+    let command = client.exec("worker", vec!["head".into()], true).await.expect("exec");
+    let (mut input, mut output) = command.split();
+    // More than the relay holds, so agentd has input it never read when the command exits.
+    let piece = bytes::Bytes::from(vec![b'x'; 16 * 1024]);
+    for _ in 0..8 {
+        if tokio::time::timeout(Duration::from_secs(1), input.input(piece.clone()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    streams.commands.borrow()[0]
+        .send(Ok(sandbox::execution::ExecutionEvent::Exited(
+            sandbox::execution::ExitStatus { code: 3 },
+        )))
+        .expect("command");
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Output::Ended(ended) = output.next().await? {
+                return Ok::<_, Error>(ended);
+            }
+        }
+    })
+    .await
+    .expect("the command's end within 5 s");
+    assert_eq!(ended.expect("how the command ended"), Ended::Exited(3));
+    drop(input);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_connection_to_a_port_passes_on_each_end_over_agentds_socket() {
+    use tokio::io::AsyncReadExt as _;
+    let (fixture, _streams) = api_with_streams(FakeStreams::default());
+    let (client, _directory) = over_socket(&fixture).await;
+    let mut connection = client
+        .dial("worker", DialTarget::Tcp { port: 8080 }, None)
+        .await
+        .expect("dial");
+
+    connection.write_all(b"ping").await.expect("write");
+    connection.shutdown().await.expect("end of what the client sends");
+    let mut echoed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), connection.read_to_end(&mut echoed))
+        .await
+        .expect("the guest's end within 5 s")
+        .expect("read until the guest closes");
+
+    assert_eq!(echoed, b"ping");
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_connection_to_a_port_carries_bytes_both_ways_and_its_end() {
+    use tokio::io::AsyncReadExt as _;
+    let (fixture, streams) = api_with_streams(FakeStreams::default());
+    let mut connection = fixture
+        .client
+        .dial("worker", DialTarget::Tcp { port: 8080 }, None)
+        .await
+        .expect("dial");
+
+    connection.write_all(b"GET / HTTP/1.0\r\n\r\n").await.expect("write");
+    connection.shutdown().await.expect("end of what the client sends");
+    let mut echoed = Vec::new();
+    connection
+        .read_to_end(&mut echoed)
+        .await
+        .expect("read until the guest closes");
+
+    assert_eq!(echoed, b"GET / HTTP/1.0\r\n\r\n");
+    let sandbox: ::sandbox::SandboxId = "00000000-0000-4000-8000-000000000001".parse().expect("a sandbox ID");
+    drop(
+        fixture
+            .client
+            .dial("worker", DialTarget::Tcp { port: 8080 }, Some(&sandbox))
+            .await
+            .expect("dial"),
+    );
+    assert_eq!(
+        streams.calls(),
+        [
+            "dial worker:8080",
+            "dial worker:8080 in 00000000-0000-4000-8000-000000000001"
+        ]
+    );
+    let refused = fixture
+        .client
+        .dial("worker", DialTarget::Tcp { port: 9 }, None)
+        .await
+        .expect_err("nothing listens");
+    assert!(refused.to_string().contains("nothing listens on port 9"), "{refused}");
+    let error = fixture
+        .client
+        .dial("worker", DialTarget::Tcp { port: 0 }, None)
+        .await
+        .expect_err("port 0");
+    assert!(
+        matches!(&error, Error::Rpc(error) if error.is_invalid_params()),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_sign_in_keeps_its_credential_though_its_client_leaves_while_it_does() {
+    use sandbox::terminal::TerminalEvent;
+    let fixture = bundled::Fixture::with_internal_sign_ins(&["sign-in-github"]);
+    let keeping = Rc::new(Notify::new());
+    let streams = Rc::new(FakeStreams {
+        keeping: Some(keeping.clone()),
+        reads_its_agent: Some(fixture.control_plane.clone()),
+        ..FakeStreams::default()
+    });
+    let api = api_serving(fixture.control_plane.clone(), None, Some(streams.clone()));
+    let (ran, lease) = api.client.run_sign_in("sign-in-github").await.expect("sign-in agent");
+    let agent = ran.agent.metadata.name;
+    let keep = agent::sign_in::Keep::Github {
+        login: "bots".into(),
+        user: None,
+    };
+    let terminal = api
+        .client
+        .sign_in(&agent, keep, terminal_size(24, 80))
+        .await
+        .expect("sign in");
+    let program = streams.programs.borrow()[0].clone();
+    program
+        .send(Ok(TerminalEvent::Output(bytes::Bytes::from_static(
+            b"github_pat_FAKE_good",
+        ))))
+        .expect("program");
+    program
+        .send(Ok(TerminalEvent::Exited(sandbox::execution::ExitStatus { code: 0 })))
+        .expect("program");
+
+    // As when agentctl exits, which closes both the stream and its lease on the agent.
+    drop((terminal, lease));
+    streams.wait_for("kill").await;
+    // Past the time agentd gives a program it killed, after which it stops relaying it.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let error = api
+        .client
+        .shutdown_for_upgrade()
+        .await
+        .expect_err("a sign-in being kept blocks an upgrade");
+    assert!(
+        error.to_string().contains(&format!("agent/{agent} (signing in)")),
+        "{error}"
+    );
+    keeping.notify_one();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    assert!(
+        matches!(streams.kept.borrow().as_slice(), [Ended::SignedIn(_)]),
+        "{:?}",
+        streams.kept.borrow()
+    );
+    let gone = fixture.control_plane.get(&agent).await;
+    assert!(
+        gone.as_ref()
+            .map_or(true, |agent| agent.metadata.deletion_timestamp.is_some()),
+        "the sign-in agent is deleted once kept: {gone:?}"
+    );
+    api.client
+        .shutdown_for_upgrade()
+        .await
+        .expect("nothing holds the upgrade back once the sign-in is kept");
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_sign_in_keeps_its_credential_in_agentd_and_says_what_it_kept() {
+    use agent::sign_in::{Keep, Kept};
+    use sandbox::terminal::TerminalEvent;
+    let fixture = bundled::Fixture::with_internal_sign_ins(&["sign-in-github", "sign-in-codex"]);
+    let streams = Rc::new(FakeStreams::default());
+    let api = api_serving(fixture.control_plane.clone(), None, Some(streams.clone()));
+    let (ran, _lease) = api.client.run_sign_in("sign-in-github").await.expect("sign-in agent");
+    let agent = ran.agent.metadata.name;
+    let keep = |login: &str| Keep::Github {
+        login: login.into(),
+        user: None,
+    };
+
+    for (index, (shown, ended)) in [
+        (
+            "github_pat_FAKE_good",
+            Ended::SignedIn(Kept::Account(agent::accounts::Login::Github(agent::github::Login {
+                account: github_account("bots"),
+                missing_scopes: Vec::new(),
+            }))),
+        ),
+        (
+            "github_pat_FAKE_bad",
+            Ended::NotKept("GitHub rejected the token".into()),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let terminal = api
+            .client
+            .sign_in(&agent, keep("bots"), terminal_size(24, 80))
+            .await
+            .expect("sign in");
+        let (_input, mut output) = terminal.split();
+        let program = streams.programs.borrow()[index].clone();
+        program
+            .send(Ok(TerminalEvent::Output(bytes::Bytes::from_static(shown.as_bytes()))))
+            .expect("program");
+        program
+            .send(Ok(TerminalEvent::Exited(sandbox::execution::ExitStatus { code: 0 })))
+            .expect("program");
+        assert_eq!(
+            output.next().await.expect("output"),
+            Output::Bytes(bytes::Bytes::from_static(shown.as_bytes()))
+        );
+        assert_eq!(output.next().await.expect("ended"), Output::Ended(ended));
+    }
+    assert_eq!(
+        streams.calls(),
+        [
+            "start 24x80",
+            &format!("sign in to sign-in-github in {agent}"),
+            "start 24x80",
+            &format!("sign in to sign-in-github in {agent}"),
+        ]
+    );
+
+    let (codex, _lease) = api.client.run_sign_in("sign-in-codex").await.expect("sign-in agent");
+    let error = api
+        .client
+        .sign_in(&codex.agent.metadata.name, keep("bots"), terminal_size(24, 80))
+        .await
+        .expect_err("another sign-in's agent");
+    assert!(
+        error
+            .to_string()
+            .contains(r#"is not a sign-in agent run from "sign-in-github""#),
+        "{error}"
+    );
+    let error = api
+        .client
+        .sign_in("missing", keep("bots"), terminal_size(24, 80))
+        .await
+        .expect_err("no such agent");
+    assert!(matches!(&error, Error::Rpc(error) if error.code == -32004), "{error:?}");
+    assert_eq!(streams.calls().len(), 4, "no other sign-in started");
 }

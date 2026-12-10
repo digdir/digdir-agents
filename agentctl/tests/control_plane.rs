@@ -1905,10 +1905,11 @@ async fn nested_sandboxes_are_reported_in_a_condition_and_an_unmet_requirement_f
     assert_eq!(nested(&status), None, "an agent that asks for none reports none");
 }
 
-/// Reports `set_up` as what platform setup did.
+/// Reports `set_up` as what platform setup did, and counts its passes.
 #[derive(Default)]
 struct ReportingPlatform {
     set_up: RefCell<PlatformSetup>,
+    passes: Cell<usize>,
 }
 
 impl PlatformAdapter for ReportingPlatform {
@@ -1924,7 +1925,10 @@ impl PlatformAdapter for ReportingPlatform {
         _accounts: &'a agent::sandbox::AccountSetup,
         _steps: &'a sandbox::SandboxProgress,
     ) -> LocalFuture<'a, Result<PlatformSetup, Error>> {
-        Box::pin(async { Ok(self.set_up.borrow().clone()) })
+        Box::pin(async {
+            self.passes.set(self.passes.get() + 1);
+            Ok(self.set_up.borrow().clone())
+        })
     }
 }
 
@@ -2043,6 +2047,106 @@ async fn a_ready_agent_reports_a_missing_login_and_a_failed_workspace_clone_in_c
             Some((ConditionStatus::True, "Cloned".into())),
         ]
     );
+}
+
+/// The image clones its repositories after boot, so the pass that finds the agent ready often finds the clone still
+/// running, and nothing wakes the agent when it ends. Its outcome shows before the next periodic pass, in what
+/// `describe` and the TUI read.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_running_workspace_clone_is_looked_at_again_before_the_next_periodic_pass() {
+    use agent::sandbox::WorkspaceClone;
+
+    let changes = Changes::new();
+    let store = Rc::new(memory::InMemoryAgentStore::with_changes(changes.clone()));
+    let provider: Rc<dyn Provider> = Rc::new(MemoryProvider::new(Rc::new(sandbox_memory::Provider::new())));
+    let platform = Rc::new(ReportingPlatform::default());
+    let service = Service::new([provider], [platform.clone() as Rc<dyn PlatformAdapter>]).expect("Sandbox service");
+    let reconciler = Rc::new(Reconciler::new(
+        store.clone(),
+        Rc::new(service),
+        ProvisioningState::new(changes.clone()),
+    ));
+    let (controller, wakeup) = Controller::new(store.clone(), reconciler, NO_BACKGROUND_PASSES, Rc::new(|_, _| {}));
+    let task = tokio::task::spawn_local(controller.run());
+    let control_plane = ControlPlane::new(store.clone(), Rc::new(NotificationCounter::default()));
+    control_plane.apply(apply_request("worker")).await.expect("apply");
+    let workspace = async || {
+        let status = store.get_by_name("worker").await.expect("Agent").agent.status;
+        status
+            .conditions
+            .iter()
+            .find(|condition| condition.kind == Condition::WORKSPACE)
+            .map(|condition| (condition.status, condition.reason.clone()))
+    };
+
+    // Held to the end, since the controller stops once no one can wake it.
+    let convergence = Convergence::new(wakeup, store.clone(), changes);
+    platform.set_up.borrow_mut().workspace = Some(WorkspaceClone::Cloning);
+    convergence
+        .converge("worker", WaitPolicy::UntilConverged)
+        .await
+        .expect("the agent is ready while it clones");
+    assert_eq!(workspace().await, Some((ConditionStatus::Unknown, "Cloning".into())));
+
+    platform.set_up.borrow_mut().workspace = Some(WorkspaceClone::Failed);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        workspace().await,
+        Some((ConditionStatus::False, "CloneFailed".into())),
+        "the failed clone shows before the periodic pass, {NO_BACKGROUND_PASSES:?} after the last"
+    );
+
+    let passes = platform.passes.get();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        platform.passes.get(),
+        passes,
+        "an agent whose clone has ended waits for the periodic pass again"
+    );
+    assert!(!task.is_finished(), "the controller still runs");
+    task.abort();
+}
+
+/// A pass that starts before a recheck is due, such as the one `agentctl github login` wakes, replaces it, so an
+/// agent whose clone that pass saw end is not set up once more for nothing.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_pass_that_starts_before_a_workspace_recheck_replaces_it() {
+    use agent::sandbox::WorkspaceClone;
+
+    let changes = Changes::new();
+    let store = Rc::new(memory::InMemoryAgentStore::with_changes(changes.clone()));
+    let provider: Rc<dyn Provider> = Rc::new(MemoryProvider::new(Rc::new(sandbox_memory::Provider::new())));
+    let platform = Rc::new(ReportingPlatform::default());
+    let service = Service::new([provider], [platform.clone() as Rc<dyn PlatformAdapter>]).expect("Sandbox service");
+    let reconciler = Rc::new(Reconciler::new(
+        store.clone(),
+        Rc::new(service),
+        ProvisioningState::new(changes.clone()),
+    ));
+    let (controller, wakeup) = Controller::new(store.clone(), reconciler, NO_BACKGROUND_PASSES, Rc::new(|_, _| {}));
+    let task = tokio::task::spawn_local(controller.run());
+    let control_plane = ControlPlane::new(store.clone(), Rc::new(NotificationCounter::default()));
+    control_plane.apply(apply_request("worker")).await.expect("apply");
+    let convergence = Convergence::new(wakeup, store.clone(), changes);
+    platform.set_up.borrow_mut().workspace = Some(WorkspaceClone::Cloning);
+    convergence
+        .converge("worker", WaitPolicy::UntilConverged)
+        .await
+        .expect("the agent is ready while it clones");
+
+    platform.set_up.borrow_mut().workspace = Some(WorkspaceClone::Cloned);
+    convergence
+        .converge("worker", WaitPolicy::FirstPass)
+        .await
+        .expect("a pass before the recheck is due");
+    let passes = platform.passes.get();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        platform.passes.get(),
+        passes,
+        "the recheck the earlier pass asked for was replaced"
+    );
+    task.abort();
 }
 
 /// The skills setup placed are recorded with the sandbox they are in, for the next pass to remove those the agent no
@@ -2953,15 +3057,13 @@ async fn waiting(failures: impl IntoIterator<Item = PlannedFailure>, interval: D
     let backend = Rc::new(sandbox_memory::Provider::new());
     let provider: Rc<dyn Provider> = Rc::new(PlannedProvider::new(backend.clone(), failures));
     let provisioning = ProvisioningState::new(changes.clone());
-    let reconciler = Rc::new(Reconciler::new(
-        store.clone(),
-        sandbox_service(provider),
-        provisioning.clone(),
-    ));
+    let sandboxes = sandbox_service(provider);
+    let reconciler = Rc::new(Reconciler::new(store.clone(), sandboxes.clone(), provisioning.clone()));
     let (controller, wakeup) = Controller::new(store.clone(), reconciler, interval, Rc::new(|_, _| {}));
     let execution = Rc::new(ExecutionService::new(
         store.clone(),
         Convergence::new(wakeup.clone(), store.clone(), changes),
+        sandboxes,
     ));
     let task = tokio::task::spawn_local(controller.run());
     tokio::task::yield_now().await;
@@ -2997,6 +3099,56 @@ async fn execution_target_waits_for_agent_convergence() {
     assert_eq!(target.sandbox.provider().as_str(), "memory");
     assert!(target.sandbox.id().is_some());
     assert_eq!(fixture.backend.count(), 1);
+    fixture.task.abort();
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_connection_asked_for_in_one_sandbox_never_reaches_another() {
+    let fixture = waiting([], NO_BACKGROUND_PASSES).await;
+    fixture
+        .execution
+        .ensure("worker", WaitPolicy::FirstPass)
+        .await
+        .expect("ready execution target");
+    let another: ::sandbox::SandboxId = "00000000-0000-4000-8000-000000000001".parse().expect("a sandbox ID");
+
+    let Err(refused) = fixture.execution.dial("worker", 8080, Some(&another)).await else {
+        panic!("a connection reached another sandbox");
+    };
+
+    assert!(refused.to_string().contains("another sandbox"), "{refused}");
+    fixture.task.abort();
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_connection_reaches_the_sandbox_of_an_agent_that_is_no_longer_ready() {
+    let fixture = waiting([], NO_BACKGROUND_PASSES).await;
+    let target = fixture
+        .execution
+        .ensure("worker", WaitPolicy::FirstPass)
+        .await
+        .expect("ready execution target");
+    let record = fixture.store.get_by_name("worker").await.expect("stored agent");
+    let mut status = record.agent.status.clone();
+    status.conditions = vec![Condition {
+        kind: Condition::READY.into(),
+        status: ConditionStatus::False,
+        reason: "SetupFailed".into(),
+        message: "a later pass failed".into(),
+        last_transition_time: None,
+    }];
+    fixture
+        .store
+        .update_status(record.id, record.agent.metadata.generation, status)
+        .await
+        .expect("status");
+
+    let Err(error) = fixture.execution.dial("worker", 8080, target.sandbox.id()).await else {
+        panic!("the memory sandbox takes no connections");
+    };
+
+    // Only the sandbox refuses it, as the memory sandbox connects to no ports.
+    assert!(error.to_string().contains("cannot connect to ports"), "{error}");
     fixture.task.abort();
 }
 
@@ -4680,7 +4832,7 @@ async fn a_stop_recorded_while_an_execution_waits_refuses_it() {
     );
     let (controller, wakeup) = Controller::new(
         store.clone(),
-        Rc::new(reconciler(store.clone(), provider)),
+        Rc::new(reconciler(store.clone(), provider.clone())),
         NO_BACKGROUND_PASSES,
         Rc::new(|_, _| {}),
     );
@@ -4691,6 +4843,7 @@ async fn a_stop_recorded_while_an_execution_waits_refuses_it() {
     let execution = Rc::new(ExecutionService::new(
         store.clone(),
         Convergence::new(wakeup, store.clone(), changes),
+        sandbox_service(provider),
     ));
     let waited = tokio::task::spawn_local(async move { execution.ensure("worker", WaitPolicy::FirstPass).await });
     tokio::task::yield_now().await;

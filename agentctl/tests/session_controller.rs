@@ -10,7 +10,7 @@ use std::{
 };
 
 use agent::{
-    AgentId, Condition, ConditionStatus, Error, Status,
+    AgentId, Condition, ConditionStatus, Error, Recheck, Status,
     control_plane::{AgentRecord, AgentStore as _, Convergence, WaitPolicy},
     local::home::ControlPlaneHome,
     persistence,
@@ -53,7 +53,7 @@ struct BlockingAgentReady {
 }
 
 impl Reconcile<AgentId> for BlockingAgentReady {
-    fn reconcile(&self, id: AgentId) -> LocalFuture<'_, Result<(), Error>> {
+    fn reconcile(&self, id: AgentId) -> LocalFuture<'_, Result<Recheck, Error>> {
         Box::pin(async move {
             self.started.notify_one();
             self.release.notified().await;
@@ -83,7 +83,7 @@ impl Reconcile<AgentId> for BlockingAgentReady {
                     ),
                 )
                 .await
-                .map(drop)
+                .map(|_| Recheck::Periodically)
         })
     }
 }
@@ -93,17 +93,18 @@ struct MarkSessionReady(persistence::Database);
 struct NoopAgentReconcile;
 
 impl Reconcile<AgentId> for NoopAgentReconcile {
-    fn reconcile(&self, _id: AgentId) -> LocalFuture<'_, Result<(), Error>> {
-        Box::pin(async { Ok(()) })
+    fn reconcile(&self, _id: AgentId) -> LocalFuture<'_, Result<Recheck, Error>> {
+        Box::pin(async { Ok(Recheck::Periodically) })
     }
 }
 
 impl Reconcile<SessionId> for MarkSessionReady {
-    fn reconcile(&self, id: SessionId) -> LocalFuture<'_, Result<(), Error>> {
+    fn reconcile(&self, id: SessionId) -> LocalFuture<'_, Result<Recheck, Error>> {
         Box::pin(async move {
             self.0
                 .update_session_lifecycle(id, agent::sessions::Lifecycle::running(), 0)
                 .await
+                .map(|()| Recheck::Periodically)
         })
     }
 }
@@ -241,7 +242,7 @@ impl Provider for MemoryProvider {
 }
 
 impl Reconcile<SessionId> for BlockingReconcile {
-    fn reconcile(&self, id: SessionId) -> LocalFuture<'_, Result<(), Error>> {
+    fn reconcile(&self, id: SessionId) -> LocalFuture<'_, Result<Recheck, Error>> {
         Box::pin(async move {
             if id == self.slow {
                 assert_eq!(self.active_slow.replace(self.active_slow.get() + 1), 0);
@@ -253,7 +254,7 @@ impl Reconcile<SessionId> for BlockingReconcile {
                 }
                 self.active_slow.set(0);
             }
-            Ok(())
+            Ok(Recheck::Periodically)
         })
     }
 }
@@ -340,6 +341,8 @@ struct FakeRuntime {
     sent: RefCell<Vec<String>>,
     launches: RefCell<Vec<(Option<String>, Option<String>)>>,
     launch_tokens: RefCell<Vec<agent::sessions::LaunchToken>>,
+    /// The sessions a terminal was started for.
+    terminals: RefCell<Vec<String>>,
 }
 
 impl Default for FakeRuntime {
@@ -368,6 +371,7 @@ impl Default for FakeRuntime {
             sent: RefCell::default(),
             launches: RefCell::default(),
             launch_tokens: RefCell::default(),
+            terminals: RefCell::default(),
         }
     }
 }
@@ -501,12 +505,16 @@ impl agent::sessions::SessionRuntime for FakeRuntime {
         })
     }
 
-    fn attach<'a>(
+    fn terminal<'a>(
         &'a self,
-        _home: &'a std::path::Path,
-        _target: &'a agent::sessions::AttachTarget,
-    ) -> LocalFuture<'a, Result<(), Error>> {
-        Box::pin(async { Err(Error::Invalid("no terminal in tests".into())) })
+        session: &'a agent::sessions::Session,
+        sandbox: &'a SandboxHandle,
+        size: sandbox::terminal::TerminalSize,
+    ) -> LocalFuture<'a, Result<sandbox::terminal::StartedTerminalExecution, Error>> {
+        self.terminals.borrow_mut().push(session.name.to_string());
+        let spec = sandbox::execution::ExecutionSpec::command(sandbox::SandboxPath::new("/usr/bin/tmux"), []);
+        let request = sandbox::terminal::StartTerminalExecutionRequest::new(spec, size);
+        Box::pin(async move { Ok(sandbox.start_terminal_execution(request).await?) })
     }
 }
 
@@ -796,61 +804,26 @@ async fn prompt_waits_for_completion_and_turns_are_read_separately() {
 
 #[tokio::test(flavor = "local")]
 async fn prompt_wait_reports_a_failed_session_instead_of_hanging() {
-    const TOKEN: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
     let directory = TempDir::new().expect("temporary directory");
-    let (database, sandboxes, session) = running_session(&directory, TOKEN, true).await;
-    let session_store: Rc<dyn agent::sessions::SessionStore> = Rc::new(database.clone());
-    let agent_store: Rc<dyn agent::control_plane::AgentStore> = Rc::new(database.clone());
-    let (agent_controller, agent_wakeup) = agent::control_plane::Controller::new(
-        agent_store.clone(),
-        Rc::new(NoopAgentReconcile),
-        Duration::from_mins(1),
-        Rc::new(|_, error| panic!("unexpected agent reconciliation error: {error}")),
-    );
-    let (session_controller, session_wakeup) = agent::sessions::Controller::new(
-        session_store.clone(),
-        Rc::new(MarkSessionReady(database.clone())),
-        Duration::from_mins(1),
-        Rc::new(|_, error| panic!("unexpected session reconciliation error: {error}")),
-    );
-    let agent_task = tokio::task::spawn_local(agent_controller.run());
-    let session_task = tokio::task::spawn_local(session_controller.run());
-    let service = Rc::new(agent::sessions::Service::new(
-        session_store.clone(),
-        Rc::new(agent::sessions::AgentSandboxes::new(agent_store.clone(), sandboxes)),
-        Rc::new(FakeRuntime::default()),
-        Convergence::new(agent_wakeup, agent_store, Changes::new()),
-        session_wakeup,
-    ));
-    let name = SessionName::new("s1").expect("name");
-
-    let sending_service = service.clone();
-    let sending_name = name.clone();
-    let send = tokio::task::spawn_local(async move {
-        sending_service
-            .prompt(
-                "worker",
-                &sending_name,
-                "do the thing",
-                true,
-                Some(Duration::from_mins(1)),
-            )
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!send.is_finished());
-    // No activity report arrives; the lifecycle write itself wakes the wait.
-    session_store
-        .update_session_lifecycle(session.id, agent::sessions::Lifecycle::failed("harness exited"), 1)
+    let harness = ServiceHarness::start(&directory, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee").await;
+    let mut waiting = harness.prompt("do the thing");
+    harness.await_delivery(&mut waiting).await;
+    // No activity report arrives. The wait finds the failure on its next poll.
+    harness
+        .database
+        .update_session_lifecycle(
+            harness.session.id,
+            agent::sessions::Lifecycle::failed("harness exited"),
+            1,
+        )
         .await
         .expect("failed");
-    let error = send
+    let error = waiting
         .await
         .expect("send task")
         .expect_err("a failed session ends the wait");
     assert!(error.to_string().contains("harness exited"), "{error}");
-    agent_task.abort();
-    session_task.abort();
+    harness.finish();
 }
 
 #[tokio::test(flavor = "local")]
@@ -1052,6 +1025,26 @@ impl ServiceHarness {
         }
     }
 
+    /// Stops the harness after inactivity, as the session reconciler does, leaving the session Idle.
+    async fn stop_idle(&self) {
+        self.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+        let generation = self
+            .database
+            .activate_session(self.session.id)
+            .await
+            .expect("activation");
+        self.database
+            .update_session_lifecycle(self.session.id, agent::sessions::Lifecycle::idle(), generation)
+            .await
+            .expect("Idle session");
+        // An idle stop leaves no relaunch backoff behind.
+        self.database
+            .reset_session_launch_attempts(self.session.id)
+            .await
+            .expect("launch attempts");
+        self.runtime.present.set(false);
+    }
+
     /// Reports one activity event for the current launch, as the Platform API would.
     async fn report(&self, event: agent::sessions::ActivityEvent) {
         self.database
@@ -1173,6 +1166,70 @@ async fn upgrade_preflight_reports_work_and_terminal_attachments() {
             .expect("missing native ID")
             .warnings,
         ["session/worker/s1 will start a new conversation"]
+    );
+    harness.finish();
+}
+
+/// A session can report Working long after its turn is over, such as a Claude Code session that was never prompted
+/// or a Codex turn that failed without saying so. Such a session holds back an upgrade only while its harness moves.
+#[tokio::test(flavor = "local")]
+async fn upgrade_preflight_waits_only_for_a_working_session_that_moves() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start(&directory, "12121212-1212-4212-8212-121212121212").await;
+    harness
+        .database
+        .apply_session_activity_for_launch(
+            harness.session.id,
+            &harness.token,
+            uuid::Uuid::new_v4(),
+            agent::sessions::ActivityEvent::TurnStarted,
+            time::OffsetDateTime::now_utc() - time::Duration::hours(1),
+        )
+        .await
+        .expect("fold")
+        .expect("current launch");
+    assert_eq!(
+        harness
+            .database
+            .get_session(harness.session.id)
+            .await
+            .expect("session")
+            .status
+            .state,
+        agent::sessions::State::Working
+    );
+
+    harness.runtime.idle_seconds.set(3_600);
+    assert_eq!(
+        harness.service.upgrade_readiness().await.expect("quiet").blockers,
+        Vec::<String>::new(),
+        "a quiet harness is not working on a turn"
+    );
+
+    harness.runtime.idle_seconds.set(5);
+    assert_eq!(
+        harness.service.upgrade_readiness().await.expect("moving").blockers,
+        ["session/worker/s1 (working)"],
+        "a harness whose terminal moved recently is"
+    );
+
+    harness.runtime.idle_seconds.set(3_600);
+    harness
+        .database
+        .apply_session_activity_for_launch(
+            harness.session.id,
+            &harness.token,
+            uuid::Uuid::new_v4(),
+            agent::sessions::ActivityEvent::TurnStarted,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .expect("fold")
+        .expect("current launch");
+    assert_eq!(
+        harness.service.upgrade_readiness().await.expect("reporting").blockers,
+        ["session/worker/s1 (working)"],
+        "a harness that reported a moment ago is, however quiet its terminal"
     );
     harness.finish();
 }
@@ -2123,8 +2180,8 @@ async fn session_ensure_resolves_explicit_and_implicit_harnesses() {
         .await
         .expect("implicit default session");
 
-    assert_eq!(explicit.session.harness, agent::Harness::Codex);
-    assert_eq!(implicit.session.harness, agent::Harness::ClaudeCode);
+    assert_eq!(explicit.harness, agent::Harness::Codex);
+    assert_eq!(implicit.harness, agent::Harness::ClaudeCode);
 
     let conflict = service
         .ensure(
@@ -2179,11 +2236,9 @@ async fn a_session_on_an_agent_without_a_harness_is_refused_without_persisting()
 impl SelectionFixture {
     async fn ensure(&self, name: &str, request: SessionRequest) -> Result<agent::sessions::Session, Error> {
         let name = SessionName::new(name).expect("name");
-        let target = self
-            .service
+        self.service
             .ensure("worker", &name, request, WaitPolicy::FirstPass)
-            .await?;
-        Ok(target.session)
+            .await
     }
 }
 
@@ -2507,13 +2562,10 @@ async fn session_ensure_persists_intent_before_waiting_for_agent_convergence() {
         agent::sessions::LifecycleState::Starting
     );
     release.notify_one();
-    let target = ensure.await.expect("ensure task").expect("ready session");
+    let session = ensure.await.expect("ensure task").expect("ready session");
 
-    assert_eq!(target.session.name.as_str(), "s1");
-    assert_eq!(
-        target.session.status.lifecycle.state,
-        agent::sessions::LifecycleState::Running
-    );
+    assert_eq!(session.name.as_str(), "s1");
+    assert_eq!(session.status.lifecycle.state, agent::sessions::LifecycleState::Running);
     agent_task.abort();
     session_task.abort();
 }
@@ -3253,24 +3305,7 @@ async fn a_prompt_wait_outlasts_an_archive_that_has_not_stopped_the_harness() {
 async fn a_prompt_resumes_an_idle_session_and_delivers() {
     let directory = TempDir::new().expect("directory");
     let harness = ServiceHarness::start_reconciled(&directory, "a3a3a3a3-a3a3-4a3a-8a3a-a3a3a3a3a3a3").await;
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
-    let generation = harness
-        .database
-        .activate_session(harness.session.id)
-        .await
-        .expect("activation");
-    harness
-        .database
-        .update_session_lifecycle(harness.session.id, agent::sessions::Lifecycle::idle(), generation)
-        .await
-        .expect("Idle session");
-    // An idle stop leaves no relaunch backoff behind.
-    harness
-        .database
-        .reset_session_launch_attempts(harness.session.id)
-        .await
-        .expect("launch attempts");
-    harness.runtime.present.set(false);
+    harness.stop_idle().await;
     harness.runtime.ready_without_report.set(true);
 
     harness
@@ -3285,6 +3320,41 @@ async fn a_prompt_resumes_an_idle_session_and_delivers() {
         "the harness resumes its conversation"
     );
     assert_eq!(harness.runtime.sent.borrow().as_slice(), ["go on"]);
+    harness.finish();
+}
+
+/// A second prompt that arrives while the first one resumes the session waits for the resume
+/// instead of failing, since the harness takes input moments later.
+#[tokio::test(flavor = "local")]
+async fn a_prompt_to_a_resuming_session_waits_for_the_resume_and_delivers() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start_reconciled(&directory, "a4a4a4a4-a4a4-4a4a-8a4a-a4a4a4a4a4a4").await;
+    harness.stop_idle().await;
+    let prompt = |text: &'static str| {
+        let service = harness.service.clone();
+        let name = harness.session.name.clone();
+        tokio::task::spawn_local(async move { service.prompt("worker", &name, text, false, None).await })
+    };
+
+    let first = prompt("first");
+    harness.runtime.launch_started.notified().await;
+    let second = prompt("second");
+    // Let the second prompt see the session Resuming before the harness takes input.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    harness.runtime.ready_without_report.set(true);
+
+    first
+        .await
+        .expect("task")
+        .expect("the first prompt resumes the session");
+    second
+        .await
+        .expect("task")
+        .expect("the second prompt waits for the resume");
+    assert_eq!(harness.runtime.launches.borrow().len(), 1, "the session resumes once");
+    let mut sent = harness.runtime.sent.borrow().clone();
+    sent.sort();
+    assert_eq!(sent, ["first", "second"]);
     harness.finish();
 }
 
@@ -3557,4 +3627,80 @@ struct NoNotifications;
 
 impl agent::control_plane::Notifier for NoNotifications {
     fn notify(&self, _id: AgentId) {}
+}
+
+#[tokio::test(flavor = "local")]
+async fn an_attach_resumes_an_idle_session_and_starts_its_terminal() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start_reconciled(&directory, "a5a5a5a5-a5a5-4a5a-8a5a-a5a5a5a5a5a5").await;
+    harness.stop_idle().await;
+    harness.runtime.ready_without_report.set(true);
+
+    let (session, _sandbox, _terminal) = harness
+        .service
+        .attach(
+            "worker",
+            &harness.session.name,
+            sandbox::terminal::TerminalSize::DEFAULT,
+        )
+        .await
+        .expect("the attach resumes the session");
+
+    assert_eq!(session.status.lifecycle.state, agent::sessions::LifecycleState::Running);
+    assert_eq!(
+        harness.runtime.launches.borrow().as_slice(),
+        [(Some("native-0".to_owned()), None)],
+        "the harness resumes its conversation"
+    );
+    assert_eq!(harness.runtime.terminals.borrow().as_slice(), ["s1"]);
+    harness.finish();
+}
+
+#[tokio::test(flavor = "local")]
+async fn an_attach_to_an_archived_session_neither_resumes_it_nor_starts_a_terminal() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start_reconciled(&directory, "a6a6a6a6-a6a6-4a6a-8a6a-a6a6a6a6a6a6").await;
+    harness.stop_idle().await;
+    harness
+        .service
+        .set_archived("worker", &harness.session.name, true)
+        .await
+        .expect("archive");
+
+    let error = harness
+        .service
+        .attach(
+            "worker",
+            &harness.session.name,
+            sandbox::terminal::TerminalSize::DEFAULT,
+        )
+        .await
+        .expect_err("archived");
+
+    assert!(error.to_string().contains("is archived"), "{error}");
+    assert_eq!(harness.runtime.launches.borrow().len(), 0);
+
+    assert_eq!(harness.runtime.terminals.borrow().len(), 0);
+    harness.finish();
+}
+
+#[tokio::test(flavor = "local")]
+async fn an_attach_in_a_stopped_agent_is_refused() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start(&directory, "a7a7a7a7-a7a7-4a7a-8a7a-a7a7a7a7a7a7").await;
+    set_worker_run_state(&harness.database, agent::RunState::Stopped).await;
+
+    let error = harness
+        .service
+        .attach(
+            "worker",
+            &harness.session.name,
+            sandbox::terminal::TerminalSize::DEFAULT,
+        )
+        .await
+        .expect_err("nothing runs to attach to");
+
+    assert!(matches!(&error, Error::Stopped(name) if name == "worker"), "{error:?}");
+    assert_eq!(harness.runtime.terminals.borrow().len(), 0);
+    harness.finish();
 }

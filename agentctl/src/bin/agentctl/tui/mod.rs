@@ -20,7 +20,6 @@ use crossterm::event::{
     Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use futures_util::StreamExt as _;
-use sandbox::terminal::TerminalAttachOutcome;
 
 use crate::CommandResult;
 use crate::forward::{ForwardSpec, PortForward};
@@ -477,7 +476,7 @@ impl ActiveForwards {
             .find(|(name, forward)| {
                 *name == agent && forward.spec().guest_port == viewer.guest_port() && !forward.finished()
             })
-            .map(|(_, forward)| crate::launch::forward_url(forward.local_address(), forward.spec().guest_port))
+            .map(|(_, forward)| agent::launch::forward_url(forward.local_address(), forward.spec().guest_port))
     }
 
     fn entries(&self) -> Vec<ForwardEntry> {
@@ -589,7 +588,7 @@ fn spawn_ssh_check(inputs: Inputs, agent: String) {
 enum Outside {
     Editor {
         agent: String,
-        editor: crate::launch::Editor,
+        editor: agent::launch::Editor,
         launcher: Option<PathBuf>,
     },
     /// The agent's desktop, through a new forward.
@@ -618,7 +617,6 @@ fn spawn_open(
     outside: Outside,
     copy: bool,
 ) {
-    let home_path = home.path().to_path_buf();
     let socket_path = home.socket_path();
     tokio::task::spawn_local(async move {
         let client = Client::for_path(socket_path);
@@ -642,11 +640,11 @@ fn spawn_open(
                     (launch, format!("{} on {agent}", editor.label()), None)
                 }
                 Outside::Desktop { agent, viewer } => {
-                    let forward = desktop_forward(&client, home_path, &agent, viewer).await?;
-                    let url = crate::launch::forward_url(forward.local_address(), forward.spec().guest_port);
-                    (crate::launch::Launch::Url(url.clone()), url, Some((agent, forward)))
+                    let forward = desktop_forward(&client, &agent, viewer).await?;
+                    let url = agent::launch::forward_url(forward.local_address(), forward.spec().guest_port);
+                    (agent::launch::Launch::Url(url.clone()), url, Some((agent, forward)))
                 }
-                Outside::Forward(url) => (crate::launch::Launch::Url(url.clone()), url, None),
+                Outside::Forward(url) => (agent::launch::Launch::Url(url.clone()), url, None),
             };
             hand_over(launch, &what, forward, copy).await
         }
@@ -659,14 +657,14 @@ fn spawn_open(
 /// open here. Every address is a forward's, so when launching it fails the
 /// forward is kept, since its address still works, and the address is copied.
 async fn hand_over(
-    launch: crate::launch::Launch,
+    launch: agent::launch::Launch,
     what: &str,
     forward: Option<(String, PortForward)>,
     copy: bool,
 ) -> Result<OpenOutcome, String> {
     let url = match &launch {
-        crate::launch::Launch::Url(url) => Some(url.clone()),
-        crate::launch::Launch::Command { .. } => None,
+        agent::launch::Launch::Url(url) => Some(url.clone()),
+        agent::launch::Launch::Command { .. } | agent::launch::Launch::Console { .. } => None,
     };
     if let (Some(url), true) = (&url, copy) {
         return Ok(OpenOutcome {
@@ -728,12 +726,7 @@ fn open_finished(
 /// Forwards the agent's desktop to a free local port once it is Ready. The
 /// browser viewer's port is known only after a pass has seen what the image
 /// declares, so it is read after converging.
-async fn desktop_forward(
-    client: &Client,
-    home: PathBuf,
-    agent: &str,
-    viewer: DesktopViewer,
-) -> Result<PortForward, String> {
+async fn desktop_forward(client: &Client, agent: &str, viewer: DesktopViewer) -> Result<PortForward, String> {
     let target = client
         .ensure_execution(agent, WaitPolicy::UntilConverged)
         .await
@@ -750,7 +743,7 @@ async fn desktop_forward(
         local_port: 0,
         guest_port,
     };
-    PortForward::start(home, target.sandbox, spec)
+    PortForward::start(client.clone(), agent.to_owned(), target.sandbox, spec)
         .await
         .map_err(|error| error.to_string())
 }
@@ -804,7 +797,6 @@ fn spawn_session_archive(socket_path: PathBuf, inputs: Inputs, agent: String, se
 
 /// Creates a forward off the event loop so provisioning never freezes the UI.
 fn spawn_create(home: &ControlPlaneHome, inputs: Inputs, agent: String, spec: ForwardSpec, replace: Option<u64>) {
-    let home_path = home.path().to_path_buf();
     let socket_path = home.socket_path();
     tokio::task::spawn_local(async move {
         let client = Client::for_path(socket_path);
@@ -812,7 +804,7 @@ fn spawn_create(home: &ControlPlaneHome, inputs: Inputs, agent: String, spec: Fo
             // The TUI has no place to render progress while on screen, so a failing
             // first pass is reported instead of waited through.
             let target = client.ensure_execution(&agent, WaitPolicy::FirstPass).await?;
-            PortForward::start(home_path, target.sandbox, spec.clone()).await
+            PortForward::start(client.clone(), agent.clone(), target.sandbox, spec.clone()).await
         }
         .await;
         let _ = inputs.send(Input::ForwardCreated((agent, spec, replace, result)));
@@ -1082,7 +1074,7 @@ async fn suspended(
         | Action::Open {
             agent,
             target: OpenTarget::Shell,
-        } => exec(home, client, &agent).await,
+        } => exec(client, &agent).await,
         Action::Open {
             agent,
             target: OpenTarget::SshShell,
@@ -1104,38 +1096,30 @@ async fn attach(
     request: SessionRequest,
 ) -> Result<(), Error> {
     let wait = Wait::start();
-    let target = wait
+    let session = wait
         .until(
             client,
             agent,
             client.ensure_session(agent, session, request, WaitPolicy::UntilConverged),
         )
         .await?;
-    agent::sessions::attach(home.path(), &target).await
+    crate::terminal::attach_session(home, client, agent, &session.name).await
 }
 
-async fn exec(home: &ControlPlaneHome, client: &Client, agent: &str) -> Result<(), Error> {
+async fn exec(client: &Client, agent: &str) -> Result<(), Error> {
     let wait = Wait::start();
-    let target = wait
-        .until(
-            client,
-            agent,
-            client.ensure_execution(agent, WaitPolicy::UntilConverged),
-        )
-        .await?;
-    let command = ["bash".to_owned(), "-l".to_owned()];
-    let spec = agent::sandbox::platform::execution_spec(&target.operating_system, &command, true)?;
-    match agent::sandbox::attach_terminal(
-        home.path(),
-        &target.sandbox,
-        sandbox::terminal::AttachTerminalRequest::new(spec),
+    wait.until(
+        client,
+        agent,
+        client.ensure_execution(agent, WaitPolicy::UntilConverged),
     )
-    .await?
-    {
-        TerminalAttachOutcome::Exited(_) | TerminalAttachOutcome::Detached => Ok(()),
-        _ => Err(Error::Session(
-            "terminal execution returned an unsupported outcome".into(),
-        )),
+    .await?;
+    match crate::terminal::run(client, agent, vec!["bash".to_owned(), "-l".to_owned()]).await? {
+        agent::control_api::Ended::Exited(_) | agent::control_api::Ended::Detached => Ok(()),
+        agent::control_api::Ended::Error(message) => Err(Error::Session(message)),
+        agent::control_api::Ended::SignedIn(_) | agent::control_api::Ended::NotKept(_) => {
+            Err(Error::Session(agent::client::AS_A_SIGN_IN.into()))
+        }
     }
 }
 
@@ -1450,8 +1434,8 @@ mod tests {
 
     async fn forward(assignment: &agent::sandbox::Assignment, guest_port: u16) -> PortForward {
         let spec = ForwardSpec::parse(&format!("127.0.0.1:0:{guest_port}")).expect("spec");
-        let home = tempfile::tempdir().expect("home");
-        PortForward::start(home.path().to_path_buf(), assignment.clone(), spec)
+        let client = Client::for_path(std::path::PathBuf::from("no-agentd"));
+        PortForward::start(client, "worker".into(), assignment.clone(), spec)
             .await
             .expect("forward binds")
     }
@@ -1494,7 +1478,7 @@ mod tests {
         let sandbox = materialized("00000000-0000-0000-0000-00000000000a");
         let url = "http://127.0.0.1:50001/".to_owned();
         let copied = hand_over(
-            crate::launch::Launch::Url(url.clone()),
+            agent::launch::Launch::Url(url.clone()),
             &url,
             Some(("desk".into(), forward(&sandbox, 6080).await)),
             true,

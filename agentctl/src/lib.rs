@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod authorization;
 pub mod bundled;
+pub mod client;
 pub mod control_api;
 pub mod control_plane;
 mod controller;
@@ -13,9 +14,11 @@ pub mod definitions;
 mod dockerfile;
 pub mod environment;
 pub mod exposed;
+pub mod forward;
 pub mod github;
 pub mod harness;
 mod host_pattern;
+pub mod launch;
 pub mod local;
 pub mod manifest;
 pub mod names;
@@ -35,7 +38,7 @@ pub mod vnc;
 pub mod volumes;
 
 pub use control_plane::AgentId;
-pub use controller::{FailureKind, ReconcileFailure};
+pub use controller::{FailureKind, Recheck, ReconcileFailure};
 pub use harness::{Effort, Harness, HarnessAuthMode, HarnessSpec, Model, ModelSelection};
 pub use manifest::{
     API_VERSION, AccessSpec, AccountSpec, Agent, AgentVariant, AgentVariantName, Condition, ConditionStatus,
