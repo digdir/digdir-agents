@@ -82,8 +82,11 @@ export function SessionTerminal(props: { agent: string; session: string; attempt
       terminalAddress(agent, session, term.cols, term.rows).then(
         (address) => {
           if (closed) return;
-          socket = new WebSocket(address);
+          const opened = new WebSocket(address);
+          socket = opened;
           socket.binaryType = "arraybuffer";
+          // The address carries the size from before it was asked for, and a resize meanwhile had nowhere to go.
+          socket.onopen = () => opened.send(JSON.stringify({ cols: term.cols, rows: term.rows }));
           socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
             if (typeof event.data === "string") {
               const message = JSON.parse(event.data) as { ended?: Ended };
