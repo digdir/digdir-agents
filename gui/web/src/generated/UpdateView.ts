@@ -3,4 +3,4 @@
 /**
  * Whether a newer release is available, and how installing it goes.
  */
-export type UpdateView = { "state": "unsupported", reason: string, } | { "state": "upToDate" } | { "state": "available", version: string, } | { "state": "running", version: string, } | { "state": "failed", reason: string, };
+export type UpdateView = { "state": "unsupported", reason: string, } | { "state": "upToDate" } | { "state": "available", version: string, failed: string | null, } | { "state": "running", version: string, } | { "state": "failed", reason: string, };

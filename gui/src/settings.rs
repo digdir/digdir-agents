@@ -16,6 +16,8 @@ use agent::gui::autostart;
 
 /// How long a check for an update is trusted. GitHub answers 60 unauthenticated requests an hour.
 const CHECK_INTERVAL: Duration = Duration::from_hours(1);
+/// How long a check that failed is kept before the next view checks again, since a failure is usually brief.
+const FAILED_CHECK_INTERVAL: Duration = Duration::from_mins(1);
 
 /// What the Settings page shows.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, TS)]
@@ -38,8 +40,8 @@ pub(crate) enum UpdateView {
     Unsupported { reason: String },
     /// The release installed is the latest.
     UpToDate,
-    /// A newer release can be installed.
-    Available { version: String },
+    /// A newer release can be installed, and why the last attempt to install it failed, if it did.
+    Available { version: String, failed: Option<String> },
     /// An update is installing.
     Running { version: String },
     /// The check or the update failed, and why.
@@ -94,7 +96,7 @@ impl Settings {
     /// The version to update to, when there is one.
     pub(crate) async fn available(&self) -> Option<String> {
         match self.update_view().await {
-            UpdateView::Available { version } => Some(version),
+            UpdateView::Available { version, .. } => Some(version),
             _ => None,
         }
     }
@@ -108,8 +110,13 @@ impl Settings {
         }
         let seen = {
             let checked = self.lock();
+            let trusted = |view: &UpdateView| match view {
+                UpdateView::Running { .. } => Duration::MAX,
+                UpdateView::Failed { .. } => FAILED_CHECK_INTERVAL,
+                _ => CHECK_INTERVAL,
+            };
             if let Some((at, view)) = &*checked
-                && (at.elapsed() < CHECK_INTERVAL || matches!(view, UpdateView::Running { .. }))
+                && at.elapsed() < trusted(view)
             {
                 return view.clone();
             }
@@ -120,7 +127,7 @@ impl Settings {
             // and `--bin-dir` can point a copy at another installation's agentctl.
             Ok(paths) => match self.in_release(&paths) {
                 Ok(true) => match agent::upgrade::available_update(&paths).await {
-                    Ok((_, Some(version))) => UpdateView::Available { version },
+                    Ok((_, Some(version))) => UpdateView::Available { version, failed: None },
                     Ok((_, None)) => UpdateView::UpToDate,
                     Err(error) => UpdateView::Failed {
                         reason: format!("Could not check for updates: {error}"),
@@ -172,25 +179,31 @@ impl Settings {
     /// outlive this process. Its output goes to `gui-update.log` in the home, and a failure shows on the page.
     pub(crate) fn update(self: &std::sync::Arc<Self>) -> Result<(), String> {
         // Marked running while the check holds the lock, so a second request, such as from another tab, finds it.
-        let available = {
+        let (available, version) = {
             let mut checked = self.lock();
             let available = checked.clone();
             let version = match &available {
-                Some((_, UpdateView::Available { version })) => version.clone(),
+                Some((_, UpdateView::Available { version, .. })) => version.clone(),
                 Some((_, UpdateView::Running { .. })) => return Err("An update is already running.".into()),
                 _ => return Err("No update is available.".into()),
             };
-            *checked = Some((Instant::now(), UpdateView::Running { version }));
-            available
+            *checked = Some((
+                Instant::now(),
+                UpdateView::Running {
+                    version: version.clone(),
+                },
+            ));
+            drop(checked);
+            (available, version)
         };
-        let started = self.start_update();
+        let started = self.start_update(version);
         if started.is_err() {
             *self.lock() = available;
         }
         started
     }
 
-    fn start_update(self: &std::sync::Arc<Self>) -> Result<(), String> {
+    fn start_update(self: &std::sync::Arc<Self>, version: String) -> Result<(), String> {
         let log_path = self.home.path().join("gui-update.log");
         let log = std::fs::File::create(&log_path)
             .map_err(|error| format!("could not create {}: {error}", log_path.display()))?;
@@ -216,11 +229,14 @@ impl Settings {
                 // The update stops this GUI before it switches releases, so a GUI still here was not stopped, such
                 // as one started from a development build.
                 Ok(status) if status.success() => UpdateView::UpToDate,
-                Ok(status) => UpdateView::Failed {
-                    reason: last_line(&log_path).unwrap_or_else(|| format!("The update failed ({status}).")),
+                // The release is still there to install, so the person can try again once they have read why.
+                Ok(status) => UpdateView::Available {
+                    version,
+                    failed: Some(last_line(&log_path).unwrap_or_else(|| format!("The update failed ({status})."))),
                 },
-                Err(error) => UpdateView::Failed {
-                    reason: format!("Could not wait for the update: {error}"),
+                Err(error) => UpdateView::Available {
+                    version,
+                    failed: Some(format!("Could not wait for the update: {error}")),
                 },
             };
             *settings.lock() = Some((Instant::now(), view));
@@ -256,4 +272,43 @@ fn last_line(path: &Path) -> Option<String> {
         .rev()
         .find(|line| !line.trim().is_empty())
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_update_can_be_tried_again() {
+        let directory = tempfile::TempDir::new().expect("home");
+        let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
+        // An agentctl whose update fails.
+        let settings = Arc::new(Settings::new(home, PathBuf::from("/usr/bin/false")));
+        *settings.lock() = Some((
+            Instant::now(),
+            UpdateView::Available {
+                version: "v9.0.0".into(),
+                failed: None,
+            },
+        ));
+
+        settings.update().expect("update starts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(&*settings.lock(), Some((_, UpdateView::Running { .. }))) {
+            assert!(Instant::now() < deadline, "the update never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let view = settings.lock().as_ref().map(|(_, view)| view.clone());
+        assert!(
+            matches!(&view, Some(UpdateView::Available { version, failed: Some(_) }) if version == "v9.0.0"),
+            "{view:?}"
+        );
+        settings.update().expect("the update can be tried again");
+    }
 }

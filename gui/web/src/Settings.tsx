@@ -61,6 +61,9 @@ export function Settings(props: {
             <Heading level={3} data-size="2xs">
               agentctl {update.version} is available
             </Heading>
+            {update.failed === null ? null : (
+              <Paragraph data-size="sm">The last attempt failed: {update.failed}</Paragraph>
+            )}
             <Paragraph data-size="sm">
               You have {settings.version}. While it updates, running agents stop for a moment, and their sessions
               start again afterwards.
