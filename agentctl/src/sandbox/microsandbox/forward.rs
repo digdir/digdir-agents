@@ -1,15 +1,15 @@
 //! Guest TCP dialing transport for the Microsandbox Backend.
 
-use sandbox_microsandbox::{GuestTcpDialer, GuestTcpStream, MicrosandboxProvider};
+use sandbox_microsandbox::{GuestTcpDialer, GuestTcpStream};
 
-use crate::{Error, sandbox::Assignment};
+use crate::Error;
 
 /// Dials TCP connections from inside one agent sandbox.
 ///
 /// The dialer multiplexes streams over a single sandbox connection, so opening
 /// many concurrent connections through one dialer is cheap. It stops working
 /// when the sandbox runtime restarts; create a replacement when a connect fails.
-pub struct GuestDialer(GuestTcpDialer);
+pub struct GuestDialer(pub(super) GuestTcpDialer);
 
 /// One open TCP stream dialed from inside an agent sandbox.
 pub struct GuestConnection(GuestTcpStream);
@@ -51,22 +51,4 @@ impl GuestConnection {
     {
         self.0.relay_io(reader, writer).await.map_err(Error::from)
     }
-}
-
-/// Connects a TCP dialer to an already-materialized Microsandbox.
-///
-/// # Errors
-///
-/// Returns an error when the assignment is not materialized or the exact
-/// Microsandbox is not running.
-pub(crate) async fn guest_tcp_dialer(home: &std::path::Path, assignment: &Assignment) -> Result<GuestDialer, Error> {
-    let provider = MicrosandboxProvider::open(home.join("microsandbox")).await?;
-    let Assignment::Materialized { id, .. } = assignment else {
-        return Err(Error::Invalid("forward target sandbox is not materialized".into()));
-    };
-    provider
-        .guest_tcp_dialer(id)
-        .await
-        .map(GuestDialer)
-        .map_err(Error::from)
 }

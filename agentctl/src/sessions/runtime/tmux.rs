@@ -9,7 +9,6 @@
 use ::sandbox::{
     SandboxHandle, SandboxPath,
     execution::{ExecutionOutput, ExecutionSpec, ExitStatus, StartExecutionRequest},
-    terminal::{AttachTerminalRequest, TerminalAttachOutcome},
 };
 
 use crate::{
@@ -18,7 +17,7 @@ use crate::{
 };
 
 use super::{LaunchContext, Observation};
-use crate::sessions::{Activity, AttachTarget, LaunchToken, LifecycleState, Phase, Session, Turn};
+use crate::sessions::{Activity, LaunchToken, Phase, Session, Turn};
 
 /// Quiet period after the latest hook event before input is pasted into a
 /// harness that is not waiting for input. The start hook fires before the
@@ -29,7 +28,6 @@ const INPUT_READY_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 /// fails the operation instead of holding it.
 const LIFECYCLE_EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const LIFECYCLE_EXECUTION_KILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const DETACH_KEYS: &str = "ctrl-b,d";
 
 // Set history-limit before pane creation; reapply on attach for existing servers.
 // Mouse mode routes wheels to copy mode or the application: https://man.openbsd.org/tmux.1#mouse
@@ -136,6 +134,10 @@ const STOP_SCRIPT: &str = include_str!("stop.sh");
 
 /// The tmux user option holding a session's name, which the status bar shows.
 const SESSION_NAME_OPTION: &str = "@agent_session_name";
+
+/// The tmux window option that marks the harness's window. Its output is the
+/// only window output the observation counts as the session's activity.
+const HARNESS_WINDOW_OPTION: &str = "@agent_harness";
 
 /// Observes attachment and the freshest terminal or transcript activity.
 async fn observe(session: &Session, sandbox: &SandboxHandle) -> Result<Observation, Error> {
@@ -316,6 +318,13 @@ fn launch_arguments(
         pane_target(session),
         SESSION_NAME_OPTION.into(),
         session.name.to_string(),
+        ";".into(),
+        "set-option".into(),
+        "-w".into(),
+        "-t".into(),
+        pane_target(session),
+        HARNESS_WINDOW_OPTION.into(),
+        "1".into(),
     ]);
     arguments
 }
@@ -354,33 +363,6 @@ async fn launch(
         "tmux failed to create session {} with exit code {}",
         session.id, created.status.code
     )))
-}
-
-/// Attaches a local terminal to an existing tmux-backed session.
-///
-/// This client capability is separate from daemon-owned lifecycle
-/// convergence. It never creates or resumes a session.
-///
-/// # Errors
-///
-/// Returns an error unless the session is ready and the sandbox provider
-/// supports direct terminal attachment.
-async fn attach_terminal(home: &std::path::Path, target: &AttachTarget) -> Result<(), Error> {
-    if target.session.status.lifecycle.state != LifecycleState::Running {
-        return Err(target.session.not_running_error());
-    }
-    let request = attach_request(&target.session);
-    match crate::sandbox::attach_terminal(home, &target.sandbox, request).await? {
-        TerminalAttachOutcome::Exited(status) if status.success() => Ok(()),
-        TerminalAttachOutcome::Detached => Ok(()),
-        TerminalAttachOutcome::Exited(status) => Err(Error::Session(format!(
-            "tmux attachment exited with code {}",
-            status.code
-        ))),
-        _ => Err(Error::Session(
-            "terminal attachment returned an unsupported outcome".into(),
-        )),
-    }
 }
 
 fn attach_arguments(session: &Session) -> Vec<String> {
@@ -426,10 +408,6 @@ fn attach_spec(session: &Session) -> ExecutionSpec {
             ("LANG".into(), UTF8_LOCALE.into()),
             ("TERM".into(), PORTABLE_TERMINAL.into()),
         ])
-}
-
-fn attach_request(session: &Session) -> AttachTerminalRequest {
-    AttachTerminalRequest::new(attach_spec(session)).with_detach_keys(DETACH_KEYS)
 }
 
 /// The M0 Unix session runtime backed by tmux.
@@ -519,12 +497,15 @@ impl super::SessionRuntime for Tmux {
         Box::pin(turns(session, sandbox, last))
     }
 
-    fn attach<'a>(
+    fn terminal<'a>(
         &'a self,
-        home: &'a std::path::Path,
-        target: &'a AttachTarget,
-    ) -> ::sandbox::LocalFuture<'a, Result<(), Error>> {
-        Box::pin(attach_terminal(home, target))
+        session: &'a Session,
+        sandbox: &'a SandboxHandle,
+        size: ::sandbox::terminal::TerminalSize,
+    ) -> ::sandbox::LocalFuture<'a, Result<::sandbox::terminal::StartedTerminalExecution, Error>> {
+        // tmux's client takes SIGTERM as a detach, so terminating this Execution leaves the session running.
+        let request = ::sandbox::terminal::StartTerminalExecutionRequest::new(attach_spec(session), size);
+        Box::pin(async move { Ok(sandbox.start_terminal_execution(request).await?) })
     }
 }
 
@@ -767,16 +748,27 @@ mod tests {
             assert!(environment.contains(&expected), "{expected} in {environment:?}");
         }
         assert_eq!(
-            arguments[arguments.len() - 6..],
+            arguments[arguments.len() - 13..],
             [
                 ";",
                 "set-option",
                 "-t",
                 "=agent-session-dd4cdbaf-9ea0-477e-96dd-bbd6b1e4f7dc:",
                 "@agent_session_name",
-                "review"
+                "review",
+                ";",
+                "set-option",
+                "-w",
+                "-t",
+                "=agent-session-dd4cdbaf-9ea0-477e-96dd-bbd6b1e4f7dc:",
+                "@agent_harness",
+                "1"
             ],
-            "the label is set on the new session, after its command: {arguments:?}"
+            "the label and the harness's window are set on the new session, after its command: {arguments:?}"
+        );
+        assert!(
+            super::OBSERVE_SCRIPT.contains(&format!("#{{?{},", super::HARNESS_WINDOW_OPTION)),
+            "the observation counts the window the launch marks"
         );
     }
 
@@ -937,7 +929,7 @@ mod tests {
 
         use crate::sessions::{Lifecycle, Reported, Session, Status};
 
-        use super::super::{attach_request, session_name, terminal_options};
+        use super::super::{attach_spec, session_name, terminal_options};
 
         fn test_session(model_selection: crate::ModelSelection) -> Session {
             Session {
@@ -956,23 +948,22 @@ mod tests {
             }
         }
 
-        /// The arguments, environment and detach keys the runtime attaches a terminal with, for a
-        /// driver to attach a real client exactly as the runtime does.
+        /// The arguments and environment the runtime attaches a terminal with, for a driver to attach a real
+        /// client exactly as the runtime does.
         fn attachment(session: &Session) -> String {
-            let request = attach_request(session);
-            let sandbox::execution::Program::Command { args, .. } = request.spec().program() else {
+            let spec = attach_spec(session);
+            let sandbox::execution::Program::Command { args, .. } = spec.program() else {
                 panic!("tmux attaches by command");
             };
             serde_json::json!({
                 "arguments": args,
-                "environment": request.spec().environment(),
-                "detachKeys": request.detach_keys(),
+                "environment": spec.environment(),
             })
             .to_string()
         }
 
         #[test]
-        #[ignore = "requires Node.js, tmux and script; exercises scrollback, UTF-8 and detaching in an isolated terminal server"]
+        #[ignore = "requires Node.js, tmux and script; exercises scrollback, UTF-8, detaching and SIGTERM in an isolated terminal server"]
         fn scrollback_in_a_real_terminal() {
             let session = test_session(crate::ModelSelection::default());
             let output = std::process::Command::new("node")

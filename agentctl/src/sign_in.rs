@@ -5,9 +5,54 @@
 //! the sign-in's own business: each one names its program, the pages it may open and where its
 //! credential is left.
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::Error;
+use crate::{Error, harness::Harness};
+
+/// What a sign-in signs in to, and the login agentd keeps it as. agentd keeps it itself, so the credential never
+/// leaves agentd and the sign-in's sandbox.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Keep {
+    /// A harness's login, for the agents that run the harness.
+    Harness {
+        harness: Harness,
+        login: crate::harness::LoginName,
+    },
+    /// A GitHub login, for the agents that act on GitHub. With a `user`, a token that acts as anyone else is refused.
+    /// Without one, the person confirms in the sign-in whom it acts as, as nobody else can tell.
+    Github {
+        login: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+    },
+}
+
+impl Keep {
+    /// The sign-in that signs in to it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a harness that has no login to sign in to.
+    pub fn sign_in(&self) -> Result<SandboxSignIn, Error> {
+        match self {
+            Self::Harness { harness, .. } => crate::harness::sandbox_sign_in(*harness)
+                .ok_or_else(|| Error::Invalid(format!("{} has no login to sign in to", harness.display_name()))),
+            Self::Github { login, user } => Ok(crate::github::sandbox_sign_in(user.is_none().then_some(login))),
+        }
+    }
+}
+
+/// What agentd kept from a sign-in, without its credential.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kept {
+    /// A harness's login.
+    Harness(crate::harness::ImportedAuthentication),
+    /// The login of an account agents act as.
+    Account(crate::accounts::Login),
+}
 
 /// A sign-in that runs in a short-lived sandbox.
 ///
@@ -23,6 +68,67 @@ pub struct SandboxSignIn {
     pub artifact: Option<sandbox::SandboxPath>,
     opens: OpensLink,
     credential: ReadCredential,
+}
+
+/// The most of what a sign-in shows that is kept to read its credential from. A program prints its
+/// credential last, so its end is enough, and a sign-in left open while its terminal redraws costs
+/// no more.
+const MAX_SHOWN: usize = 1024 * 1024;
+
+/// The last of what a terminal showed, at most a limit, from the start of a line. It may hold a
+/// credential, so its memory is allocated once, never moved, and zeroed when dropped.
+pub struct Shown {
+    bytes: Zeroizing<Vec<u8>>,
+    limit: usize,
+}
+
+impl Shown {
+    /// Keeps at most `limit` bytes. With 0 it keeps nothing.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            bytes: Zeroizing::new(Vec::with_capacity(limit)),
+            limit,
+        }
+    }
+
+    /// Adds what the terminal showed next. Beyond the limit, it drops what came first until no
+    /// more than half the limit is left, so it moves what it keeps only once in a while. What is
+    /// kept starts at a line where it can, so neither a link nor a credential is cut short at its
+    /// start.
+    pub fn push(&mut self, more: &[u8]) {
+        let kept = self.bytes.len();
+        let total = kept + more.len();
+        let excess = if total > self.limit { total - self.limit / 2 } else { 0 };
+        if excess == 0 {
+            // Within the capacity, so the bytes are never copied to memory that is freed unzeroed.
+            self.bytes.extend_from_slice(more);
+            return;
+        }
+        let at = |index: usize| {
+            if index < kept {
+                self.bytes[index]
+            } else {
+                more[index - kept]
+            }
+        };
+        let start = (excess..total)
+            .find(|&index| at(index) == b'\n')
+            .map_or(excess, |newline| newline + 1);
+        if start <= kept {
+            self.bytes.drain(..start);
+            self.bytes.extend_from_slice(more);
+        } else {
+            self.bytes.clear();
+            self.bytes.extend_from_slice(&more[start - kept..]);
+        }
+    }
+
+    /// What is kept.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// Whether a link the sign-in printed, as a terminal `hyperlinked` one or not, is one of its own
@@ -49,14 +155,22 @@ impl SandboxSignIn {
         }
     }
 
-    /// The credential the finished sign-in produced, from all of its terminal `output` and the
-    /// contents of its [`Self::artifact`].
+    /// The credential the finished sign-in produced: from the contents of its [`Self::artifact`]
+    /// when it has one, else from its terminal `output`, as [`Self::shown`] keeps it.
     ///
     /// # Errors
     ///
     /// Returns an error when the sign-in left no credential.
     pub fn credential(&self, output: &[u8], artifact: Option<&[u8]>) -> Result<Zeroizing<String>, Error> {
+        let output = if self.artifact.is_some() { &[][..] } else { output };
         (self.credential)(output, artifact)
+    }
+
+    /// Where to keep what the sign-in shows, for [`Self::credential`]. A sign-in with an
+    /// [`Self::artifact`] reads its credential from that, so nothing it shows is kept.
+    #[must_use]
+    pub fn shown(&self) -> Shown {
+        Shown::new(if self.artifact.is_some() { 0 } else { MAX_SHOWN })
     }
 
     /// The sign-in pages that the sign-in's terminal `output` links to, for the host to open in a
@@ -181,4 +295,24 @@ fn hyperlink_target(sequence: &[u8]) -> Option<&[u8]> {
     let rest = sequence.strip_prefix(b"8;")?;
     let parameters = rest.iter().position(|&byte| byte == b';')?;
     Some(&rest[parameters + 1..]).filter(|target| !target.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Shown;
+
+    #[test]
+    fn what_was_shown_keeps_its_last_lines_up_to_its_limit() {
+        let mut shown = Shown::new(16);
+        shown.push(b"first line\nsecond");
+        shown.push(b" line\nthird\n");
+
+        assert_eq!(shown.as_bytes(), b"third\n");
+        shown.push(&[b'x'; 40]);
+        assert_eq!(shown.as_bytes(), &[b'x'; 8]);
+
+        let mut nothing = Shown::new(0);
+        nothing.push(b"a token\n");
+        assert_eq!(nothing.as_bytes(), b"");
+    }
 }

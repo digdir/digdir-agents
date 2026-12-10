@@ -1,20 +1,19 @@
 use std::{
     io::IsTerminal as _,
     path::{Path, PathBuf},
-    process::{Child, Command as ProcessCommand, ExitCode, Stdio},
+    process::{Command as ProcessCommand, ExitCode},
     time::Duration,
 };
 
 use agent::{
     Agent, AgentVariantName, Error, RunState,
-    control_api::Client,
+    control_api::{Client, Ended, Output, ProgramInput, ProgramOutput},
     control_plane::ApplyRequest,
     control_plane::WaitPolicy,
+    forward, launch,
     local::home::ControlPlaneHome,
     manifest,
-    sandbox::forward,
     sessions::{Session, SessionName, SessionRequest},
-    upgrade::InstallPaths,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -23,7 +22,6 @@ mod consent;
 mod environment_file;
 mod format;
 mod github;
-mod launch;
 mod new;
 mod progress;
 mod prompt;
@@ -31,13 +29,12 @@ mod sandbox_sign_in;
 mod secret;
 mod self_update;
 mod skills;
+mod terminal;
 mod tui;
 mod update;
 mod watch;
 
 use format::{format_age, session_state};
-use futures_util::StreamExt as _;
-use sandbox::{execution::ExecutionEvent, terminal::TerminalAttachOutcome};
 use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::LocalRuntime;
 
@@ -720,8 +717,8 @@ enum GithubCommand {
         /// and paste it.
         #[arg(long, group = "way")]
         fine_grained: bool,
-        /// Read a token from standard input instead: fine-grained, classic or a GitHub CLI login's,
-        /// such as `gh auth token | agentctl github login NAME --from-stdin`.
+        /// Read a token from standard input instead: fine-grained, classic, a GitHub App user's or a
+        /// GitHub CLI login's, such as `gh auth token | agentctl github login NAME --from-stdin`.
         #[arg(long, group = "way")]
         from_stdin: bool,
         /// Keep the token only if it acts as this GitHub user, without asking.
@@ -741,7 +738,7 @@ enum GithubCommand {
 
 fn main() -> ExitCode {
     if launch::as_browser(|name| std::env::var_os(name)) {
-        return launch::open_argument();
+        return open_argument();
     }
     match run() {
         Ok(code) => code,
@@ -757,11 +754,27 @@ fn report_error(error: &CommandError, stderr: &mut impl std::io::Write) {
     writeln!(stderr, "agentctl: {error}").ok();
 }
 
+/// Opens the one address agentctl is given when it runs as a harness's browser.
+fn open_argument() -> ExitCode {
+    let opened = launch::address_to_open(std::env::args_os().skip(1)).and_then(|url| {
+        LocalRuntime::new()
+            .map_err(|error| format!("could not start: {error}"))
+            .and_then(|runtime| runtime.block_on(launch::open_url(&url)))
+    });
+    opened.map_or_else(
+        |error| {
+            eprintln!("agentctl: {error}");
+            ExitCode::FAILURE
+        },
+        |_| ExitCode::SUCCESS,
+    )
+}
+
 fn run() -> CommandResult<ExitCode> {
     let arguments = Arguments::parse();
     let home = ControlPlaneHome::resolve(arguments.home.as_deref())?;
     let client = Client::for_path(home.socket_path());
-    LocalRuntime::new().map_err(Error::from)?.block_on(async move {
+    run_command(async move {
         if !matches!(arguments.command, Command::Self_ { .. }) {
             self_update::resume_pending_before_command(&home)?;
         }
@@ -777,6 +790,25 @@ fn run() -> CommandResult<ExitCode> {
         }
         Box::pin(execute(arguments.command, &home, &client)).await
     })
+}
+
+/// How long a command's blocking work, such as a write of its output, gets to finish once the
+/// command has ended.
+const BLOCKING_WORK_GRACE: Duration = Duration::from_secs(1);
+
+/// Runs a command on a runtime of its own, and leaves once the command has ended, without waiting
+/// for blocking work that may never end.
+///
+/// A read of standard input runs on the runtime's blocking threads, and stays blocked for as long
+/// as the input stays open, as `ssh` keeps the input of `ssh-proxy`. Dropping the runtime would
+/// wait for it, and the command's error with it. Nothing can use what it reads once the command
+/// has ended, so it ends with the process. Work that does end, such as a write of output still
+/// under way, gets [`BLOCKING_WORK_GRACE`] to finish.
+fn run_command<T>(command: impl Future<Output = CommandResult<T>>) -> CommandResult<T> {
+    let runtime = LocalRuntime::new().map_err(Error::from)?;
+    let result = runtime.block_on(command);
+    runtime.shutdown_timeout(BLOCKING_WORK_GRACE);
+    result
 }
 
 #[allow(
@@ -822,7 +854,7 @@ async fn execute(command: Command, home: &ControlPlaneHome, client: &Client) -> 
                 ]
                 .into_iter()
                 .find_map(|(given, way)| given.then_some(way));
-                github::login(client, home, &name, way, user.as_deref()).await?;
+                github::login(client, &name, way, user.as_deref()).await?;
             }
             GithubCommand::List => github::list(client).await?,
             GithubCommand::Logout { name } => github::logout(client, &name).await?,
@@ -1021,13 +1053,13 @@ async fn execute(command: Command, home: &ControlPlaneHome, client: &Client) -> 
             agent,
             variant,
             command,
-        } => return exec_command(home, client, resource, agent, variant, &command, stdin, tty).await,
+        } => return exec_command(client, resource, agent, variant, &command, stdin, tty).await,
         Command::PortForward {
             agent,
             variant,
             arguments,
         } => {
-            return port_forward(home, client, agent, variant, &arguments).await;
+            return port_forward(client, agent, variant, &arguments).await;
         }
         Command::Ssh {
             agent,
@@ -1035,7 +1067,7 @@ async fn execute(command: Command, home: &ControlPlaneHome, client: &Client) -> 
             resource,
             command,
         } => return ssh(client, resource, agent, variant, &command).await,
-        Command::SshProxy { resource } => return ssh_proxy(home, client, resource).await,
+        Command::SshProxy { resource } => return ssh_proxy(client, resource).await,
         Command::SshConfig {
             command: SshConfigCommand::Install,
         } => install_ssh_config(home)?,
@@ -1054,9 +1086,9 @@ async fn execute(command: Command, home: &ControlPlaneHome, client: &Client) -> 
             open,
         } => {
             let options = VncOptions { port, web, open };
-            return vnc(home, client, resource, agent, variant, options).await;
+            return vnc(client, resource, agent, variant, options).await;
         }
-        Command::VncProxy { resource } => return vnc_proxy(home, client, resource).await,
+        Command::VncProxy { resource } => return vnc_proxy(client, resource).await,
         Command::VncInfo {
             resource,
             agent,
@@ -1301,14 +1333,14 @@ async fn attach(
     let session = SessionName::new(require_name(name, "Session")?)?;
     let agent = resolve_agent_name(client, agent, variant).await?;
     let wait = progress::Wait::start();
-    let target = wait
+    let session = wait
         .until(
             client,
             &agent,
             client.ensure_session(&agent, session, selection.request(None), WaitPolicy::UntilConverged),
         )
         .await?;
-    agent::sessions::attach(home.path(), &target).await?;
+    terminal::attach_session(home, client, &agent, &session.name).await?;
     Ok(())
 }
 
@@ -1317,7 +1349,6 @@ async fn attach(
     reason = "command flags remain explicit at the execution boundary"
 )]
 async fn exec_command(
-    home: &ControlPlaneHome,
     client: &Client,
     resource: Option<String>,
     agent: Option<String>,
@@ -1330,46 +1361,39 @@ async fn exec_command(
     if tty && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()) {
         return Err(Error::Invalid("-it requires an interactive local terminal".into()).into());
     }
-    let wait = progress::Wait::start();
-    let target = wait
+    progress::Wait::start()
         .until(
             client,
             &agent,
             client.ensure_execution(&agent, WaitPolicy::UntilConverged),
         )
         .await?;
-    let spec = agent::sandbox::platform::execution_spec(&target.operating_system, command, tty)?;
-    let status = if tty {
-        match agent::sandbox::attach_terminal(
-            home.path(),
-            &target.sandbox,
-            ::sandbox::terminal::AttachTerminalRequest::new(spec),
-        )
-        .await?
-        {
-            TerminalAttachOutcome::Exited(status) => status,
-            TerminalAttachOutcome::Detached => return Ok(ExitCode::SUCCESS),
-            _ => return Err(Error::Session("terminal execution returned an unsupported outcome".into()).into()),
+    let code = if tty {
+        match terminal::run(client, &agent, command.to_vec()).await? {
+            Ended::Exited(code) => code,
+            Ended::Detached => return Ok(ExitCode::SUCCESS),
+            // Such as a command that does not exist, which is no session's.
+            Ended::Error(message) => return Err(Error::Invalid(message).into()),
+            Ended::SignedIn(_) | Ended::NotKept(_) => {
+                return Err(Error::Invalid(agent::client::AS_A_SIGN_IN.into()).into());
+            }
         }
     } else {
         // As `ssh` does, a pipe or a file reaches the command without asking, since nothing else
         // would read it. A terminal does with `-i`, as with `kubectl exec`, so that a command does
         // not wait for typed input that nobody means to give it.
         let passes_input = stdin || !std::io::stdin().is_terminal();
-        let mut request = ::sandbox::execution::StartExecutionRequest::new(spec);
+        let (input, output) = client.exec(&agent, command.to_vec(), passes_input).await?.split();
         if passes_input {
-            request = request.with_input();
-        }
-        let execution = agent::sandbox::start_execution(home.path(), &target, request).await?;
-        let result = stream_execution(execution).await;
-        if passes_input {
+            let result = stream_execution(output, Some((input, tokio::io::stdin()))).await;
             // A command can exit or fail before reading all its input, and a read of standard
-            // input that is still blocked would keep the runtime from shutting down.
+            // input that is still blocked would hold up leaving by the runtime's grace, and take
+            // input that arrives meanwhile from whatever reads it next.
             std::process::exit(finish_passing_input(result, &mut std::io::stderr()).into());
         }
-        result?
+        stream_execution(output, None::<(ProgramInput, tokio::io::Stdin)>).await?
     };
-    Ok(exit_code(status.code).into())
+    Ok(exit_code(code).into())
 }
 
 /// Splits a leading agent reference from the port mappings.
@@ -1387,7 +1411,6 @@ fn split_forward_arguments(arguments: &[String]) -> (Option<String>, &[String]) 
 }
 
 async fn port_forward(
-    home: &ControlPlaneHome,
     client: &Client,
     agent: Option<String>,
     variant: Option<AgentVariantName>,
@@ -1419,7 +1442,7 @@ async fn port_forward(
         .await?;
     let mut forwards = Vec::new();
     for spec in specs {
-        let forward = forward::PortForward::start(home.path().to_path_buf(), target.sandbox.clone(), spec).await?;
+        let forward = forward::PortForward::start(client.clone(), agent.clone(), target.sandbox.clone(), spec).await?;
         println!(
             "Forwarding from {} -> {} (agent {agent:?})",
             forward.local_address(),
@@ -1601,11 +1624,10 @@ fn ssh_client_failure(error: &std::io::Error) -> String {
 ///
 /// Progress and errors go to standard error, which `ssh` shows to the user;
 /// standard output carries only the SSH byte stream.
-async fn ssh_proxy(home: &ControlPlaneHome, client: &Client, resource: String) -> CommandResult<ExitCode> {
+async fn ssh_proxy(client: &Client, resource: String) -> CommandResult<ExitCode> {
     show_warnings();
     let agent = resolve_execution_agent(client, Some(resource), None, None).await?;
-    let wait = progress::Wait::start();
-    let target = wait
+    progress::Wait::start()
         .until(
             client,
             &agent,
@@ -1613,16 +1635,14 @@ async fn ssh_proxy(home: &ControlPlaneHome, client: &Client, resource: String) -
         )
         .await?;
     forward::relay_guest_port(
-        home.path(),
-        &target.sandbox,
+        client,
+        &agent,
         agent::ssh::GUEST_PORT,
         tokio::io::stdin(),
         tokio::io::stdout(),
     )
     .await?;
-    // A blocked standard-input read would keep the runtime from shutting down;
-    // the relay is finished, so leave immediately.
-    std::process::exit(0)
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Shows warnings on standard error, such as why connecting waits, for a relay whose standard
@@ -1686,7 +1706,6 @@ struct VncOptions {
 /// The agent is converged first, so the platform-owned bridge from the guest
 /// port to the image's display socket exists before anything dials it.
 async fn vnc(
-    home: &ControlPlaneHome,
     client: &Client,
     resource: Option<String>,
     agent: Option<String>,
@@ -1725,7 +1744,7 @@ async fn vnc(
         local_port: port.unwrap_or(0),
         guest_port,
     };
-    let forward = forward::PortForward::start(home.path().to_path_buf(), target.sandbox.clone(), spec).await?;
+    let forward = forward::PortForward::start(client.clone(), agent.clone(), target.sandbox.clone(), spec).await?;
     let address = forward.local_address();
     // The image decides what its viewer port serves and where the root redirects, so the caller is
     // pointed at the root rather than a path this side would have to keep in step with it.
@@ -1761,12 +1780,11 @@ async fn open_locally(url: &str) {
 ///
 /// This is the seam for a viewer that dials through a command rather than a
 /// port, and for tooling that wants the RFB stream without a listening socket.
-async fn vnc_proxy(home: &ControlPlaneHome, client: &Client, resource: String) -> CommandResult<ExitCode> {
+async fn vnc_proxy(client: &Client, resource: String) -> CommandResult<ExitCode> {
     show_warnings();
     let agent = resolve_execution_agent(client, Some(resource), None, None).await?;
     let access = client.vnc_access(&agent).await?;
-    let wait = progress::Wait::start();
-    let target = wait
+    progress::Wait::start()
         .until(
             client,
             &agent,
@@ -1774,16 +1792,14 @@ async fn vnc_proxy(home: &ControlPlaneHome, client: &Client, resource: String) -
         )
         .await?;
     forward::relay_guest_port(
-        home.path(),
-        &target.sandbox,
+        client,
+        &agent,
         access.guest_port,
         tokio::io::stdin(),
         tokio::io::stdout(),
     )
     .await?;
-    // A blocked standard-input read would keep the runtime from shutting down;
-    // the relay is finished, so leave immediately.
-    std::process::exit(0)
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn vnc_info(
@@ -1948,84 +1964,108 @@ async fn resolve_execution_agent(
     require_name(name, "Agent").map_err(CommandError::from)
 }
 
-/// Writes an Execution's output to ours until it exits, while passing it our standard input when
-/// it takes input.
+/// Writes a command's output to ours until it ends, and returns its exit code, while passing it
+/// `input`'s source when there is one.
 async fn stream_execution(
-    execution: ::sandbox::execution::StartedExecution,
-) -> Result<::sandbox::execution::ExitStatus, Error> {
-    stream_execution_with(execution, tokio::io::stdin(), tokio::io::stdout(), tokio::io::stderr()).await
+    output: impl CommandOutput,
+    input: Option<(impl CommandInput, impl tokio::io::AsyncRead + Unpin)>,
+) -> Result<i32, Error> {
+    stream_execution_with(output, input, tokio::io::stdout(), tokio::io::stderr()).await
 }
 
-/// Writes an Execution's output to `stdout` and `stderr` until it exits, while passing it `source`
-/// when it takes input.
+/// What a command without a terminal prints, as agentd relays it.
+trait CommandOutput {
+    async fn next(&mut self) -> Result<Output, Error>;
+}
+
+impl CommandOutput for ProgramOutput {
+    async fn next(&mut self) -> Result<Output, Error> {
+        Self::next(self).await
+    }
+}
+
+/// The standard input of a command without a terminal, as agentd takes it.
+trait CommandInput {
+    async fn input(&mut self, bytes: bytes::Bytes) -> Result<(), Error>;
+    async fn end_of_input(&mut self) -> Result<(), Error>;
+}
+
+impl CommandInput for ProgramInput {
+    async fn input(&mut self, bytes: bytes::Bytes) -> Result<(), Error> {
+        Self::input(self, bytes).await
+    }
+
+    async fn end_of_input(&mut self) -> Result<(), Error> {
+        Self::end_of_input(self).await
+    }
+}
+
+/// Writes a command's output to `stdout` and `stderr` until it ends, while passing it `input`'s
+/// source when there is one.
 ///
-/// The output is flushed however the Execution ends, since `exec` may then leave with
-/// `std::process::exit`, which does not wait for a write still under way. When `source` cannot be
-/// read, the command still runs to its end, and that error is returned rather than its exit, so
+/// The output is flushed however the command ends, since `exec` may then leave with
+/// `std::process::exit`, which does not wait for a write still under way. When the source cannot
+/// be read, the command still runs to its end, and that error is returned rather than its exit, so
 /// that a command given part of its input does not look as if it succeeded.
 async fn stream_execution_with(
-    execution: ::sandbox::execution::StartedExecution,
-    source: impl tokio::io::AsyncRead + Unpin,
+    mut output: impl CommandOutput,
+    input: Option<(impl CommandInput, impl tokio::io::AsyncRead + Unpin)>,
     mut stdout: impl tokio::io::AsyncWrite + Unpin,
     mut stderr: impl tokio::io::AsyncWrite + Unpin,
-) -> Result<::sandbox::execution::ExitStatus, Error> {
-    let ::sandbox::execution::StartedExecution { id, input, mut events } = execution;
+) -> Result<i32, Error> {
     let output = async {
         let streamed = async {
-            while let Some(event) = events.next().await {
-                match event? {
-                    ExecutionEvent::Started { .. } => {}
-                    ExecutionEvent::Stdout(bytes) => stdout.write_all(&bytes).await?,
-                    ExecutionEvent::Stderr(bytes) => stderr.write_all(&bytes).await?,
-                    ExecutionEvent::Exited(status) => return Ok(status),
-                    ExecutionEvent::Failed { message } => {
-                        return Err(::sandbox::Error::ExecutionFailed { id, message }.into());
+            loop {
+                match output.next().await? {
+                    Output::Bytes(bytes) => stdout.write_all(&bytes).await?,
+                    Output::ErrorBytes(bytes) => stderr.write_all(&bytes).await?,
+                    Output::Ended(Ended::Exited(code)) => return Ok(code),
+                    // Such as a command that does not exist, which is no session's.
+                    Output::Ended(Ended::Error(message)) => return Err(Error::Invalid(message)),
+                    Output::Ended(Ended::Detached) => {
+                        return Err(Error::Invalid("the command was stopped".into()));
                     }
-                    _ => {
-                        return Err(Error::Sandbox(::sandbox::Error::Backend(
-                            "unsupported Execution event".into(),
-                        )));
+                    Output::Ended(Ended::SignedIn(_) | Ended::NotKept(_)) => {
+                        return Err(Error::Invalid(agent::client::AS_A_SIGN_IN.into()));
                     }
                 }
             }
-            Err(::sandbox::Error::ExecutionStreamEnded { id }.into())
         }
         .await;
         let flushed_stdout = stdout.flush().await;
         let flushed_stderr = stderr.flush().await;
-        let status = streamed?;
+        let code = streamed?;
         flushed_stdout?;
         flushed_stderr?;
-        Ok(status)
+        Ok(code)
     };
-    let Some(input) = input else {
+    let Some((mut input, source)) = input else {
         return output.await;
     };
     tokio::pin!(output);
     let read_error = std::cell::Cell::new(None);
-    let status = tokio::select! {
-        status = &mut output => status,
-        () = pass_input(source, input.as_ref(), &read_error) => output.await,
+    let code = tokio::select! {
+        code = &mut output => code,
+        () = pass_input(source, &mut input, &read_error) => output.await,
     };
     match read_error.take() {
-        None => status,
+        None => code,
         Some(error) => {
-            status?;
+            code?;
             Err(std::io::Error::new(error.kind(), format!("could not read standard input: {error}")).into())
         }
     }
 }
 
-/// Passes `source` to an Execution's standard input until end-of-file, which it then passes on.
+/// Passes `source` to a command's standard input until end-of-file, which it then passes on.
 ///
-/// It stops early when the Execution no longer takes input, as when the command exits before
-/// reading all of it, which is not an error, as writing to a pipe whose reader has gone is not.
-/// When `source` cannot be read, it sets `read_error` and closes the command's input as at
-/// end-of-file, so that the command can end. It sets the error first, since the command can end
-/// while the close is still under way, and the caller then stops waiting for it.
+/// It stops early when agentd no longer takes input, as when the command has ended. When `source`
+/// cannot be read, it sets `read_error` and ends the command's input as at end-of-file, so that the
+/// command can end. It sets the error first, since the command can end while the end is still
+/// under way, and the caller then stops waiting for it.
 async fn pass_input(
     mut source: impl tokio::io::AsyncRead + Unpin,
-    input: &dyn ::sandbox::execution::ExecutionInput,
+    input: &mut impl CommandInput,
     read_error: &std::cell::Cell<Option<std::io::Error>>,
 ) {
     let mut buffer = vec![0; 64 * 1024];
@@ -2039,24 +2079,21 @@ async fn pass_input(
                 break;
             }
         };
-        if let Err(error) = input.write_input(bytes).await {
+        if let Err(error) = input.input(bytes).await {
             tracing::debug!(%error, "the command no longer takes standard input");
             return;
         }
     }
-    if let Err(error) = input.close_input().await {
-        tracing::debug!(%error, "could not close the command's standard input");
+    if let Err(error) = input.end_of_input().await {
+        tracing::debug!(%error, "could not end the command's standard input");
     }
 }
 
-/// Reports how an Execution that was passed input ended, as `main` would, and returns the exit
-/// code to leave with. `exec` leaves with it at once, whether the command exited or failed.
-fn finish_passing_input(
-    result: Result<::sandbox::execution::ExitStatus, Error>,
-    stderr: &mut impl std::io::Write,
-) -> u8 {
+/// Reports how a command that was passed input ended, as `main` would, and returns the exit code
+/// to leave with. `exec` leaves with it at once, whether the command exited or failed.
+fn finish_passing_input(result: Result<i32, Error>, stderr: &mut impl std::io::Write) -> u8 {
     match result {
-        Ok(status) => exit_code(status.code),
+        Ok(code) => exit_code(code),
         Err(error) => {
             report_error(&error.into(), stderr);
             1
@@ -2195,12 +2232,7 @@ fn inference_error(error: Error) -> CommandError {
 /// run state, Ready or stopped, and returns it then; or until a terminal
 /// error, the timeout, or Ctrl-C.
 async fn wait_until_converged(client: &Client, name: &str, timeout: Duration) -> CommandResult<Agent> {
-    converge_shown(&progress::Wait::start(), client, name, timeout).await
-}
-
-/// Waits until `name` converges, showing its progress as `wait` does.
-async fn converge_shown(wait: &progress::Wait, client: &Client, name: &str, timeout: Duration) -> CommandResult<Agent> {
-    let waited = wait
+    let waited = progress::Wait::start()
         .until(client, name, tokio::time::timeout(timeout, client.converge(name)))
         .await;
     let Ok(converged) = waited else {
@@ -2208,7 +2240,9 @@ async fn converge_shown(wait: &progress::Wait, client: &Client, name: &str, time
             Some(agent) if agent.spec.is_stopped() => {
                 format!("timed out waiting for agent {name:?} to stop; agentd keeps stopping it")
             }
-            agent => wait_timeout_message(name, agent.as_ref().and_then(|agent| agent.status.ready_condition())),
+            agent => {
+                agent::client::ready_timeout(name, agent.as_ref().and_then(|agent| agent.status.ready_condition()))
+            }
         }));
     };
     converged.map_err(CommandError::from)
@@ -2398,16 +2432,6 @@ async fn restart(client: &Client, target: RunStateTarget, now: bool) -> CommandR
     Ok(())
 }
 
-fn wait_timeout_message(name: &str, ready: Option<&agent::Condition>) -> String {
-    let Some(ready) = ready else {
-        return format!("timed out waiting for agent {name:?} to become Ready; no Ready condition was reported");
-    };
-    format!(
-        "timed out waiting for agent {name:?} to become Ready: {}",
-        ready.summary()
-    )
-}
-
 /// Parses `--mount SOURCE[:TARGET]`. The target is what follows the last `:` before a `/`, so a
 /// Windows drive, as in `C:\\src`, stays part of the source.
 fn parse_bind_source(value: &str) -> Result<agent::control_plane::BindSource, String> {
@@ -2525,77 +2549,9 @@ fn print_table(lines: &[String]) {
     }
 }
 
+/// Starts the `agentd` beside this `agentctl` unless one from this build answers.
 async fn ensure_daemon(home: &ControlPlaneHome, client: &Client) -> Result<(), Error> {
-    if let Ok(daemon) = client.health().await {
-        return daemon.require_compatible();
-    }
-    let mut daemon = spawn_daemon(home)?;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Ok(daemon) = client.health().await {
-            return daemon.require_compatible();
-        }
-        if let Some(status) = daemon.try_wait()? {
-            return Err(startup_failure(
-                home,
-                &format!("automatic startup exited with {status}"),
-            ));
-        }
-    }
-    Err(startup_failure(
-        home,
-        "automatic startup did not become ready within 10 seconds",
-    ))
-}
-
-/// An update stops agentd and keeps it stopped until it starts the new one, so a command that
-/// tries to start agentd meanwhile fails. The update need not be for this command's home, so the
-/// usual diagnostics stay.
-fn startup_failure(home: &ControlPlaneHome, failure: &str) -> Error {
-    let diagnostics = daemon_startup_diagnostics(home);
-    if InstallPaths::resolve()
-        .and_then(|paths| paths.update_running())
-        .unwrap_or(false)
-    {
-        return Error::Daemon(format!(
-            "{failure}, likely because an agentctl update is running; rerun this command once it has finished, or {diagnostics}"
-        ));
-    }
-    Error::Daemon(format!("{failure}; {diagnostics}"))
-}
-
-fn daemon_startup_diagnostics(home: &ControlPlaneHome) -> String {
-    let log = home.daemon_log_path();
-    let marker = home.pending_session_relaunch_path();
-    if marker.exists() {
-        format!(
-            "see {}; pending post-upgrade session relaunch: {}",
-            log.display(),
-            marker.display()
-        )
-    } else {
-        format!("see {}", log.display())
-    }
-}
-
-fn spawn_daemon(home: &ControlPlaneHome) -> Result<Child, Error> {
-    home.prepare()?;
-    let log = home.open_daemon_log()?;
-    let executable = daemon_executable(&std::env::current_exe()?);
-    let mut command = ProcessCommand::new(executable);
-    command
-        .arg("--home")
-        .arg(home.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log);
-    agent::local::process::configure_detached(&mut command);
-    agent::local::process::configure_logging(&mut command);
-    command.spawn().map_err(Error::from)
-}
-
-fn daemon_executable(agentctl: &Path) -> PathBuf {
-    agentctl.with_file_name(format!("agentd{}", std::env::consts::EXE_SUFFIX))
+    agent::local::daemon::ensure(home, client, &agent::local::daemon::beside(&std::env::current_exe()?)).await
 }
 
 fn apply_manifest_path(
@@ -2902,14 +2858,14 @@ async fn run_agent(
     let Some(session) = session else {
         return Ok(());
     };
-    let target = progress::Wait::start()
+    let session = progress::Wait::start()
         .until(
             client,
             &name,
             client.ensure_session(&name, session, selection.request(None), WaitPolicy::UntilConverged),
         )
         .await?;
-    agent::sessions::attach(home.path(), &target).await?;
+    terminal::attach_session(home, client, &name, &session.name).await?;
     Ok(())
 }
 
@@ -2934,7 +2890,7 @@ async fn login(
                 false,
                 "",
             ),
-            None => return sandbox_login(client, home, harness, name).await,
+            None => return sandbox_login(client, harness, name).await,
         },
     };
     let stored = client
@@ -2944,14 +2900,9 @@ async fn login(
     Ok(())
 }
 
-/// Signs in to `harness` in a short-lived agent and stores the login as `name`, for a machine
-/// without the harness's own command.
-async fn sandbox_login(
-    client: &Client,
-    home: &ControlPlaneHome,
-    harness: agent::Harness,
-    name: agent::harness::LoginName,
-) -> CommandResult<()> {
+/// Signs in to `harness` in a short-lived agent and has agentd store the login as `name`, for a
+/// machine without the harness's own command.
+async fn sandbox_login(client: &Client, harness: agent::Harness, name: agent::harness::LoginName) -> CommandResult<()> {
     let display = harness.display_name();
     let Some(recipe) = agent::harness::sandbox_sign_in(harness) else {
         return Err(Error::Invalid(format!("{display} has no login to sign in to")).into());
@@ -2961,39 +2912,29 @@ async fn sandbox_login(
             "{display} is not installed here, and signing in without it needs a terminal and a browser"
         )));
     }
-    let credential = sandbox_sign_in::sign_in(client, home, display, &recipe).await?;
-    // A credential read off the sign-in's screen can be missed or come out garbled while the person
-    // still sees it whole, so they can paste it instead.
-    let read_off_screen = recipe.artifact.is_none();
-    let paste = |what: String| {
-        CommandError::Message(format!(
-            "{what}; paste the one it printed into {} with --from-stdin",
-            agent::harness::login_command(harness, &name)
+    let keep = agent::sign_in::Keep::Harness {
+        harness,
+        login: name.clone(),
+    };
+    match sandbox_sign_in::sign_in(client, display, keep).await? {
+        Ok(agent::sign_in::Kept::Harness(stored)) => {
+            println!("{} login {} stored", stored.provider, stored.login);
+            Ok(())
+        }
+        Ok(agent::sign_in::Kept::Account(_)) => Err(Error::Invalid(format!(
+            "agentd kept something other than a {display} login; is agentctl the same build as agentd?"
         ))
-    };
-    let credential = match credential {
-        Ok(credential) => credential,
-        Err(failure) => {
-            return Err(match *failure.error {
-                Error::Invalid(reason) if read_off_screen => paste(reason),
-                error => error.into(),
-            });
-        }
-    };
-    let stored = match client
-        .auth_login(harness, name.clone(), credential.to_string(), false)
-        .await
-    {
-        Ok(stored) => stored,
-        Err(error) if read_off_screen => {
-            return Err(paste(format!(
-                "the {display} credential read from the screen was refused: {error}"
-            )));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    println!("{} login {} stored", stored.provider, stored.login);
-    Ok(())
+        .into()),
+        // A credential read off the sign-in's screen can be missed or come out garbled while the
+        // person still sees it whole, so they can paste it instead.
+        Err(failure) => Err(match *failure.error {
+            Error::Invalid(reason) if recipe.artifact.is_none() => CommandError::Message(format!(
+                "{reason}; paste the one it printed into {} with --from-stdin",
+                agent::harness::login_command(harness, &name)
+            )),
+            error => error.into(),
+        }),
+    }
 }
 
 async fn logout(client: &Client, harness: agent::Harness, name: agent::harness::LoginName) -> CommandResult<()> {
@@ -3314,6 +3255,63 @@ mod tests {
         }
     }
 
+    /// A blocking task that waits until the test lets it go stands in for a read of standard
+    /// input that stays open, as `ssh` keeps the input of `ssh-proxy`.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio reads standard input on a blocking thread, and the command runs on a thread the test can give up on"
+    )]
+    fn a_command_leaves_with_its_error_while_a_read_of_standard_input_is_blocked() {
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = run_command(async move {
+                let (reading, read_started) = tokio::sync::oneshot::channel();
+                drop(tokio::task::spawn_blocking(move || {
+                    reading.send(()).ok();
+                    held.recv().ok();
+                }));
+                read_started.await.ok();
+                Err::<(), _>(CommandError::Message("the relay failed".into()))
+            });
+            ended.send(result.map_err(|error| error.to_string())).ok();
+        });
+        let result = end.recv_timeout(Duration::from_secs(10));
+        let_go.send(()).ok();
+        assert_eq!(
+            result,
+            Ok(Err("the relay failed".into())),
+            "the command should leave with its error without waiting for the read"
+        );
+    }
+
+    /// A blocking task that takes a moment stands in for a write of output still under way.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio writes standard output on a blocking thread"
+    )]
+    fn a_command_leaves_once_output_still_being_written_is_written() {
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writing = std::sync::Arc::clone(&written);
+        let result = run_command(async move {
+            let (started, write_started) = tokio::sync::oneshot::channel();
+            drop(tokio::task::spawn_blocking(move || {
+                started.send(()).ok();
+                std::thread::sleep(Duration::from_millis(100));
+                writing.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+            write_started.await.ok();
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert!(
+            written.load(std::sync::atomic::Ordering::SeqCst),
+            "output still being written when the command ends should be written before it leaves"
+        );
+    }
+
     #[test]
     fn kill_is_stop_now() {
         let stop = |arguments: &[&str]| {
@@ -3393,18 +3391,6 @@ mod tests {
             .expect_err("preview daemon is incompatible");
         assert!(error.to_string().contains("protocol Some(\"v1\")"));
         assert!(!home.daemon_log_path().exists(), "no second daemon was spawned");
-    }
-
-    #[test]
-    fn startup_diagnostics_identify_a_pending_session_relaunch() {
-        let directory = tempfile::TempDir::new().expect("temporary home");
-        let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
-        std::fs::write(home.pending_session_relaunch_path(), "pending").expect("marker");
-
-        let diagnostic = daemon_startup_diagnostics(&home);
-
-        assert!(diagnostic.contains(&home.daemon_log_path().display().to_string()));
-        assert!(diagnostic.contains(&home.pending_session_relaunch_path().display().to_string()));
     }
 
     impl agent::control_api::Connector for StalledConnector {
@@ -3714,39 +3700,49 @@ mod tests {
         }
     }
 
-    impl ::sandbox::execution::ExecutionInput for RecordedInput {
-        fn write_input(&self, bytes: bytes::Bytes) -> ::sandbox::LocalFuture<'_, Result<(), ::sandbox::Error>> {
-            Box::pin(async move {
-                self.attempts.set(self.attempts.get() + 1);
-                if self.writes.get() == self.accepted {
-                    return Err(::sandbox::Error::Backend("the command exited".into()));
-                }
-                self.writes.set(self.writes.get() + 1);
-                self.written.borrow_mut().extend_from_slice(&bytes);
-                Ok(())
-            })
+    impl CommandInput for RecordedInput {
+        fn input(&mut self, bytes: bytes::Bytes) -> impl std::future::Future<Output = Result<(), Error>> {
+            self.attempts.set(self.attempts.get() + 1);
+            if self.writes.get() == self.accepted {
+                return std::future::ready(Err(Error::Session("the command exited".into())));
+            }
+            self.writes.set(self.writes.get() + 1);
+            self.written.borrow_mut().extend_from_slice(&bytes);
+            std::future::ready(Ok(()))
         }
 
-        fn close_input(&self) -> ::sandbox::LocalFuture<'_, Result<(), ::sandbox::Error>> {
-            Box::pin(async move {
-                self.closed.set(true);
-                if let Some(closed) = self.on_close.borrow_mut().take() {
-                    let _ = closed.send(());
-                }
-                if self.close_stays_pending {
-                    std::future::pending::<()>().await;
-                }
-                Ok(())
-            })
+        async fn end_of_input(&mut self) -> Result<(), Error> {
+            self.closed.set(true);
+            if let Some(closed) = self.on_close.borrow_mut().take() {
+                let _ = closed.send(());
+            }
+            if self.close_stays_pending {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    /// What agentd relays of a command, played back.
+    struct PlayedOutput(std::pin::Pin<Box<dyn futures_util::Stream<Item = Output>>>);
+
+    impl CommandOutput for PlayedOutput {
+        async fn next(&mut self) -> Result<Output, Error> {
+            use futures_util::StreamExt as _;
+            // As a connection to agentd that is lost before it says the command ended.
+            self.0
+                .next()
+                .await
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())
         }
     }
 
     #[tokio::test(flavor = "local")]
     async fn passed_input_reaches_the_command_and_then_ends() {
         let source = vec![b'x'; 200 * 1024];
-        let input = RecordedInput::accepting(usize::MAX);
+        let mut input = RecordedInput::accepting(usize::MAX);
         let read_error = Cell::new(None);
-        pass_input(source.as_slice(), &input, &read_error).await;
+        pass_input(source.as_slice(), &mut input, &read_error).await;
         assert!(read_error.take().is_none(), "no read error should be reported");
         let written = input.written.borrow();
         assert!(
@@ -3761,9 +3757,9 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn passing_input_stops_when_the_command_takes_no_more() {
         let source = vec![b'x'; 200 * 1024];
-        let input = RecordedInput::accepting(1);
+        let mut input = RecordedInput::accepting(1);
         let read_error = Cell::new(None);
-        pass_input(source.as_slice(), &input, &read_error).await;
+        pass_input(source.as_slice(), &mut input, &read_error).await;
         assert!(read_error.take().is_none(), "no read error should be reported");
         assert_eq!(
             input.attempts.get(),
@@ -3789,40 +3785,21 @@ mod tests {
         }
     }
 
-    fn started_execution(
-        input: Option<std::rc::Rc<dyn ::sandbox::execution::ExecutionInput>>,
-        events: ::sandbox::execution::ExecutionEventStream,
-    ) -> ::sandbox::execution::StartedExecution {
-        ::sandbox::execution::StartedExecution {
-            id: "00000000-0000-0000-0000-000000000000".parse().expect("an Execution id"),
-            input,
-            events,
-        }
-    }
-
     #[tokio::test(flavor = "local")]
-    async fn exec_flushes_output_written_before_the_execution_fails() {
-        let endings: [Option<ExecutionEvent>; 2] = [None, Some(ExecutionEvent::Failed { message: "lost".into() })];
+    async fn exec_flushes_output_written_before_the_command_fails() {
+        let endings = [None, Some(Output::Ended(Ended::Error("lost".into())))];
         for ending in endings {
-            let events = [
-                ExecutionEvent::Stdout("out".into()),
-                ExecutionEvent::Stderr("err".into()),
-            ]
-            .into_iter()
-            .chain(ending)
-            .map(Ok);
-            let execution = started_execution(None, Box::pin(futures_util::stream::iter(events)));
+            let played = [Output::Bytes("out".into()), Output::ErrorBytes("err".into())]
+                .into_iter()
+                .chain(ending);
+            let output = PlayedOutput(Box::pin(futures_util::stream::iter(played)));
             let mut stdout = tokio::io::BufWriter::new(Vec::new());
             let mut stderr = tokio::io::BufWriter::new(Vec::new());
-            let result = stream_execution_with(execution, tokio::io::empty(), &mut stdout, &mut stderr).await;
+            let no_input: Option<(RecordedInput, tokio::io::Empty)> = None;
+            let result = stream_execution_with(output, no_input, &mut stdout, &mut stderr).await;
             assert!(
-                matches!(
-                    result,
-                    Err(Error::Sandbox(
-                        ::sandbox::Error::ExecutionStreamEnded { .. } | ::sandbox::Error::ExecutionFailed { .. }
-                    ))
-                ),
-                "the execution's own error should be returned: {result:?}"
+                matches!(&result, Err(Error::Invalid(_) | Error::Io(_))),
+                "how the command failed should be returned: {result:?}"
             );
             assert_eq!(stdout.get_ref().as_slice(), b"out", "standard output should be flushed");
             assert_eq!(stderr.get_ref().as_slice(), b"err", "standard error should be flushed");
@@ -3831,10 +3808,10 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn passing_input_closes_it_and_reports_a_read_error() {
-        let input = RecordedInput::accepting(usize::MAX);
+        let mut input = RecordedInput::accepting(usize::MAX);
         let source = tokio::io::AsyncReadExt::chain(&b"prefix"[..], FailingRead);
         let read_error = Cell::new(None);
-        pass_input(source, &input, &read_error).await;
+        pass_input(source, &mut input, &read_error).await;
         assert!(read_error.take().is_some(), "the read error should be reported");
         assert_eq!(input.written.borrow().as_slice(), b"prefix");
         assert!(
@@ -3849,12 +3826,12 @@ mod tests {
         *input.on_close.borrow_mut() = Some(closed);
         let exited = futures_util::stream::once(async move {
             let _ = on_closed.await;
-            Ok(ExecutionEvent::Exited(::sandbox::execution::ExitStatus { code: 0 }))
+            Output::Ended(Ended::Exited(0))
         });
-        let execution = started_execution(Some(std::rc::Rc::new(input)), Box::pin(exited));
+        let output = PlayedOutput(Box::pin(exited));
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            stream_execution_with(execution, source, tokio::io::sink(), tokio::io::sink()),
+            stream_execution_with(output, Some((input, source)), tokio::io::sink(), tokio::io::sink()),
         )
         .await
         .expect("the execution should end once its input is closed");
@@ -3907,9 +3884,8 @@ mod tests {
             printed.starts_with("agentctl: ") && printed.contains("spawn failed"),
             "the error should be printed: {printed:?}"
         );
-        let exited = Ok(::sandbox::execution::ExitStatus { code: 7 });
         let mut stderr = Vec::new();
-        assert_eq!(finish_passing_input(exited, &mut stderr), 7);
+        assert_eq!(finish_passing_input(Ok(7), &mut stderr), 7);
         assert_eq!(String::from_utf8_lossy(&stderr), "", "an exit should print nothing");
     }
 
@@ -4038,23 +4014,6 @@ mod tests {
         assert_eq!(parse_duration("2h").expect("hours"), Duration::from_hours(2));
         assert!(parse_duration("0s").is_err());
         assert!(parse_duration("forever").is_err());
-    }
-
-    #[test]
-    fn wait_timeout_reports_the_last_ready_diagnostic() {
-        let condition = agent::Condition {
-            kind: "Ready".into(),
-            status: agent::ConditionStatus::False,
-            reason: "SecretMissing".into(),
-            message: ".env does not define required variable \"GITHUB_TOKEN\"".into(),
-            last_transition_time: None,
-        };
-
-        let message = wait_timeout_message("worker", Some(&condition));
-        assert!(
-            message.contains("\"worker\"") && message.contains("SecretMissing") && message.contains(&condition.message),
-            "{message}"
-        );
     }
 
     #[test]
