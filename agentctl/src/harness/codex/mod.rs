@@ -359,6 +359,13 @@ mod tests {
             ["https://auth.openai.com/codex/device"]
         );
         let sign_in = super::sandbox_sign_in();
+        let mut shown = sign_in.shown();
+        shown.push(SIGN_IN_OUTPUT.as_bytes());
+        assert_eq!(
+            shown.as_bytes(),
+            b"",
+            "a sign-in that leaves a file keeps nothing it showed"
+        );
         let credential = sign_in
             .credential(SIGN_IN_OUTPUT.as_bytes(), Some(b"{\"auth_mode\":\"chatgpt\"}\n"))
             .expect("credential");

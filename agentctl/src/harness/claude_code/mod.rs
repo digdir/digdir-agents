@@ -524,6 +524,15 @@ mod tests {
         let sign_in = super::sandbox_sign_in();
         let token = sign_in.credential(output.as_bytes(), None).expect("token");
         assert_eq!(token.as_str(), TOKEN);
+        // However long it waited for the person, redrawing, what agentd keeps of it ends with the token.
+        let mut shown = sign_in.shown();
+        for _ in 0..100_000 {
+            shown.push(b"\x1b[2K\r\x1b[1A\x1b[2KWaiting for you to sign in...\r\n");
+        }
+        shown.push(output.as_bytes());
+        assert!(shown.as_bytes().len() <= 1024 * 1024);
+        let token = sign_in.credential(shown.as_bytes(), None).expect("token");
+        assert_eq!(token.as_str(), TOKEN);
         sign_in
             .credential(b"Paste code here if prompted >", None)
             .expect_err("a sign-in that printed no token has no credential");
