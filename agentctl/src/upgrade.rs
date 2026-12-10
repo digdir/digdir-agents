@@ -278,6 +278,12 @@ impl Release {
     }
 }
 
+/// Whether the release directory `release` has the GUI.
+#[must_use]
+pub fn has_gui(release: &Path) -> bool {
+    release.join(binary_name("agent-gui")).is_file()
+}
+
 /// Adds the GUI to `release`, a release of `version` from `repository` that lacks it, and returns whether it did.
 ///
 /// The GUI comes from its archive beside the release's own. A release from before the GUI has no such archive.
@@ -335,9 +341,14 @@ fn add_gui_from(release: &Path, version: &str, archive: &Path, checksum: &Path) 
     let extracted = tempfile::Builder::new().prefix("agent-gui-").tempdir()?;
     extract_exactly(archive, extracted.path(), std::slice::from_ref(&gui))?;
     // Copied beside it first, so the release never holds half a binary.
+    // A release with anything else in it fails validation, so a copy that fails leaves nothing behind.
     let partial = release.join(format!(".{gui}.partial"));
-    fs::copy(extracted.path().join(&gui), &partial)?;
-    fs::rename(&partial, release.join(&gui))?;
+    if let Err(error) =
+        fs::copy(extracted.path().join(&gui), &partial).and_then(|_| fs::rename(&partial, release.join(&gui)))
+    {
+        let _ = fs::remove_file(&partial);
+        return Err(error.into());
+    }
     if let Err(error) = validate_release_directory(release, version) {
         let _ = fs::remove_file(release.join(&gui));
         return Err(error);
@@ -596,6 +607,20 @@ impl UpdateJournal {
         }
         Ok(())
     }
+}
+
+/// Whether `program` is one of the programs in the release `paths` has active, so that updating that installation
+/// updates it. A standalone copy elsewhere is not, and a managed update would leave it as it is.
+///
+/// # Errors
+///
+/// Returns an error when `program` or the active release cannot be resolved.
+pub fn runs_from_current_release(paths: &InstallPaths, program: &Path) -> Result<bool, Error> {
+    let Some(current) = current_release(paths)? else {
+        return Ok(false);
+    };
+    let program = common::fs::canonicalize(program)?;
+    Ok(program.parent() == Some(common::fs::canonicalize(&current)?.as_path()))
 }
 
 /// Reads the active release pointer, treating a missing release as absent.
@@ -1048,7 +1073,11 @@ pub fn validate_release_directory(path: &Path, version: &str) -> Result<(), Erro
 fn run_version(executable: &Path) -> std::io::Result<std::process::Output> {
     let deadline = std::time::Instant::now() + BUSY_EXECUTABLE_TIMEOUT;
     loop {
-        match Command::new(executable).arg("--version").output() {
+        let mut command = Command::new(executable);
+        command.arg("--version");
+        // agent-gui checks for updates, and has no console for this one to share.
+        crate::local::process::configure_hidden(&mut command);
+        match command.output() {
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy && std::time::Instant::now() < deadline =>
             {
@@ -1343,6 +1372,24 @@ mod tests {
             error.to_string().contains("unsupported agentctl update journal format"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn only_a_program_in_the_active_release_runs_from_it() {
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let paths = InstallPaths::new(temporary.path().join("install"), temporary.path().join("bin")).expect("paths");
+        let release = paths.releases().join("current");
+        let standalone = temporary.path().join("standalone");
+        for directory in [&release, &standalone] {
+            fs::create_dir_all(directory).expect("directory");
+            fs::write(directory.join("agentctl"), "").expect("program");
+        }
+        assert!(!runs_from_current_release(&paths, &release.join("agentctl")).expect("no release yet"));
+
+        activate_release(&paths, &release).expect("activation");
+
+        assert!(runs_from_current_release(&paths, &release.join("agentctl")).expect("managed"));
+        assert!(!runs_from_current_release(&paths, &standalone.join("agentctl")).expect("standalone"));
     }
 
     #[test]

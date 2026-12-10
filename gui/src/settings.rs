@@ -4,10 +4,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -55,8 +52,9 @@ pub(crate) struct Settings {
     home: ControlPlaneHome,
     agentctl: PathBuf,
     checked: Mutex<Option<(Instant, UpdateView)>>,
-    /// Whether the GUI starts at login, kept since only this GUI changes it and asking the desktop can be slow.
-    start_at_login: AtomicBool,
+    /// Whether the GUI starts at login, kept since only this GUI changes it and asking the desktop can be slow. The tray
+    /// follows it, as the page can change it.
+    start_at_login: tokio::sync::watch::Sender<bool>,
 }
 
 impl Settings {
@@ -65,7 +63,7 @@ impl Settings {
             home,
             agentctl,
             checked: Mutex::default(),
-            start_at_login: AtomicBool::new(autostart::enabled()),
+            start_at_login: tokio::sync::watch::Sender::new(autostart::enabled()),
         }
     }
 
@@ -76,7 +74,12 @@ impl Settings {
 
     /// Whether the GUI starts at login.
     pub(crate) fn starts_at_login(&self) -> bool {
-        self.start_at_login.load(Ordering::Relaxed)
+        *self.start_at_login.borrow()
+    }
+
+    /// Whether the GUI starts at login, as it changes.
+    pub(crate) fn start_at_login_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.start_at_login.subscribe()
     }
 
     pub(crate) async fn view(&self) -> SettingsView {
@@ -113,9 +116,18 @@ impl Settings {
             checked.as_ref().map(|(at, _)| *at)
         };
         let view = match InstallPaths::resolve() {
-            Ok(paths) => match agent::upgrade::available_update(&paths).await {
-                Ok((_, Some(version))) => UpdateView::Available { version },
-                Ok((_, None)) => UpdateView::UpToDate,
+            // `agentctl self update` updates the managed installation, which a copy installed on its own is not part of.
+            Ok(paths) => match agent::upgrade::runs_from_current_release(&paths, &self.agentctl) {
+                Ok(true) => match agent::upgrade::available_update(&paths).await {
+                    Ok((_, Some(version))) => UpdateView::Available { version },
+                    Ok((_, None)) => UpdateView::UpToDate,
+                    Err(error) => UpdateView::Failed {
+                        reason: format!("Could not check for updates: {error}"),
+                    },
+                },
+                Ok(false) => UpdateView::Unsupported {
+                    reason: "This copy was installed on its own and does not update itself. Install the new release the way you installed this one.".into(),
+                },
                 Err(error) => UpdateView::Failed {
                     reason: format!("Could not check for updates: {error}"),
                 },
@@ -144,7 +156,7 @@ impl Settings {
     pub(crate) fn set_start_at_login(&self, enabled: bool) -> Result<(), String> {
         let command = enabled.then(|| autostart::this_program(self.home.path())).transpose()?;
         autostart::set(command.as_ref())?;
-        self.start_at_login.store(enabled, Ordering::Relaxed);
+        self.start_at_login.send_replace(enabled);
         Ok(())
     }
 

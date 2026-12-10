@@ -258,10 +258,15 @@ async fn switch_release(completion: Completion, home: &ControlPlaneHome) -> Comm
     let _install_lock = paths.lock().await?;
     validate_target_process(&paths, &target_release, &target_version)?;
     // An updater from before the GUI installs the release without it, and this is the release's own updater. The
-    // agents need no GUI, so the update goes on without one that could not be added.
+    // agents need no GUI, so a first install goes on without one that could not be added. An installation that had
+    // one stops before it switches, so the GUI that was stopped starts again from the release it ran from, and the
+    // update can be tried again.
     match upgrade::add_gui(&target_release, &target_version, &repository).await {
         Ok(true) => println!("Add agent-gui"),
         Ok(false) => {}
+        Err(error) if previous_release.as_deref().is_some_and(upgrade::has_gui) => {
+            return Err(Error::Invalid(format!("could not add agent-gui to the new release: {error}")).into());
+        }
         Err(error) => eprintln!("Warning: agent-gui is not installed: {error}"),
     }
     let (mut journal, journal_is_new) = if let Some(journal) = UpdateJournal::read_unfinished(&paths)? {
