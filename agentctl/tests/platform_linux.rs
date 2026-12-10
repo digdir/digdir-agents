@@ -1169,28 +1169,11 @@ fn is_sudo(spec: &sandbox::execution::ExecutionSpec, expected: &[&str]) -> bool 
     )
 }
 
-/// An agent whose image initializes the sandbox, with its files in `directory`.
+/// Agent `worker`, whose image initializes the sandbox, with its files in `directory`.
 fn image_init_record(directory: &std::path::Path) -> AgentRecord {
-    let home = directory.join("home");
-    std::fs::create_dir_all(&home).expect("home directory");
-    std::fs::write(directory.join("instructions.md"), "test instructions").expect("instruction file");
-    let mut resource = support::agent("worker");
-    resource.metadata.generation = 1;
-    resource.spec.home = Some(HomeSpec { source: home });
-    resource.spec.sandbox.init_system = InitSystem::Image;
-    AgentRecord {
-        id: "8d1b0d3e-3c55-4a8f-9e0a-2f3f1f6c9b21".parse().expect("Agent ID"),
-        source_directory: PathBuf::from(directory),
-        manifest_path: None,
-        env_file: None,
-        agent: resource,
-        optional_mount_sources: std::collections::BTreeMap::new(),
-        volume_revisions: std::collections::BTreeMap::new(),
-        origin: agent::Origin::Local,
-        lifetime: agent::Lifetime::UntilDeleted,
-        bindings: std::collections::BTreeMap::new(),
-        exposed_files: std::collections::BTreeSet::new(),
-    }
+    let mut record = worker_record(directory);
+    record.agent.spec.sandbox.init_system = InitSystem::Image;
+    record
 }
 
 fn is_uptime_read(spec: &sandbox::execution::ExecutionSpec) -> bool {
@@ -1223,19 +1206,7 @@ fn queue_booting_guest(backend: &memory::Provider, probes: usize) {
         backend.queue_execution_events_matching(is_uptime_read, uptime("2.00"));
     }
     backend.queue_execution_events_matching(
-        |spec| {
-            is_sudo(
-                spec,
-                &[
-                    "-n",
-                    "/usr/bin/systemctl",
-                    "show",
-                    "-p",
-                    "LoadState,ActiveState,Result,ConditionResult",
-                    "agent-workspace-init.service",
-                ],
-            )
-        },
+        is_workspace_query,
         vec![
             ExecutionEvent::Started { process_id: None },
             ExecutionEvent::Stdout(
