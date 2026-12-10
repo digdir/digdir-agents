@@ -15,10 +15,18 @@ const TOKEN_FILE: &str = ".config/gh/token";
 /// Runs the device sign-in, then writes the token where the host reads it back. With its input
 /// away from the terminal, `gh` shows the code and the link and waits for the browser at once,
 /// rather than for Enter to open a browser the sandbox doesn't have. The sign-in agent has no
-/// keyring, so `gh` keeps the token in its configuration.
+/// keyring, so `gh` keeps the token in its configuration. Given a login's name, it first asks
+/// whether to keep the token as that login, saying whom it acts as, and leaves no token unless the
+/// person says yes.
 const SCRIPT: &str = r#"umask 077 \
 && gh auth login --hostname github.com --web --git-protocol https --clipboard=false --expiring=false \
    --insecure-storage --scopes "$1" </dev/null \
+&& if [ -n "$3" ]; then
+     user=$(gh api user --jq .login) || exit
+     printf '\nKeep the token as the login %s, for agents to act as %s? [y/N] ' "$3" "$user"
+     read -r answer
+     case $answer in [yY]*) ;; *) exit 1 ;; esac
+   fi \
 && gh auth token --hostname github.com >"$HOME/$2""#;
 
 /// The internal definition the sign-in runs in, whose image has `gh`.
@@ -31,14 +39,16 @@ pub const REVOKE_PAGE: &str = super::TokenKind::Oauth.revoke_page();
 ///
 /// The token is one of the GitHub CLI's own OAuth app, with the [`super::SCOPES`] agents need. It
 /// does not expire: `gh` would refresh an expiring one, which agents cannot.
+///
+/// Given the name of the login it is for, it asks the person to confirm whom the token acts as.
 #[must_use]
-pub fn sandbox_sign_in() -> SandboxSignIn {
+pub fn sandbox_sign_in(confirm_as: Option<&str>) -> SandboxSignIn {
     let scopes = additional_scopes();
     SandboxSignIn::new(
         DEFINITION,
         sandbox::execution::ExecutionSpec::command(
             sandbox::SandboxPath::new("/bin/sh"),
-            ["-c", SCRIPT, "sh", &scopes, TOKEN_FILE].map(str::to_owned),
+            ["-c", SCRIPT, "sh", &scopes, TOKEN_FILE, confirm_as.unwrap_or_default()].map(str::to_owned),
         )
         .with_environment([
             ("GH_NO_UPDATE_NOTIFIER".into(), "1".into()),
@@ -77,7 +87,7 @@ mod tests {
     #[test]
     fn the_sign_in_asks_gh_for_the_scopes_it_does_not_request_by_default() {
         assert_eq!(additional_scopes(), "workflow,read:project");
-        let sign_in = sandbox_sign_in();
+        let sign_in = sandbox_sign_in(None);
         let arguments = format!("{:?}", sign_in.execution);
         assert!(arguments.contains("workflow,read:project"), "{arguments}");
         assert_eq!(
@@ -111,7 +121,7 @@ mod tests {
     fn the_device_page_is_found_in_what_gh_prints() {
         let output = b"\x1b[0;33m!\x1b[0m First copy your one-time code: \x1b[0;1;39mABCD-1234\x1b[0m\r\n\
             \x1b[0;1;39mOpen this URL\x1b[0m to continue in your web browser: https://github.com/login/device\r\n";
-        let links = sandbox_sign_in().links(output);
+        let links = sandbox_sign_in(None).links(output);
         assert_eq!(
             links.iter().map(reqwest::Url::as_str).collect::<Vec<_>>(),
             ["https://github.com/login/device"]

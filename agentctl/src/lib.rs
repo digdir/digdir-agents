@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod authorization;
 pub mod bundled;
+pub mod client;
 pub mod control_api;
 pub mod control_plane;
 mod controller;
@@ -13,6 +14,7 @@ pub mod definitions;
 mod dockerfile;
 pub mod environment;
 pub mod exposed;
+pub mod forward;
 pub mod github;
 pub mod harness;
 mod host_pattern;
