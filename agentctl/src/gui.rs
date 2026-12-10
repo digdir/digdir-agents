@@ -419,6 +419,31 @@ enum Command {
     },
 }
 
+impl Command {
+    /// Answers the command with `error` instead of running it.
+    fn refuse(self, error: String) {
+        match self {
+            Self::Agent { reply, .. }
+            | Self::CreateSession { reply, .. }
+            | Self::DeleteSession { reply, .. }
+            | Self::ArchiveSession { reply, .. }
+            | Self::OpenInTerminal { reply, .. }
+            | Self::CloseForward { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Open { reply, .. } => {
+                let _ = reply.send(Err(OpenError::Failed(error)));
+            }
+            Self::OpenTerminal { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Log { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
 /// What the core's thread keeps.
 struct Context {
     client: Rc<Client>,
@@ -427,6 +452,39 @@ struct Context {
     publish_forwards: watch::Sender<Vec<Forward>>,
     /// The agents agentd last listed, once it has, which a forward that finished starting is checked against.
     agents: std::cell::RefCell<Option<Vec<crate::Agent>>>,
+    /// Whether the agentd the core reaches is this build's, or why not, once the core has asked. Commands wait for
+    /// it, and none reaches an agentd from another build, which may not mean by a call what this build does.
+    daemon: watch::Sender<Option<Outcome<()>>>,
+}
+
+impl Context {
+    fn new(client: Client, options: Options, publish_forwards: watch::Sender<Vec<Forward>>) -> Self {
+        Self {
+            client: Rc::new(client),
+            options,
+            forwards: std::cell::RefCell::default(),
+            publish_forwards,
+            agents: std::cell::RefCell::default(),
+            daemon: watch::Sender::new(None),
+        }
+    }
+
+    /// Waits until the core knows whether agentd is this build's, and says why not when it isn't.
+    async fn compatible(&self) -> Outcome<()> {
+        let mut daemon = self.daemon.subscribe();
+        let checked = daemon.wait_for(Option::is_some).await.map_err(|_| STOPPED.to_owned())?;
+        checked.clone().unwrap_or(Ok(()))
+    }
+
+    /// Starts agentd unless one answers, and records whether it is this build's.
+    async fn check_daemon(&self) -> Outcome<()> {
+        self.daemon.send_replace(None);
+        let checked = crate::local::daemon::ensure(&self.options.home, &self.client, &self.options.daemon)
+            .await
+            .map_err(|error| error.to_string());
+        self.daemon.send_replace(Some(checked.clone()));
+        checked
+    }
 }
 
 async fn run(
@@ -435,17 +493,8 @@ async fn run(
     publish: watch::Sender<Snapshot>,
     publish_forwards: watch::Sender<Vec<Forward>>,
 ) {
-    let client = Rc::new(Client::for_path(options.home.socket_path()));
-    if let Err(error) = crate::local::daemon::ensure(&options.home, &client, &options.daemon).await {
-        publish.send_replace(Snapshot::Unavailable(error.to_string()));
-    }
-    let context = Rc::new(Context {
-        client,
-        options,
-        forwards: std::cell::RefCell::default(),
-        publish_forwards,
-        agents: std::cell::RefCell::default(),
-    });
+    let client = Client::for_path(options.home.socket_path());
+    let context = Rc::new(Context::new(client, options, publish_forwards));
     tokio::task::spawn_local(watch_resources(Rc::clone(&context), publish));
     while let Some(command) = commands.recv().await {
         tokio::task::spawn_local(handle(Rc::clone(&context), command));
@@ -453,10 +502,18 @@ async fn run(
 }
 
 /// Follows agentd's agents and sessions until no frontend listens, as the TUI does, and lets go of forwards to
-/// sandboxes that are gone.
+/// sandboxes that are gone. Each time it connects, it first checks that agentd is this build's, since an update may
+/// have replaced it.
 async fn watch_resources(context: Rc<Context>, publish: watch::Sender<Snapshot>) {
     let mut after = None;
     while !publish.is_closed() {
+        if after.is_none()
+            && let Err(error) = context.check_daemon().await
+        {
+            publish.send_replace(Snapshot::Unavailable(error));
+            tokio::time::sleep(RECONNECT_INTERVAL).await;
+            continue;
+        }
         match context.client.watch_resources(after, false).await {
             Ok(resources) => {
                 after = Some(resources.revision);
@@ -504,6 +561,12 @@ fn forward_url(forward: &PortForward) -> String {
 }
 
 async fn handle(context: Rc<Context>, command: Command) {
+    if !matches!(command, Command::CloseForward { .. })
+        && let Err(error) = context.compatible().await
+    {
+        command.refuse(error);
+        return;
+    }
     let client = &context.client;
     match command {
         Command::Agent { name, action, reply } => {
@@ -858,6 +921,82 @@ mod tests {
         assert_eq!(
             held_forward(&forwards, "other", &before, crate::vnc::WEB_GUEST_PORT),
             None
+        );
+    }
+
+    /// An agentd from another build that still answers every call, and the methods it was called with.
+    struct OtherBuild(Rc<std::cell::RefCell<Vec<String>>>);
+
+    impl crate::control_api::Connector for OtherBuild {
+        fn connect(&self) -> sandbox::LocalFuture<'_, Result<Box<dyn crate::control_api::Connection>, crate::Error>> {
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+            let methods = Rc::clone(&self.0);
+            Box::pin(async move {
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                tokio::task::spawn_local(async move {
+                    let mut server = tokio::io::BufReader::new(server);
+                    let mut line = String::new();
+                    server.read_line(&mut line).await.expect("request");
+                    let request: serde_json::Value = serde_json::from_str(&line).expect("RPC");
+                    let method = request["method"].as_str().expect("method").to_owned();
+                    let result = match method.as_str() {
+                        "control.v1.health" => serde_json::json!({
+                            "protocolVersion": crate::control_api::PROTOCOL_VERSION,
+                            "buildVersion": "0.0.0-another-build",
+                        }),
+                        "resources.v1.watch" => serde_json::json!({
+                            "revision": "00000000-0000-0000-0000-00000000000a:1",
+                            "agents": [],
+                            "sessions": [],
+                        }),
+                        _ => serde_json::json!({}),
+                    };
+                    methods.borrow_mut().push(method);
+                    let response = serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                    let _ = server.write_all(format!("{response}\n").as_bytes()).await;
+                });
+                Ok(Box::new(client) as Box<dyn crate::control_api::Connection>)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "local", start_paused = true)]
+    async fn an_agentd_from_another_build_is_neither_shown_nor_changed() {
+        let directory = tempfile::TempDir::new().expect("home");
+        let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
+        let options = Options::in_directory(directory.path(), home);
+        let methods = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let client = Client::new(Rc::new(OtherBuild(Rc::clone(&methods))));
+        let context = Rc::new(Context::new(client, options, watch::Sender::new(Vec::new())));
+        let (publish, mut snapshots) = watch::channel(Snapshot::Connecting);
+        tokio::task::spawn_local(watch_resources(Rc::clone(&context), publish));
+
+        let (reply, answer) = oneshot::channel();
+        handle(
+            Rc::clone(&context),
+            Command::Agent {
+                name: "worker".into(),
+                action: AgentAction::Stop,
+                reply,
+            },
+        )
+        .await;
+        let error = answer.await.expect("answered").expect_err("refused");
+        assert!(error.contains("incompatible"), "{error}");
+
+        // It keeps checking, and never shows what the other build lists.
+        tokio::time::sleep(RECONNECT_INTERVAL * 3).await;
+        let snapshot = snapshots.borrow_and_update().clone();
+        assert!(
+            matches!(&snapshot, Snapshot::Unavailable(error) if error.contains("incompatible")),
+            "{snapshot:?}"
+        );
+        let methods = methods.borrow();
+        assert!(methods.len() > 1, "{methods:?}");
+        assert!(
+            methods.iter().all(|method| method == "control.v1.health"),
+            "{methods:?}"
         );
     }
 
