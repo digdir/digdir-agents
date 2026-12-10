@@ -68,6 +68,7 @@ $Platform = switch ($Architecture) {
 $Temporary = Join-Path ([System.IO.Path]::GetTempPath()) ("agentctl-install-" + [guid]::NewGuid())
 $SourceRelease = Join-Path $Temporary "release"
 New-Item -ItemType Directory -Path $Temporary | Out-Null
+$InstallLock = $null
 try {
     $ReleasesDirectory = Join-Path $InstallRoot "releases"
     $Target = Join-Path $ReleasesDirectory "$Version-$Platform"
@@ -97,10 +98,11 @@ try {
         if ($InstallMode -eq "standalone") {
             New-Item -ItemType Directory -Force -Path $BinDirectory | Out-Null
             # Another install to the same folder would use the same staged and set-aside copies, so one waits for none.
-            # Windows lets go of the lock when this process ends, however it ends.
+            # Only a sharing violation means another install holds it. Any other failure, such as a folder this person
+            # cannot write to, says why itself.
             try {
                 $InstallLock = [IO.File]::Open((Join-Path $BinDirectory ".agent-install.lock"), "OpenOrCreate", "ReadWrite", "None")
-            } catch {
+            } catch [System.IO.IOException] {
                 throw "Another install to $BinDirectory is running. Install again once it has finished"
             }
             # Windows does not replace a running program, and replacing only some of these would leave programs of
@@ -201,7 +203,6 @@ try {
             foreach ($Binary in $Binaries + $Stale) {
                 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.old")
             }
-            $InstallLock.Dispose()
             Write-Host "Installed standalone $($Binaries -join ', ') to $BinDirectory"
             exit 0
         }
@@ -224,6 +225,8 @@ try {
     }
     Invoke-Completion $Journal
 } finally {
+    # Also when the install fails, as in a PowerShell session that runs it again once the person has seen why.
+    if ($InstallLock) { $InstallLock.Dispose() }
     if (Test-Path $Temporary) { Remove-Item -Recurse -Force $Temporary }
 }
 
