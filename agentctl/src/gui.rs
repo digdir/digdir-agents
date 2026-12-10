@@ -505,6 +505,11 @@ async fn watch_resources(context: Rc<Context>, publish: watch::Sender<Snapshot>)
         };
         if let Err(error) = checked {
             after = None;
+            // A forward reaches whichever agentd answers, so one that answers from another build ends them all.
+            if context.client.health().await.is_ok() {
+                context.forwards.borrow_mut().clear();
+                context.publish_forwards();
+            }
             publish.send_replace(Snapshot::Unavailable(error));
             tokio::time::sleep(RECONNECT_INTERVAL).await;
             continue;
@@ -974,13 +979,32 @@ mod tests {
         let options = Options::in_directory(directory.path(), home);
         let daemon = Rc::new(Daemon::default());
         let client = Client::new(Rc::new(Connect(Rc::clone(&daemon))));
-        let context = Rc::new(Context::new(client, options, watch::Sender::new(Vec::new())));
+        let (publish_forwards, forwards) = watch::channel(Vec::new());
+        let context = Rc::new(Context::new(client, options, publish_forwards));
         let (publish, mut snapshots) = watch::channel(Snapshot::Connecting);
         tokio::task::spawn_local(watch_resources(Rc::clone(&context), publish));
         snapshots
             .wait_for(|snapshot| matches!(snapshot, Snapshot::Current(_)))
             .await
             .expect("this build's agentd is shown");
+        // A desktop the person has open, whose viewer could connect again.
+        let spec = ForwardSpec {
+            address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            local_port: 0,
+            guest_port: crate::vnc::WEB_GUEST_PORT,
+        };
+        let forward = PortForward::start(
+            (*context.client).clone(),
+            "desk".into(),
+            materialized("00000000-0000-0000-0000-00000000000a"),
+            spec,
+        )
+        .await
+        .expect("forward binds");
+        let address = forward.local_address();
+        context.forwards.borrow_mut().push(("desk".into(), forward));
+        context.publish_forwards();
+        assert_eq!(forwards.borrow().len(), 1);
 
         // An update replaces agentd between two watches, and the new one still answers them.
         daemon.other.set(true);
@@ -1006,6 +1030,10 @@ mod tests {
             matches!(&snapshot, Snapshot::Unavailable(error) if error.contains("incompatible")),
             "{snapshot:?}"
         );
+        assert!(forwards.borrow().is_empty());
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect_err("the desktop's forward has ended");
         let methods = daemon.methods.borrow();
         assert!(methods.len() > 1, "{methods:?}");
         assert!(
