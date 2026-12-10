@@ -216,6 +216,7 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
     // GUI that was running is then started again from whichever release is current, also when an interrupted run of
     // this update stopped it.
     let paths = completion.paths.clone();
+    let target_version = completion.target_version.clone();
     let switched =
         UpdateJournal::read_unfinished(&paths)?.is_some_and(|journal| journal.phase >= UpdatePhase::Activated);
     let held = if switched {
@@ -237,7 +238,14 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
     drop(held);
     if agent::gui::instance::restart_pending(home) {
         match upgrade::current_release(&paths) {
-            Ok(Some(current)) => start_gui(&current, home),
+            Ok(Some(current)) => start_gui(
+                &current,
+                home,
+                outcome
+                    .as_ref()
+                    .err()
+                    .map(|error| (target_version.as_str(), error.to_string())),
+            ),
             Ok(None) => {}
             Err(error) => eprintln!("Warning: could not find the release to start agent-gui from: {error}"),
         }
@@ -460,26 +468,42 @@ fn start_daemon(release: &Path, home: &ControlPlaneHome) -> Result<(), Error> {
     Ok(())
 }
 
-/// Starts the GUI of `release` for `home` when the release has one. It opens the browser only for an update the GUI
-/// started, whose page can't reconnect, since each GUI makes a secret of its own. A GUI that does not start is
-/// reported, and the update's outcome stays what it was.
-fn start_gui(release: &Path, home: &ControlPlaneHome) {
+/// Starts the GUI of `release` for `home` when the release has one, telling it of `failed`, the version an update
+/// could not install and why. It opens the browser only for an update the GUI started, whose page can't reconnect,
+/// since each GUI makes a secret of its own. A GUI that does not start is reported, and the update's outcome stays
+/// what it was.
+fn start_gui(release: &Path, home: &ControlPlaneHome, failed: Option<(&str, String)>) {
     let program = release.join(format!("agent-gui{}", std::env::consts::EXE_SUFFIX));
     if !program.is_file() {
         return;
     }
-    let mut command = ProcessCommand::new(&program);
-    command.arg("--home").arg(home.path());
-    if std::env::var_os(agent::gui::instance::OPEN_AFTER_UPDATE).is_none() {
-        command.arg("--background");
-    }
-    // It marks only this update, and the GUI passes its environment on, such as to the terminals it opens.
-    command.env_remove(agent::gui::instance::OPEN_AFTER_UPDATE);
+    let open = std::env::var_os(agent::gui::instance::OPEN_AFTER_UPDATE).is_some();
+    let mut command = gui_command(&program, home, open, failed);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     agent::local::process::configure_detached(&mut command);
     if let Err(error) = command.spawn() {
         eprintln!("Warning: could not start {} again: {error}", program.display());
     }
+}
+
+/// The command that starts the GUI `program` again after an update. The GUI that started the update is gone, so the
+/// failure it would have shown travels to the new one.
+fn gui_command(program: &Path, home: &ControlPlaneHome, open: bool, failed: Option<(&str, String)>) -> ProcessCommand {
+    let mut command = ProcessCommand::new(program);
+    command.arg("--home").arg(home.path());
+    if !open {
+        command.arg("--background");
+    }
+    if let Some((version, reason)) = failed {
+        command
+            .arg("--failed-update")
+            .arg(version)
+            .arg("--failed-update-reason")
+            .arg(reason);
+    }
+    // It marks only this update, and the GUI passes its environment on, such as to the terminals it opens.
+    command.env_remove(agent::gui::instance::OPEN_AFTER_UPDATE);
+    command
 }
 
 /// Waits for the target agentd to start and relaunch sessions.
@@ -568,6 +592,45 @@ fn is_preview_1(info: &DaemonInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gui_started_again_hears_of_the_update_that_failed() {
+        let home = ControlPlaneHome::resolve(Some(Path::new("/home/someone/.agent"))).expect("home");
+        let path = home.path().to_string_lossy().into_owned();
+        let arguments = |command: &ProcessCommand| {
+            command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let failed = gui_command(
+            Path::new("agent-gui"),
+            &home,
+            true,
+            Some(("v9.0.0", "agentd would not stop".into())),
+        );
+        assert_eq!(
+            arguments(&failed),
+            [
+                "--home",
+                &path,
+                "--failed-update",
+                "v9.0.0",
+                "--failed-update-reason",
+                "agentd would not stop"
+            ]
+        );
+        assert!(
+            failed
+                .get_envs()
+                .any(|(name, value)| name == agent::gui::instance::OPEN_AFTER_UPDATE && value.is_none()),
+            "the mark of this update is not passed on"
+        );
+
+        let done = gui_command(Path::new("agent-gui"), &home, false, None);
+        assert_eq!(arguments(&done), ["--home", &path, "--background"]);
+    }
 
     #[test]
     fn version_comparison_rejects_downgrade() {

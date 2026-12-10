@@ -46,6 +46,13 @@ struct Arguments {
     /// Do not open the browser, as when starting at login.
     #[arg(long)]
     background: bool,
+    /// The release an update that stopped this GUI failed to install. The updater starts the GUI again with it, as
+    /// the GUI that started the update is gone and with it what it knew.
+    #[arg(long, hide = true, requires = "failed_update_reason")]
+    failed_update: Option<String>,
+    /// Why that update failed.
+    #[arg(long, hide = true, requires = "failed_update")]
+    failed_update_reason: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -103,7 +110,11 @@ fn run(arguments: &Arguments) -> Result<(), String> {
             dev_url(origin, &url)
         );
     }
-    let settings = Arc::new(Settings::new(home, agentctl));
+    let failed_update = arguments
+        .failed_update
+        .clone()
+        .zip(arguments.failed_update_reason.clone());
+    let settings = Arc::new(Settings::new(home, agentctl).with_failed_update(failed_update.clone()));
     let states = follow(&runtime, &core);
     let app = server::App {
         core: core.clone(),
@@ -113,8 +124,13 @@ fn run(arguments: &Arguments) -> Result<(), String> {
     };
     runtime.spawn(server::serve(listener, app));
     // The tray opens the page as well, so a browser that does not open is no reason to stop.
+    let mut page = instance::page_url(port, &guard.handoff());
+    if failed_update.is_some() {
+        // Where the page says why, and offers to try again.
+        page.push_str("&screen=settings");
+    }
     if !arguments.background
-        && let Err(error) = open_browser(&instance::page_url(port, &guard.handoff()))
+        && let Err(error) = open_browser(&page)
     {
         eprintln!("agent-gui: {error}. Open agentctl from its icon in the menu bar or the tray");
     }
