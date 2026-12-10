@@ -132,6 +132,10 @@ try {
                     Pop-Location
                 }
                 $Binaries += "agent-gui.exe"
+            } else {
+                # A GUI that a newer release left would run against this release's agentd.
+                $StaleGui = Join-Path $BinDirectory "agent-gui.exe"
+                if (Test-Path $StaleGui -PathType Leaf) { Remove-Item -Force $StaleGui }
             }
             foreach ($Binary in $Binaries) {
                 Copy-Item -Force (Join-Path $SourceRelease $Binary) (Join-Path $BinDirectory $Binary)

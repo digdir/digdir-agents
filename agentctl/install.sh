@@ -147,6 +147,9 @@ if [ "${install_release}" = true ]; then
       tar -xzf "${temporary}/${gui_archive}" -C "${source_release}" agent-gui
       chmod 0755 "${source_release}/agent-gui"
       binaries="${binaries} agent-gui"
+    else
+      # A GUI that a newer release left would run against this release's agentd.
+      rm -f "${bin_directory}/agent-gui"
     fi
     mkdir -p "${bin_directory}"
     for binary in ${binaries}; do

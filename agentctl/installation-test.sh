@@ -119,6 +119,12 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   '
   test "$(cat "${standalone_root}/managed/update.json")" = '{ "phase": "prepared" }'
   test ! -e "${standalone_root}/home"
+  # A release from before the GUI, installed over it, takes the GUI away.
+  AGENT_VERSION="${old_version}"
+  AGENT_LOCAL_ARCHIVE="$(cygpath -w "${old_archive}")"
+  pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)"
+  test ! -e "${standalone_root}/bin/agent-gui.exe"
+  test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${old_version}"
   unset AGENT_INSTALL_MODE
 
   # Managed installation and self-update
@@ -214,6 +220,16 @@ else
   test ! -e "${standalone_root}/managed/releases"
   test ! -e "${standalone_root}/home"
   test "$(cat "${standalone_root}/managed/update.json")" = '{ "phase": "prepared" }'
+  # A release from before the GUI, installed over it, takes the GUI away.
+  AGENT_INSTALL_MODE=standalone \
+    AGENT_INSTALL_ROOT="${standalone_root}/managed" \
+    AGENT_INSTALL_DIR="${standalone_root}/bin" \
+    AGENT_HOME="${standalone_root}/home" \
+    AGENT_VERSION="${old_version}" \
+    AGENT_LOCAL_ARCHIVE="${old_archive}" \
+    ./agentctl/install.sh
+  test "$("${standalone_root}/bin/agentctl" --version)" = "agentctl ${old_version}"
+  test ! -e "${standalone_root}/bin/agent-gui"
 
   # Managed installation and self-update
 
