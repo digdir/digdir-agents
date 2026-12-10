@@ -473,6 +473,8 @@ fn start_gui(release: &Path, home: &ControlPlaneHome) {
     if std::env::var_os(agent::gui::instance::OPEN_AFTER_UPDATE).is_none() {
         command.arg("--background");
     }
+    // It marks only this update, and the GUI passes its environment on, such as to the terminals it opens.
+    command.env_remove(agent::gui::instance::OPEN_AFTER_UPDATE);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     agent::local::process::configure_detached(&mut command);
     if let Err(error) = command.spawn() {
