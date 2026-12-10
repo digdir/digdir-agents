@@ -128,6 +128,14 @@ if [ "${install_release}" = true ]; then
   tar -xzf "${temporary}/${archive}" -C "${source_release}"
   chmod 0755 "${source_release}/agentctl" "${source_release}/agentd"
   if [ "${install_mode}" = standalone ]; then
+    # A GUI keeps running from the program it started as, holds the home and refuses the new agentd, so nothing
+    # changes while one runs. It holds gui.lock in the home while it does.
+    if [ -e "${agent_home}/gui.lock" ] && command -v perl >/dev/null 2>&1 &&
+      ! perl -MFcntl=:flock -e 'open(my $f, "<", $ARGV[0]) or exit 0; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' \
+        "${agent_home}/gui.lock"; then
+      echo "agent-gui is running for ${agent_home}. Quit it from its icon in the menu bar or the tray, then install again" >&2
+      exit 1
+    fi
     binaries="agentctl agentd"
     # The GUI's archive is beside the release's, named agent-gui- in place of agent-, and a release from before the
     # GUI has none. A managed install gets the GUI from the release's own updater instead.

@@ -96,6 +96,13 @@ try {
         }
         if ($InstallMode -eq "standalone") {
             New-Item -ItemType Directory -Force -Path $BinDirectory | Out-Null
+            # Another install to the same folder would use the same staged and set-aside copies, so one waits for none.
+            # Windows lets go of the lock when this process ends, however it ends.
+            try {
+                $InstallLock = [IO.File]::Open((Join-Path $BinDirectory ".agent-install.lock"), "OpenOrCreate", "ReadWrite", "None")
+            } catch {
+                throw "Another install to $BinDirectory is running. Install again once it has finished"
+            }
             # Windows does not replace a running program, and replacing only some of these would leave programs of
             # two releases side by side, which refuse to work together. So nothing changes while one of them runs.
             $Running = @("agentctl.exe", "agentd.exe", "agent-gui.exe") | Where-Object {
@@ -165,21 +172,36 @@ try {
                     if ($Binaries -contains $Binary) { Move-Item -Force "$Destination.new" $Destination }
                 }
             } catch {
+                $Failure = $_
+                # Each program is put back on its own, so one that cannot be leaves the others restored, and its set-aside
+                # copy stays for the person to put back.
+                $Kept = @()
                 foreach ($Binary in $SetAside) {
                     $Destination = Join-Path $BinDirectory $Binary
-                    if (Test-Path "$Destination.old" -PathType Leaf) {
-                        Move-Item -Force "$Destination.old" $Destination
-                    } elseif (Test-Path $Destination -PathType Leaf) {
-                        Remove-Item -Force $Destination
+                    try {
+                        if (Test-Path "$Destination.old" -PathType Leaf) {
+                            Move-Item -Force "$Destination.old" $Destination
+                        } elseif (Test-Path $Destination -PathType Leaf) {
+                            Remove-Item -Force $Destination
+                        }
+                    } catch {
+                        $Kept += $Binary
                     }
                 }
-                throw
+                if ($Kept) {
+                    throw "$Failure. $($Kept -join ', ') could not be put back. Where there was one before, it is beside it with .old added"
+                }
+                throw $Failure
             } finally {
-                foreach ($Binary in $Binaries) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.new") }
-                foreach ($Binary in $Binaries + $Stale) {
-                    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.old")
+                foreach ($Binary in $Binaries) {
+                    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.new")
                 }
             }
+            # Only once every program is in place, so that a failure keeps the copies it set aside.
+            foreach ($Binary in $Binaries + $Stale) {
+                Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.old")
+            }
+            $InstallLock.Dispose()
             Write-Host "Installed standalone $($Binaries -join ', ') to $BinDirectory"
             exit 0
         }

@@ -146,6 +146,22 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
     $gui = Join-Path $env:AGENT_INSTALL_DIR "agent-gui.exe"
     Get-Process | Where-Object { $_.Path -ieq $gui } | Stop-Process -Force -PassThru | Wait-Process
   '
+  # Nor while another install to the same folder runs, here a stand-in that holds its lock for a while.
+  # shellcheck disable=SC2016 # PowerShell expands its own variables.
+  pwsh -NoProfile -Command '
+    $lock = Join-Path $env:AGENT_INSTALL_DIR ".agent-install.lock"
+    $held = [IO.File]::Open($lock, "OpenOrCreate", "ReadWrite", "None")
+    Start-Sleep 20
+    $held.Dispose()
+  ' &
+  install_stand_in=$!
+  sleep 5
+  if pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)"; then
+    echo "the standalone install ran beside another one" >&2
+    exit 1
+  fi
+  test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${target_version}"
+  wait "${install_stand_in}"
   pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)"
   test ! -e "${standalone_root}/bin/agent-gui.exe"
   test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${old_version}"
@@ -244,6 +260,26 @@ else
   test ! -e "${standalone_root}/managed/releases"
   test ! -e "${standalone_root}/home"
   test "$(cat "${standalone_root}/managed/update.json")" = '{ "phase": "prepared" }'
+  # While a GUI holds the home, here a stand-in that holds its lock, the install changes nothing.
+  mkdir -p "${standalone_root}/home"
+  # shellcheck disable=SC2016 # Perl expands its own variables.
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; sleep 60' \
+    "${standalone_root}/home/gui.lock" &
+  gui_stand_in=$!
+  sleep 1
+  if AGENT_INSTALL_MODE=standalone \
+    AGENT_INSTALL_ROOT="${standalone_root}/managed" \
+    AGENT_INSTALL_DIR="${standalone_root}/bin" \
+    AGENT_HOME="${standalone_root}/home" \
+    AGENT_VERSION="${old_version}" \
+    AGENT_LOCAL_ARCHIVE="${old_archive}" \
+    ./agentctl/install.sh; then
+    echo "the standalone install replaced programs while a GUI held the home" >&2
+    exit 1
+  fi
+  test "$("${standalone_root}/bin/agentctl" --version)" = "agentctl ${target_version}"
+  kill "${gui_stand_in}"
+  wait "${gui_stand_in}" || true
   # A release from before the GUI, installed over it, takes the GUI away.
   AGENT_INSTALL_MODE=standalone \
     AGENT_INSTALL_ROOT="${standalone_root}/managed" \
