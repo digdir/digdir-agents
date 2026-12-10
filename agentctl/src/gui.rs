@@ -28,6 +28,7 @@ use crate::{
     launch::{Editor, Launch},
     local::home::ControlPlaneHome,
     resources::Resources,
+    sandbox::Assignment,
     sessions::{Session, SessionName, SessionRequest},
 };
 
@@ -424,6 +425,8 @@ struct Context {
     options: Options,
     forwards: std::cell::RefCell<Vec<(String, PortForward)>>,
     publish_forwards: watch::Sender<Vec<Forward>>,
+    /// The agents agentd last listed, once it has, which a forward that finished starting is checked against.
+    agents: std::cell::RefCell<Option<Vec<crate::Agent>>>,
 }
 
 async fn run(
@@ -441,6 +444,7 @@ async fn run(
         options,
         forwards: std::cell::RefCell::default(),
         publish_forwards,
+        agents: std::cell::RefCell::default(),
     });
     tokio::task::spawn_local(watch_resources(Rc::clone(&context), publish));
     while let Some(command) = commands.recv().await {
@@ -461,6 +465,7 @@ async fn watch_resources(context: Rc<Context>, publish: watch::Sender<Snapshot>)
                     .borrow_mut()
                     .retain(|(agent, forward)| forward.dials_current_sandbox(&resources.agents, agent));
                 context.publish_forwards();
+                context.agents.replace(Some(resources.agents.clone()));
                 publish.send_replace(Snapshot::Current(Box::new(resources)));
             }
             Err(error) => {
@@ -621,13 +626,22 @@ async fn open(context: &Context, agent: &str, view: View) -> Result<String, Open
     }
 }
 
-/// The address of a forward of `agent`'s `guest_port` the core holds open, if it holds one.
-fn held_forward(context: &Context, agent: &str, guest_port: u16) -> Option<String> {
-    context
-        .forwards
-        .borrow()
+/// The address of a forward among `forwards` to `agent`'s `guest_port` in `sandbox`, if one still serves. A forward to
+/// a sandbox the agent had before it was made again reaches nothing.
+fn held_forward(
+    forwards: &[(String, PortForward)],
+    agent: &str,
+    sandbox: &Assignment,
+    guest_port: u16,
+) -> Option<String> {
+    forwards
         .iter()
-        .find(|(name, forward)| name == agent && forward.spec().guest_port == guest_port && !forward.finished())
+        .find(|(name, forward)| {
+            name == agent
+                && forward.assignment().id() == sandbox.id()
+                && forward.spec().guest_port == guest_port
+                && !forward.finished()
+        })
         .map(|(_, forward)| forward_url(forward))
 }
 
@@ -641,7 +655,7 @@ async fn desktop_forward(context: &Context, agent: &str) -> Outcome<String> {
         .map_err(|error| error.to_string())?;
     let access = client.vnc_access(agent).await.map_err(|error| error.to_string())?;
     let guest_port = access.web_guest_port.unwrap_or(access.guest_port);
-    if let Some(url) = held_forward(context, agent, guest_port) {
+    if let Some(url) = held_forward(&context.forwards.borrow(), agent, &target.sandbox, guest_port) {
         return Ok(url);
     }
     let spec = ForwardSpec {
@@ -649,11 +663,28 @@ async fn desktop_forward(context: &Context, agent: &str) -> Outcome<String> {
         local_port: 0,
         guest_port,
     };
-    let forward = PortForward::start((*context.client).clone(), agent.to_owned(), target.sandbox, spec)
-        .await
-        .map_err(|error| error.to_string())?;
+    let forward = PortForward::start(
+        (*context.client).clone(),
+        agent.to_owned(),
+        target.sandbox.clone(),
+        spec,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    // The agent may have been made again while the forward started, and the watcher has let go of forwards only up to
+    // the agents it last heard of.
+    if context
+        .agents
+        .borrow()
+        .as_deref()
+        .is_some_and(|agents| !forward.dials_current_sandbox(agents, agent))
+    {
+        return Err(format!(
+            "{agent} was deleted or re-created while its desktop opened, so its address no longer works"
+        ));
+    }
     // Another open of the same desktop may have finished while this one started, and its forward is kept.
-    if let Some(url) = held_forward(context, agent, guest_port) {
+    if let Some(url) = held_forward(&context.forwards.borrow(), agent, &target.sandbox, guest_port) {
         return Ok(url);
     }
     let url = forward_url(&forward);
@@ -791,6 +822,42 @@ mod tests {
         assert_eq!(
             options.agentctl,
             PathBuf::from(format!("/opt/agentctl/agentctl{suffix}"))
+        );
+    }
+
+    fn materialized(id: &str) -> Assignment {
+        serde_json::from_value(serde_json::json!({
+            "state": "materialized",
+            "provider": "memory",
+            "id": id,
+        }))
+        .expect("test assignment")
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn a_forward_to_the_sandbox_an_agent_had_before_is_not_reused() {
+        let before = materialized("00000000-0000-0000-0000-00000000000a");
+        let now = materialized("00000000-0000-0000-0000-00000000000b");
+        let spec = ForwardSpec {
+            address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            local_port: 0,
+            guest_port: crate::vnc::WEB_GUEST_PORT,
+        };
+        let client = Client::for_path(PathBuf::from("no-agentd"));
+        let forward = PortForward::start(client, "desk".into(), before.clone(), spec)
+            .await
+            .expect("forward binds");
+        let url = forward_url(&forward);
+        let forwards = vec![("desk".to_owned(), forward)];
+
+        assert_eq!(
+            held_forward(&forwards, "desk", &before, crate::vnc::WEB_GUEST_PORT),
+            Some(url)
+        );
+        assert_eq!(held_forward(&forwards, "desk", &now, crate::vnc::WEB_GUEST_PORT), None);
+        assert_eq!(
+            held_forward(&forwards, "other", &before, crate::vnc::WEB_GUEST_PORT),
+            None
         );
     }
 
