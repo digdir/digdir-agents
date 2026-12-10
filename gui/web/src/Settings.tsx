@@ -69,7 +69,7 @@ export function Settings(props: {
               start again afterwards.
             </Paragraph>
             <div className="row">
-              <Button data-size="sm" onClick={() => api.update().then(refresh, failed)}>
+              <Button data-size="sm" onClick={() => api.update(update.version).then(refresh, failed)}>
                 Update now
               </Button>
               <Link href={RELEASES} target="_blank" rel="noreferrer">

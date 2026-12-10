@@ -272,8 +272,14 @@ async fn start_at_login(Extract(app): Extract<App>, Json(body): Json<StartAtLogi
     done(app.settings.set_start_at_login(body.enabled))
 }
 
-async fn update(Extract(app): Extract<App>) -> Response {
-    done(app.settings.update())
+#[derive(Deserialize)]
+struct Update {
+    /// The release the page offered.
+    version: String,
+}
+
+async fn update(Extract(app): Extract<App>, Json(body): Json<Update>) -> Response {
+    done(app.settings.update(&body.version))
 }
 
 #[derive(Deserialize)]

@@ -74,6 +74,21 @@ impl Settings {
         &self.home
     }
 
+    /// Offers again, with why it failed, the update of `version` that failed after it stopped the GUI that started
+    /// it.
+    pub(crate) fn with_failed_update(self, failed: Option<(String, String)>) -> Self {
+        if let Some((version, reason)) = failed {
+            *self.lock() = Some((
+                Instant::now(),
+                UpdateView::Available {
+                    version,
+                    failed: Some(reason),
+                },
+            ));
+        }
+        self
+    }
+
     /// Whether the GUI starts at login.
     pub(crate) fn starts_at_login(&self) -> bool {
         *self.start_at_login.borrow()
@@ -175,14 +190,20 @@ impl Settings {
         Ok(())
     }
 
-    /// Starts `agentctl self update` in a process of its own. It stops this GUI and starts the new one, so it must
+    /// Starts `agentctl self update` to `offered`, the release the page showed, in a process of its own. It stops this GUI and starts the new one, so it must
     /// outlive this process. Its output goes to `gui-update.log` in the home, and a failure shows on the page.
-    pub(crate) fn update(self: &std::sync::Arc<Self>) -> Result<(), String> {
+    pub(crate) fn update(self: &std::sync::Arc<Self>, offered: &str) -> Result<(), String> {
         // Marked running while the check holds the lock, so a second request, such as from another tab, finds it.
         let (available, version) = {
             let mut checked = self.lock();
             let available = checked.clone();
             let version = match &available {
+                // Another page or the tray may have checked again since this page showed its offer.
+                Some((_, UpdateView::Available { version, .. })) if version != offered => {
+                    return Err(format!(
+                        "agentctl {version} is available now. Look at what it brings, and update again."
+                    ));
+                }
                 Some((_, UpdateView::Available { version, .. })) => version.clone(),
                 Some((_, UpdateView::Running { .. })) => return Err("An update is already running.".into()),
                 _ => return Err("No update is available.".into()),
@@ -275,20 +296,39 @@ fn last_line(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-// An agentctl whose update fails is /usr/bin/false.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
 
-    use std::sync::Arc;
-
     use super::*;
 
+    #[test]
+    fn a_gui_started_again_after_a_failed_update_offers_it_with_why() {
+        let directory = tempfile::TempDir::new().expect("home");
+        let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
+        let failed = Some((
+            "v9.0.0".to_owned(),
+            "agentd would not stop: a session is working".to_owned(),
+        ));
+        let settings = Settings::new(home, directory.path().join("agentctl")).with_failed_update(failed);
+
+        let view = settings.lock().as_ref().map(|(_, view)| view.clone());
+        assert_eq!(
+            view,
+            Some(UpdateView::Available {
+                version: "v9.0.0".into(),
+                failed: Some("agentd would not stop: a session is working".into()),
+            })
+        );
+    }
+
+    // An agentctl whose update fails is /usr/bin/false.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_update_can_be_tried_again() {
         let directory = tempfile::TempDir::new().expect("home");
         let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
-        let settings = Arc::new(Settings::new(home, PathBuf::from("/usr/bin/false")));
+        let settings = std::sync::Arc::new(Settings::new(home, PathBuf::from("/usr/bin/false")));
         *settings.lock() = Some((
             Instant::now(),
             UpdateView::Available {
@@ -297,7 +337,8 @@ mod tests {
             },
         ));
 
-        settings.update().expect("update starts");
+        settings.update("v8.0.0").expect_err("an offer since replaced");
+        settings.update("v9.0.0").expect("update starts");
         let deadline = Instant::now() + Duration::from_secs(10);
         while matches!(&*settings.lock(), Some((_, UpdateView::Running { .. }))) {
             assert!(Instant::now() < deadline, "the update never ended");
@@ -309,6 +350,6 @@ mod tests {
             matches!(&view, Some(UpdateView::Available { version, failed: Some(_) }) if version == "v9.0.0"),
             "{view:?}"
         );
-        settings.update().expect("the update can be tried again");
+        settings.update("v9.0.0").expect("the update can be tried again");
     }
 }

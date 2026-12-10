@@ -177,7 +177,7 @@ export const api = {
   setUpSsh: () => call("POST", "/api/v1/ssh-setup"),
   settings: () => call<SettingsView>("GET", "/api/v1/settings"),
   setStartAtLogin: (enabled: boolean) => call("PUT", "/api/v1/settings/start-at-login", { enabled }),
-  update: () => call("POST", "/api/v1/update"),
+  update: (version: string) => call("POST", "/api/v1/update", { version }),
 };
 
 /// The WebSocket address of a session's terminal, opened with a ticket, since a browser cannot send the secret's
