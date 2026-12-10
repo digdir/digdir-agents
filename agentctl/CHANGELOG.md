@@ -47,6 +47,7 @@ than something a release delivers, so changes to them get no entry. The Rust wor
 - `agentctl apply --wait`, `start` and `restart` of an agent with `ssh` or `vnc` access no longer fail at times with `systemd is not the running init` while the agent boots, as they did most often for an agent without harnesses. ([#465](https://github.com/digdir/digdir-agents/issues/465))
 - On Windows, a sign-in link that `agentctl` opens for a coding agent in an agent, such as Claude Code's, opens in your browser, where nothing opened before. ([#635](https://github.com/digdir/digdir-agents/pull/635))
 - `agentctl` with a home whose path is too long for agentd's socket, such as one deep in a temporary folder, says so and how long the socket path may be, instead of only `automatic startup exited with exit status: 1`. ([#579](https://github.com/digdir/digdir-agents/issues/579))
+- An agent started after `vnc` was removed from its `access` no longer keeps the VNC server listening inside it, as an agent on an image without Podman did at times. ([#563](https://github.com/digdir/digdir-agents/issues/563))
 
 ## [0.1.0-preview.15] - 2026-11-18
 
