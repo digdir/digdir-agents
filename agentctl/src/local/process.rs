@@ -66,12 +66,19 @@ pub fn configure_detached(command: &mut std::process::Command) {
     command.process_group(0);
 }
 
+/// Keeps a console program from opening a console window on Windows, which it would when run by a program that has no
+/// console, such as `agent-gui`.
 #[cfg(windows)]
-pub(super) fn configure_hidden(command: &mut std::process::Command) {
+pub fn configure_hidden(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt as _;
 
     command.creation_flags(windows::CREATE_NO_WINDOW);
 }
+
+/// Keeps a console program from opening a console window on Windows, which it would when run by a program that has no
+/// console, such as `agent-gui`.
+#[cfg(unix)]
+pub const fn configure_hidden(_command: &mut std::process::Command) {}
 
 #[cfg(windows)]
 mod windows {

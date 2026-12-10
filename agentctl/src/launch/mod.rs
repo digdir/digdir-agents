@@ -224,7 +224,7 @@ mod test_support {
     #[cfg(target_os = "linux")]
     pub(super) fn windows_path() -> tempfile::TempDir {
         let windows = tempfile::tempdir().expect("windows directory");
-        command(&windows.path().join(super::host::WSL_OPENER));
+        command(&windows.path().join(super::host::WINDOWS_OPENER));
         windows
     }
 }

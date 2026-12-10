@@ -5,12 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agent::phase::{Detail as PhaseDetail, Phase};
 use agent::{
-    Agent, Condition, ConditionStatus, Effort, FailureKind, Harness, HarnessSpec, Model, ModelSelection, RunState,
+    Agent, Effort, Harness, HarnessSpec, Model, ModelSelection, RunState,
     sessions::{Session, SessionName, State, Turn},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use sandbox::progress::{OperationStatus, Progress};
+use sandbox::progress::Progress;
 use time::OffsetDateTime;
 
 use super::open::{Environment, MenuEntry, OpenMenu, OpenTarget, SshSetup};
@@ -2077,7 +2078,7 @@ impl App {
                 self.modal = Some(Modal::ConfirmDelete { agent: name, sessions });
             }
             // Starting before the stop is recorded would cancel it, so wait for it.
-            KeyCode::Char('x') if stop_pending(agent) => {}
+            KeyCode::Char('x') if agent::phase::stop_pending(agent) => {}
             KeyCode::Char('x') if agent.spec.is_stopped() => {
                 return Action::SetRunState {
                     agent: name,
@@ -2950,7 +2951,7 @@ impl App {
         }
         match self.selected_row() {
             Some(Row::Agent(group)) => match self.group_agent(group) {
-                Some(agent) if stop_pending(agent) => &STOPPING_AGENT_HINTS,
+                Some(agent) if agent::phase::stop_pending(agent) => &STOPPING_AGENT_HINTS,
                 Some(agent) if agent.spec.is_stopped() => &STOPPED_AGENT_HINTS,
                 _ => &AGENT_HINTS,
             },
@@ -2987,114 +2988,29 @@ struct AgentState {
     since: Option<OffsetDateTime>,
 }
 
-/// Reads an agent's state from its typed status: deletion first, then the
-/// class of the last failure, the pass in progress and readiness.
-///
-/// A failure holds while its generation is current, so an agent that is
-/// retrying stays Retrying through each retry, and time in state is how long
-/// `Ready` has been in its current state. A pass for a newer generation is
-/// provisioning the change, and its time in state is the pass's own.
+/// The library's reading of an agent's phase, in the TUI's colours.
 fn agent_state(agent: &Agent) -> AgentState {
-    let state = |tone, label, detail, since| AgentState {
+    let reading = agent::phase::read(agent);
+    let tone = match (reading.phase, &reading.detail) {
+        (Phase::Terminating | Phase::Unresponsive | Phase::Failed, _) => Tone::Red,
+        (Phase::Stopped | Phase::Pending, _) => Tone::Gray,
+        (Phase::Waiting | Phase::Retrying, _) | (Phase::Ready, PhaseDetail::Shortfalls(_)) => Tone::Yellow,
+        (Phase::Ready, _) => Tone::Green,
+        (Phase::Stopping | Phase::Restarting | Phase::Starting | Phase::Provisioning, _) => Tone::Cyan,
+    };
+    let detail = match reading.detail {
+        PhaseDetail::None => String::new(),
+        PhaseDetail::Message(message) => message,
+        PhaseDetail::Progress(progress) => progress_summary(progress),
+        PhaseDetail::Shortfalls(shortfalls) => shortfalls.join(" · "),
+    };
+    AgentState {
         tone,
-        label,
+        label: reading.phase.label(),
         detail,
-        failure: false,
-        since,
-    };
-    let failed = |tone, label, detail, since| AgentState {
-        failure: true,
-        ..state(tone, label, detail, since)
-    };
-    if let Some(deleted) = agent.metadata.deletion_timestamp {
-        return state(Tone::Red, "Terminating", String::new(), Some(deleted));
+        failure: reading.failure,
+        since: reading.since,
     }
-    let ready = agent.status.ready_condition();
-    let entered = ready.and_then(|ready| ready.last_transition_time);
-    let message = || ready.map_or_else(String::new, |ready| ready.detail().trim_end().to_owned());
-    let failure = agent
-        .status
-        .failure
-        .filter(|_| agent.status.observed_generation == agent.metadata.generation);
-    let changing = if agent.spec.is_stopped() {
-        if !stop_pending(agent) {
-            return state(Tone::Gray, "Stopped", String::new(), entered);
-        }
-        // A failed stop reads as Retrying below, like any other failed pass.
-        failure.is_none().then_some("Stopping")
-    } else if agent.restart_pending() {
-        // Until its sandbox has stopped; a failed stop reads as Retrying below.
-        failure.is_none().then_some("Restarting")
-    } else {
-        // A running agent recorded stopped, as a start or a restart leaves it, starts next.
-        ready
-            .is_some_and(|ready| {
-                [Condition::REASON_STARTING, Condition::REASON_STOPPED].contains(&ready.reason.as_str())
-            })
-            .then_some("Starting")
-    };
-    if let Some(label) = changing {
-        let detail = provisioning(agent).map_or_else(String::new, progress_summary);
-        return state(Tone::Cyan, label, detail, entered);
-    }
-    // Retried like any transient failure, but nothing reaches the guest until it responds again.
-    if agent.status.unresponsive().is_some() {
-        return failed(Tone::Red, "Unresponsive", message(), entered);
-    }
-    // Nothing is provisioned until the volumes it mounts have a copy, so it says which and why.
-    if failure.is_none() && ready.is_some_and(|ready| ready.reason == Condition::REASON_WAITING_FOR_VOLUMES) {
-        return state(Tone::Yellow, "Waiting", message(), entered);
-    }
-    match (failure, provisioning(agent)) {
-        (Some(FailureKind::Invalid), _) => failed(Tone::Red, "Failed", message(), entered),
-        (Some(FailureKind::Transient), Some(progress)) => {
-            state(Tone::Yellow, "Retrying", progress_summary(progress), entered)
-        }
-        (Some(FailureKind::Transient), None) => failed(Tone::Yellow, "Retrying", message(), entered),
-        (None, Some(progress)) => state(
-            Tone::Cyan,
-            "Provisioning",
-            progress_summary(progress),
-            Some(pass_started(progress)),
-        ),
-        (None, None) => match ready.map(|ready| ready.status) {
-            None => state(Tone::Gray, "Pending", String::new(), None),
-            Some(ConditionStatus::True) => {
-                let shortfalls = Condition::shortfalls(&agent.status.conditions)
-                    .map(|condition| condition.message.as_str())
-                    .collect::<Vec<_>>();
-                if shortfalls.is_empty() {
-                    state(Tone::Green, "Ready", String::new(), entered)
-                } else {
-                    state(Tone::Yellow, "Ready", shortfalls.join(" · "), entered)
-                }
-            }
-            Some(_) => failed(Tone::Cyan, "Starting", message(), entered),
-        },
-    }
-}
-
-/// Whether the agent was asked to stop and no pass for that generation has
-/// recorded it stopped yet.
-fn stop_pending(agent: &Agent) -> bool {
-    agent.spec.is_stopped()
-        && !(agent.status.observed_generation == agent.metadata.generation && agent.status.is_stopped())
-}
-
-/// When a pass started: before the phase in progress by the time its
-/// finished phases took.
-fn pass_started(progress: &Progress) -> OffsetDateTime {
-    let finished = progress.finished().iter().map(|phase| phase.elapsed_ms).sum::<u64>();
-    let end = progress
-        .current()
-        .map_or_else(OffsetDateTime::now_utc, |phase| phase.started_at);
-    end - time::Duration::milliseconds(i64::try_from(finished).unwrap_or(i64::MAX))
-}
-
-/// The agent's pass while it is running.
-fn provisioning(agent: &Agent) -> Option<&Progress> {
-    let progress = &agent.status.progress.as_ref()?.progress;
-    (*progress.status() == OperationStatus::Running).then_some(progress)
 }
 
 /// The phase in progress and its current step, with the step's measurement.
@@ -3190,6 +3106,8 @@ fn session_detail(session: &Session) -> Detail {
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::expect_used)]
+
+    use agent::{Condition, ConditionStatus, FailureKind};
 
     use super::*;
 

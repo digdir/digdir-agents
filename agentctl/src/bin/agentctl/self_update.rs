@@ -13,7 +13,6 @@ use agent::{
 
 use super::CommandResult;
 
-const DEFAULT_REPOSITORY: &str = "digdir/digdir-agents";
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(65);
 const LIFECYCLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 const TARGET_VERIFY_TIMEOUT: Duration = Duration::from_secs(75);
@@ -29,7 +28,7 @@ struct Completion {
 
 impl Completion {
     fn from_journal(paths: InstallPaths, journal: UpdateJournal) -> Result<Self, Error> {
-        let repository = repository(&paths)?;
+        let repository = upgrade::repository(&paths)?;
         Ok(Self {
             paths,
             target_release: journal.target_release,
@@ -95,7 +94,7 @@ pub(super) enum SelfCommand {
         target_version: String,
         #[arg(long)]
         previous_release: Option<PathBuf>,
-        #[arg(long, default_value = DEFAULT_REPOSITORY)]
+        #[arg(long, default_value = upgrade::DEFAULT_REPOSITORY)]
         repository: String,
     },
     /// Publish an extracted release through the platform install lock.
@@ -178,7 +177,7 @@ async fn update(home: &ControlPlaneHome, version: Option<&str>, check: bool) -> 
     if version.is_none() && agent::release_version().is_none() {
         return Err(Error::Invalid("this development build needs an explicit self update --version".into()).into());
     }
-    let repository = repository(&paths)?;
+    let repository = upgrade::repository(&paths)?;
     println!("Resolve release");
     let release = Release::resolve(version, repository).await?;
     let previous = upgrade::current_release(&paths)?;
@@ -211,6 +210,42 @@ async fn update(home: &ControlPlaneHome, version: Option<&str>, check: bool) -> 
 }
 
 async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandResult<()> {
+    // The GUI talks to the agentd the update stops, and Windows keeps a running program's release from being
+    // replaced, so it is stopped before the update switches releases. The GUI's lock is held until the update ends,
+    // however it ends, whether a GUI ran or not, so a GUI opened meanwhile does not run the release being replaced. A
+    // GUI that was running is then started again from whichever release is current, also when an interrupted run of
+    // this update stopped it.
+    let paths = completion.paths.clone();
+    let switched =
+        UpdateJournal::read_unfinished(&paths)?.is_some_and(|journal| journal.phase >= UpdatePhase::Activated);
+    let held = if switched {
+        None
+    } else {
+        Some(agent::gui::instance::stop(home).await?)
+    };
+    if held.as_ref().is_some_and(|held| held.stopped) {
+        println!("Stopped agent-gui");
+    }
+    let outcome = switch_release(completion, home).await;
+    // Also after an update that resumes once it switched releases, which may have stopped before this.
+    if outcome.is_ok()
+        && let Ok(Some(current)) = upgrade::current_release(&paths)
+        && let Err(error) = agent::gui::autostart::follow_release(&current)
+    {
+        eprintln!("Warning: agent-gui may not start at login: {error}");
+    }
+    drop(held);
+    if agent::gui::instance::restart_pending(home) {
+        match upgrade::current_release(&paths) {
+            Ok(Some(current)) => start_gui(&current, home),
+            Ok(None) => {}
+            Err(error) => eprintln!("Warning: could not find the release to start agent-gui from: {error}"),
+        }
+    }
+    outcome
+}
+
+async fn switch_release(completion: Completion, home: &ControlPlaneHome) -> CommandResult<()> {
     // Release ordering belongs to `self update`. Installers enter here directly
     // so a local development build may replace a higher published preview.
     let Completion {
@@ -222,6 +257,13 @@ async fn complete(completion: Completion, home: &ControlPlaneHome) -> CommandRes
     } = completion;
     let _install_lock = paths.lock().await?;
     validate_target_process(&paths, &target_release, &target_version)?;
+    // An updater from before the GUI installs the release without it, and this is the release's own updater. The
+    // agents need no GUI, so the update goes on without one that could not be added.
+    match upgrade::add_gui(&target_release, &target_version, &repository).await {
+        Ok(true) => println!("Add agent-gui"),
+        Ok(false) => {}
+        Err(error) => eprintln!("Warning: agent-gui is not installed: {error}"),
+    }
     let (mut journal, journal_is_new) = if let Some(journal) = UpdateJournal::read_unfinished(&paths)? {
         if journal.target_release != target_release
             || journal.target_version != target_version
@@ -413,6 +455,26 @@ fn start_daemon(release: &Path, home: &ControlPlaneHome) -> Result<(), Error> {
     Ok(())
 }
 
+/// Starts the GUI of `release` for `home` when the release has one. It opens the browser only for an update the GUI
+/// started, whose page can't reconnect, since each GUI makes a secret of its own. A GUI that does not start is
+/// reported, and the update's outcome stays what it was.
+fn start_gui(release: &Path, home: &ControlPlaneHome) {
+    let program = release.join(format!("agent-gui{}", std::env::consts::EXE_SUFFIX));
+    if !program.is_file() {
+        return;
+    }
+    let mut command = ProcessCommand::new(&program);
+    command.arg("--home").arg(home.path());
+    if std::env::var_os(agent::gui::instance::OPEN_AFTER_UPDATE).is_none() {
+        command.arg("--background");
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    agent::local::process::configure_detached(&mut command);
+    if let Err(error) = command.spawn() {
+        eprintln!("Warning: could not start {} again: {error}", program.display());
+    }
+}
+
 /// Waits for the target agentd to start and relaunch sessions.
 ///
 /// An agentd that a command started from the replaced release can take the home before the
@@ -482,16 +544,6 @@ fn same_version(current: &str, target: &str) -> Result<bool, Error> {
 
 fn parse_version(version: &str) -> Result<semver::Version, semver::Error> {
     semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
-}
-
-fn repository(paths: &InstallPaths) -> Result<String, Error> {
-    match InstallMetadata::read(paths) {
-        Ok(metadata) => Ok(metadata.repository().to_owned()),
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(std::env::var("AGENT_GITHUB_REPOSITORY").unwrap_or_else(|_| DEFAULT_REPOSITORY.into()))
-        }
-        Err(error) => Err(error),
-    }
 }
 
 const fn preview_stop_instruction() -> &'static str {

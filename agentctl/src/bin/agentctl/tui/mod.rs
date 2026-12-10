@@ -421,20 +421,6 @@ pub(crate) async fn run(home: &ControlPlaneHome, client: &Client) -> CommandResu
     }
 }
 
-/// Whether `forward` dials the sandbox the agent named `agent` has now. An
-/// agent whose sandbox is not materialized yet keeps what it has.
-fn dials_current_sandbox(agents: &[Agent], agent: &str, forward: &PortForward) -> bool {
-    agents.iter().any(|listed| {
-        listed.metadata.name == agent
-            && listed
-                .status
-                .sandbox
-                .as_ref()
-                .and_then(agent::sandbox::Assignment::id)
-                .is_none_or(|id| Some(id) == forward.assignment().id())
-    })
-}
-
 /// Process-owned port forwards keyed by a stable per-run identity.
 #[derive(Default)]
 struct ActiveForwards {
@@ -447,7 +433,7 @@ impl ActiveForwards {
     /// forward that finished starting after its agent was deleted or re-created
     /// is stopped at once, and `false` says so.
     fn push(&mut self, agent: String, forward: PortForward, agents: &[Agent]) -> bool {
-        if !dials_current_sandbox(agents, &agent, &forward) {
+        if !forward.dials_current_sandbox(agents, &agent) {
             return false;
         }
         let id = self.next_id;
@@ -465,7 +451,7 @@ impl ActiveForwards {
     /// An agent whose sandbox is not materialized yet keeps its forwards.
     fn prune(&mut self, agents: &[Agent]) {
         self.active
-            .retain(|(_, name, forward)| dials_current_sandbox(agents, name, forward));
+            .retain(|(_, name, forward)| forward.dials_current_sandbox(agents, name));
     }
 
     /// The address that opens the agent's forward to `viewer`, while it still serves.

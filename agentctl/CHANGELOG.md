@@ -7,14 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Entries should describe only user-facing functionality in clear, user-friendly language; omit implementation details that do not affect how people use the product.
 Section ordering: Added, Changed, Fixed, Removed, Security, Deprecated.
 
-The version is the agentctl release published under the `agentctl/v*` tag, covering `agentctl`, `agentd` and the images
-published with them, such as the base images. The agents under `agents/` are examples rather than something a release
-delivers, so changes to them get no entry. The Rust workspace version is a build detail and is not tracked here.
+The version is the agentctl release published under the `agentctl/v*` tag, covering `agentctl`, `agentd`,
+`agent-gui` and the images published with them, such as the base images. The agents under `agents/` are examples rather
+than something a release delivers, so changes to them get no entry. The Rust workspace version is a build detail and is not tracked here.
 
 ## [Unreleased]
 
 ### Added
 
+- `agent-gui`, installed beside `agentctl`, shows your agents and their sessions in the browser. Start, stop and delete agents, open a session in the page or in your terminal, and reach it from an icon in the menu bar or tray. Run `agent-gui` to open it. ([#380](https://github.com/digdir/digdir-agents/issues/380))
 - `agentctl github login` takes a GitHub App's user access token (`ghu_`), such as one from the app's device flow. agentctl doesn't refresh it, so log in again once it expires. ([#591](https://github.com/digdir/digdir-agents/pull/591))
 - `agentctl tui` shows how much host disk each agent's root filesystem takes out of its capacity in the agent's status panel, such as `Disk: 12Gi/100Gi`, and the free space on the host's disk in the status line, in yellow while it is low. ([#228](https://github.com/digdir/digdir-agents/issues/228))
 - `agentctl apply` warns when the agents' root disks can together grow past the free space on the filesystem holding them: each one's `rootFilesystem.capacity`, less what the host has already allocated to it, added up over every agent. The agent is applied either way. ([#228](https://github.com/digdir/digdir-agents/issues/228))
@@ -44,6 +45,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 - Agents that could not clone their repositories for want of a GitHub login clone them once `agentctl github login NAME` keeps it, without a restart. ([#482](https://github.com/digdir/digdir-agents/issues/482))
 - `agentctl ssh-proxy` and `agentctl vnc-proxy` print their error and exit when the relay fails while standard input stays open, such as when standard output closes, where they could hang without a word until standard input closed. ([#515](https://github.com/digdir/digdir-agents/issues/515))
 - `agentctl apply --wait`, `start` and `restart` of an agent with `ssh` or `vnc` access no longer fail at times with `systemd is not the running init` while the agent boots, as they did most often for an agent without harnesses. ([#465](https://github.com/digdir/digdir-agents/issues/465))
+- On Windows, a sign-in link that `agentctl` opens for a coding agent in an agent, such as Claude Code's, opens in your browser, where nothing opened before. ([#635](https://github.com/digdir/digdir-agents/pull/635))
 - `agentctl` with a home whose path is too long for agentd's socket, such as one deep in a temporary folder, says so and how long the socket path may be, instead of only `automatic startup exited with exit status: 1`. ([#579](https://github.com/digdir/digdir-agents/issues/579))
 - An agent started after `vnc` was removed from its `access` no longer keeps the VNC server listening inside it, as an agent on an image without Podman did at times. ([#563](https://github.com/digdir/digdir-agents/issues/563))
 
