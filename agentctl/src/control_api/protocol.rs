@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 
 /// Control API version, independent of the JSON-RPC envelope.
-pub const PROTOCOL_VERSION: &str = "v5";
+pub const PROTOCOL_VERSION: &str = "v7";
 pub(crate) const JSON_RPC_VERSION: &str = "2.0";
 
 pub(crate) const METHOD_APPLY: &str = "agents.v1.apply";
@@ -29,6 +29,7 @@ pub(crate) const METHOD_AUTH_LOGIN: &str = "authentication.v1.login";
 pub(crate) const METHOD_AUTH_LOGOUT: &str = "authentication.v1.logout";
 pub(crate) const METHOD_AUTH_LOGINS: &str = "authentication.v1.logins";
 pub(crate) const METHOD_AUTH_SIGN_IN_AGENT: &str = "authentication.v1.signInAgent";
+pub(crate) const METHOD_AUTH_SIGN_IN: &str = "authentication.v1.signIn";
 pub(crate) const METHOD_ACCOUNT_LOGIN: &str = "accounts.v1.login";
 pub(crate) const METHOD_ACCOUNT_LOGOUT: &str = "accounts.v1.logout";
 pub(crate) const METHOD_ACCOUNT_LIST: &str = "accounts.v1.list";
@@ -43,6 +44,10 @@ pub(crate) const METHOD_SESSION_TURNS: &str = "sessions.v1.turns";
 pub(crate) const METHOD_SESSION_DELETE: &str = "sessions.v1.delete";
 pub(crate) const METHOD_SESSION_ARCHIVE: &str = "sessions.v1.archive";
 pub(crate) const METHOD_SESSION_UNARCHIVE: &str = "sessions.v1.unarchive";
+pub(crate) const METHOD_SESSION_ATTACH: &str = "sessions.v1.attach";
+pub(crate) const METHOD_AGENT_TERMINAL: &str = "agents.v1.terminal";
+pub(crate) const METHOD_AGENT_EXEC: &str = "agents.v1.exec";
+pub(crate) const METHOD_AGENT_DIAL: &str = "agents.v1.dial";
 pub(crate) const METHOD_VOLUME_APPLY: &str = "volumes.v1.apply";
 pub(crate) const METHOD_VOLUME_GET: &str = "volumes.v1.get";
 pub(crate) const METHOD_VOLUME_LIST: &str = "volumes.v1.list";
@@ -198,6 +203,82 @@ pub(crate) struct SessionEnsureParams {
     pub follow: bool,
 }
 
+/// A terminal's size in a request, checked by [`Self::size`], so a zero is refused before anything starts.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TerminalSizeParams {
+    pub rows: u16,
+    pub columns: u16,
+}
+
+impl TerminalSizeParams {
+    pub(crate) const fn size(self) -> Result<sandbox::terminal::TerminalSize, sandbox::terminal::InvalidTerminalSize> {
+        sandbox::terminal::TerminalSize::new(self.rows, self.columns)
+    }
+}
+
+impl From<sandbox::terminal::TerminalSize> for TerminalSizeParams {
+    fn from(size: sandbox::terminal::TerminalSize) -> Self {
+        Self {
+            rows: size.rows(),
+            columns: size.columns(),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionAttachParams {
+    pub agent: String,
+    pub name: crate::sessions::SessionName,
+    pub size: TerminalSizeParams,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct AgentTerminalParams {
+    pub name: String,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub environment: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+    pub size: TerminalSizeParams,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentExecParams {
+    pub name: String,
+    pub command: Vec<String>,
+    /// Whether the command reads standard input from the client, rather than reading none.
+    #[serde(default)]
+    pub input: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentDialParams {
+    pub name: String,
+    pub target: DialTarget,
+    /// The sandbox the agent must still run in, so a connection never reaches another agent of the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<::sandbox::SandboxId>,
+}
+
+/// What a dial connects to in the guest.
+///
+/// More kinds may come, such as a Unix socket in the guest, so a `match` on it needs an arm for the rest. On the wire it
+/// is named by its one key, such as `{"tcp":{"port":22}}`, so that a kind added later needs no new protocol version.
+/// `agentctl/docs/streams-through-agentd.md` says why.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum DialTarget {
+    /// A TCP port on the guest's loopback interface.
+    Tcp { port: u16 },
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionPromptParams {
@@ -280,6 +361,15 @@ pub(crate) struct AgentListParams {
 pub(crate) struct SignInAgentParams {
     /// The internal definition the sign-in runs in.
     pub definition: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignInParams {
+    /// The agent the sign-in runs in, which the client ran with [`METHOD_AUTH_SIGN_IN_AGENT`].
+    pub agent: String,
+    pub keep: crate::sign_in::Keep,
+    pub size: TerminalSizeParams,
 }
 
 #[derive(Deserialize, Serialize)]
