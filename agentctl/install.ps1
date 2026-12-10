@@ -96,6 +96,15 @@ try {
         }
         if ($InstallMode -eq "standalone") {
             New-Item -ItemType Directory -Force -Path $BinDirectory | Out-Null
+            # Windows does not replace a running program, and replacing only some of these would leave programs of
+            # two releases side by side, which refuse to work together. So nothing changes while one of them runs.
+            $Running = @("agentctl.exe", "agentd.exe", "agent-gui.exe") | Where-Object {
+                $Destination = Join-Path $BinDirectory $_
+                Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq $Destination }
+            }
+            if ($Running) {
+                throw "$($Running -join ', ') in $BinDirectory is running. Quit agent-gui from its tray icon and stop agentd, then install again"
+            }
             foreach ($Required in @("agentctl.exe", "agentd.exe")) {
                 if (-not (Test-Path (Join-Path $SourceRelease $Required) -PathType Leaf)) {
                     throw "The agentctl archive has no $Required"
@@ -137,13 +146,39 @@ try {
                     Pop-Location
                 }
                 $Binaries += "agent-gui.exe"
+                $Stale = @()
             } else {
                 # A GUI that a newer release left would run against this release's agentd.
-                $StaleGui = Join-Path $BinDirectory "agent-gui.exe"
-                if (Test-Path $StaleGui -PathType Leaf) { Remove-Item -Force $StaleGui }
+                $Stale = @("agent-gui.exe")
             }
-            foreach ($Binary in $Binaries) {
-                Copy-Item -Force (Join-Path $SourceRelease $Binary) (Join-Path $BinDirectory $Binary)
+            # Each program is copied beside its destination first, and an old one is set aside rather than overwritten,
+            # so a failure partway puts back the programs there were.
+            $SetAside = @()
+            try {
+                foreach ($Binary in $Binaries) {
+                    Copy-Item -Force (Join-Path $SourceRelease $Binary) (Join-Path $BinDirectory "$Binary.new")
+                }
+                foreach ($Binary in $Binaries + $Stale) {
+                    $Destination = Join-Path $BinDirectory $Binary
+                    if (Test-Path $Destination -PathType Leaf) { Move-Item -Force $Destination "$Destination.old" }
+                    $SetAside += $Binary
+                    if ($Binaries -contains $Binary) { Move-Item -Force "$Destination.new" $Destination }
+                }
+            } catch {
+                foreach ($Binary in $SetAside) {
+                    $Destination = Join-Path $BinDirectory $Binary
+                    if (Test-Path "$Destination.old" -PathType Leaf) {
+                        Move-Item -Force "$Destination.old" $Destination
+                    } elseif (Test-Path $Destination -PathType Leaf) {
+                        Remove-Item -Force $Destination
+                    }
+                }
+                throw
+            } finally {
+                foreach ($Binary in $Binaries) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.new") }
+                foreach ($Binary in $Binaries + $Stale) {
+                    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.old")
+                }
             }
             Write-Host "Installed standalone $($Binaries -join ', ') to $BinDirectory"
             exit 0
