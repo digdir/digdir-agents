@@ -116,8 +116,9 @@ impl Settings {
             checked.as_ref().map(|(at, _)| *at)
         };
         let view = match InstallPaths::resolve() {
-            // `agentctl self update` updates the managed installation, which a copy installed on its own is not part of.
-            Ok(paths) => match agent::upgrade::runs_from_current_release(&paths, &self.agentctl) {
+            // `agentctl self update` updates the managed installation, which a copy installed on its own is not part of,
+            // and `--bin-dir` can point a copy at another installation's agentctl.
+            Ok(paths) => match self.in_release(&paths) {
                 Ok(true) => match agent::upgrade::available_update(&paths).await {
                     Ok((_, Some(version))) => UpdateView::Available { version },
                     Ok((_, None)) => UpdateView::UpToDate,
@@ -146,6 +147,13 @@ impl Settings {
         }
         *checked = Some((Instant::now(), view.clone()));
         view
+    }
+
+    /// Whether both this GUI and the agentctl that would update it are in the managed installation's active release.
+    fn in_release(&self, paths: &InstallPaths) -> Result<bool, agent::Error> {
+        let gui = std::env::current_exe()?;
+        Ok(agent::upgrade::runs_from_current_release(paths, &gui)?
+            && agent::upgrade::runs_from_current_release(paths, &self.agentctl)?)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Instant, UpdateView)>> {
