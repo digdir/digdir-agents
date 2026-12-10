@@ -44,7 +44,7 @@ pub(crate) enum UpdateView {
     Available { version: String, failed: Option<String> },
     /// An update is installing.
     Running { version: String },
-    /// The check or the update failed, and why.
+    /// The check for an update failed, and why.
     Failed { reason: String },
 }
 
@@ -214,7 +214,8 @@ impl Settings {
         command
             .arg("--home")
             .arg(self.home.path())
-            .args(["self", "update"])
+            // The release the page showed, not one that came out since.
+            .args(["self", "update", "--version", &version])
             .env(agent::gui::instance::OPEN_AFTER_UPDATE, "1")
             .stdin(Stdio::null())
             .stdout(log)
@@ -274,7 +275,8 @@ fn last_line(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[cfg(test)]
+// An agentctl whose update fails is /usr/bin/false.
+#[cfg(all(test, unix))]
 mod tests {
     #![allow(clippy::expect_used)]
 
@@ -282,12 +284,10 @@ mod tests {
 
     use super::*;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_update_can_be_tried_again() {
         let directory = tempfile::TempDir::new().expect("home");
         let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
-        // An agentctl whose update fails.
         let settings = Arc::new(Settings::new(home, PathBuf::from("/usr/bin/false")));
         *settings.lock() = Some((
             Instant::now(),
