@@ -452,9 +452,6 @@ struct Context {
     publish_forwards: watch::Sender<Vec<Forward>>,
     /// The agents agentd last listed, once it has, which a forward that finished starting is checked against.
     agents: std::cell::RefCell<Option<Vec<crate::Agent>>>,
-    /// Whether the agentd the core reaches is this build's, or why not, once the core has asked. Commands wait for
-    /// it, and none reaches an agentd from another build, which may not mean by a call what this build does.
-    daemon: watch::Sender<Option<Outcome<()>>>,
 }
 
 impl Context {
@@ -465,25 +462,17 @@ impl Context {
             forwards: std::cell::RefCell::default(),
             publish_forwards,
             agents: std::cell::RefCell::default(),
-            daemon: watch::Sender::new(None),
         }
     }
 
-    /// Waits until the core knows whether agentd is this build's, and says why not when it isn't.
+    /// Whether the agentd that answers now is this build's, and why not. An agentd from another build may not mean by
+    /// a call what this build does, and an update can replace agentd between any two calls, so each asks again.
     async fn compatible(&self) -> Outcome<()> {
-        let mut daemon = self.daemon.subscribe();
-        let checked = daemon.wait_for(Option::is_some).await.map_err(|_| STOPPED.to_owned())?;
-        checked.clone().unwrap_or(Ok(()))
-    }
-
-    /// Starts agentd unless one answers, and records whether it is this build's.
-    async fn check_daemon(&self) -> Outcome<()> {
-        self.daemon.send_replace(None);
-        let checked = crate::local::daemon::ensure(&self.options.home, &self.client, &self.options.daemon)
+        self.client
+            .require_compatible_daemon()
             .await
-            .map_err(|error| error.to_string());
-        self.daemon.send_replace(Some(checked.clone()));
-        checked
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -502,14 +491,20 @@ async fn run(
 }
 
 /// Follows agentd's agents and sessions until no frontend listens, as the TUI does, and lets go of forwards to
-/// sandboxes that are gone. Each time it connects, it first checks that agentd is this build's, since an update may
-/// have replaced it.
+/// sandboxes that are gone. It starts agentd when none answers, and shows nothing from an agentd of another build.
 async fn watch_resources(context: Rc<Context>, publish: watch::Sender<Snapshot>) {
     let mut after = None;
     while !publish.is_closed() {
-        if after.is_none()
-            && let Err(error) = context.check_daemon().await
-        {
+        // Each watch is a call of its own, which an agentd that replaced the last one may answer.
+        let checked = if after.is_none() {
+            crate::local::daemon::ensure(&context.options.home, &context.client, &context.options.daemon)
+                .await
+                .map_err(|error| error.to_string())
+        } else {
+            context.compatible().await
+        };
+        if let Err(error) = checked {
+            after = None;
             publish.send_replace(Snapshot::Unavailable(error));
             tokio::time::sleep(RECONNECT_INTERVAL).await;
             continue;
@@ -924,14 +919,20 @@ mod tests {
         );
     }
 
-    /// An agentd from another build that still answers every call, and the methods it was called with.
-    struct OtherBuild(Rc<std::cell::RefCell<Vec<String>>>);
+    /// An agentd that answers every call, from this build until `other` is set, and the methods it was called with.
+    #[derive(Default)]
+    struct Daemon {
+        other: std::cell::Cell<bool>,
+        methods: std::cell::RefCell<Vec<String>>,
+    }
 
-    impl crate::control_api::Connector for OtherBuild {
+    struct Connect(Rc<Daemon>);
+
+    impl crate::control_api::Connector for Connect {
         fn connect(&self) -> sandbox::LocalFuture<'_, Result<Box<dyn crate::control_api::Connection>, crate::Error>> {
             use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
-            let methods = Rc::clone(&self.0);
+            let daemon = Rc::clone(&self.0);
             Box::pin(async move {
                 let (client, server) = tokio::io::duplex(64 * 1024);
                 tokio::task::spawn_local(async move {
@@ -940,10 +941,15 @@ mod tests {
                     server.read_line(&mut line).await.expect("request");
                     let request: serde_json::Value = serde_json::from_str(&line).expect("RPC");
                     let method = request["method"].as_str().expect("method").to_owned();
+                    let build = if daemon.other.get() {
+                        "0.0.0-another-build"
+                    } else {
+                        crate::build_version()
+                    };
                     let result = match method.as_str() {
                         "control.v1.health" => serde_json::json!({
                             "protocolVersion": crate::control_api::PROTOCOL_VERSION,
-                            "buildVersion": "0.0.0-another-build",
+                            "buildVersion": build,
                         }),
                         "resources.v1.watch" => serde_json::json!({
                             "revision": "00000000-0000-0000-0000-00000000000a:1",
@@ -952,7 +958,7 @@ mod tests {
                         }),
                         _ => serde_json::json!({}),
                     };
-                    methods.borrow_mut().push(method);
+                    daemon.methods.borrow_mut().push(method);
                     let response = serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
                     let _ = server.write_all(format!("{response}\n").as_bytes()).await;
                 });
@@ -962,15 +968,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "local", start_paused = true)]
-    async fn an_agentd_from_another_build_is_neither_shown_nor_changed() {
+    async fn an_agentd_another_build_replaced_is_neither_shown_nor_changed() {
         let directory = tempfile::TempDir::new().expect("home");
         let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
         let options = Options::in_directory(directory.path(), home);
-        let methods = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let client = Client::new(Rc::new(OtherBuild(Rc::clone(&methods))));
+        let daemon = Rc::new(Daemon::default());
+        let client = Client::new(Rc::new(Connect(Rc::clone(&daemon))));
         let context = Rc::new(Context::new(client, options, watch::Sender::new(Vec::new())));
         let (publish, mut snapshots) = watch::channel(Snapshot::Connecting);
         tokio::task::spawn_local(watch_resources(Rc::clone(&context), publish));
+        snapshots
+            .wait_for(|snapshot| matches!(snapshot, Snapshot::Current(_)))
+            .await
+            .expect("this build's agentd is shown");
+
+        // An update replaces agentd between two watches, and the new one still answers them.
+        daemon.other.set(true);
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        daemon.methods.borrow_mut().clear();
 
         let (reply, answer) = oneshot::channel();
         handle(
@@ -985,14 +1000,13 @@ mod tests {
         let error = answer.await.expect("answered").expect_err("refused");
         assert!(error.contains("incompatible"), "{error}");
 
-        // It keeps checking, and never shows what the other build lists.
         tokio::time::sleep(RECONNECT_INTERVAL * 3).await;
         let snapshot = snapshots.borrow_and_update().clone();
         assert!(
             matches!(&snapshot, Snapshot::Unavailable(error) if error.contains("incompatible")),
             "{snapshot:?}"
         );
-        let methods = methods.borrow();
+        let methods = daemon.methods.borrow();
         assert!(methods.len() > 1, "{methods:?}");
         assert!(
             methods.iter().all(|method| method == "control.v1.health"),
