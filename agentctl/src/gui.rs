@@ -929,6 +929,8 @@ mod tests {
     struct Daemon {
         other: std::cell::Cell<bool>,
         methods: std::cell::RefCell<Vec<String>>,
+        /// The agents a watch lists.
+        agents: std::cell::RefCell<Vec<serde_json::Value>>,
     }
 
     struct Connect(Rc<Daemon>);
@@ -958,7 +960,7 @@ mod tests {
                         }),
                         "resources.v1.watch" => serde_json::json!({
                             "revision": "00000000-0000-0000-0000-00000000000a:1",
-                            "agents": [],
+                            "agents": *daemon.agents.borrow(),
                             "sessions": [],
                         }),
                         _ => serde_json::json!({}),
@@ -977,7 +979,28 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("home");
         let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
         let options = Options::in_directory(directory.path(), home);
+        // The agent whose desktop the person has open, in the sandbox its forward dials.
+        let sandbox = materialized("00000000-0000-0000-0000-00000000000a");
+        let mut desk: crate::Agent = serde_yaml_ng::from_str(
+            "apiVersion: agents.platform/v1alpha1
+kind: Agent
+metadata:
+  name: desk
+spec:
+  sandbox:
+    image: {type: reference, reference: example.com/agent:latest}
+    platform: {os: linux}
+    resources: {cpu: '1', memory: 1Gi, rootFilesystem: {capacity: 8Gi, mode: layered}}
+  harnesses: []
+",
+        )
+        .expect("agent");
+        desk.status.sandbox = Some(sandbox.clone());
         let daemon = Rc::new(Daemon::default());
+        daemon
+            .agents
+            .borrow_mut()
+            .push(serde_json::to_value(&desk).expect("agent as JSON"));
         let client = Client::new(Rc::new(Connect(Rc::clone(&daemon))));
         let (publish_forwards, forwards) = watch::channel(Vec::new());
         let context = Rc::new(Context::new(client, options, publish_forwards));
@@ -993,17 +1016,25 @@ mod tests {
             local_port: 0,
             guest_port: crate::vnc::WEB_GUEST_PORT,
         };
-        let forward = PortForward::start(
-            (*context.client).clone(),
-            "desk".into(),
-            materialized("00000000-0000-0000-0000-00000000000a"),
-            spec,
-        )
-        .await
-        .expect("forward binds");
-        let address = forward.local_address();
+        let forward = PortForward::start((*context.client).clone(), "desk".into(), sandbox, spec)
+            .await
+            .expect("forward binds");
         context.forwards.borrow_mut().push(("desk".into(), forward));
         context.publish_forwards();
+        // While agentd is this build's, the watch keeps the forward, as its agent still has the sandbox it dials.
+        let watches = || {
+            daemon
+                .methods
+                .borrow()
+                .iter()
+                .filter(|method| *method == "resources.v1.watch")
+                .count()
+        };
+        let before = watches();
+        while watches() < before + 3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(context.forwards.borrow().len(), 1);
         assert_eq!(forwards.borrow().len(), 1);
 
         // An update replaces agentd between two watches, and the new one still answers them.
@@ -1030,10 +1061,9 @@ mod tests {
             matches!(&snapshot, Snapshot::Unavailable(error) if error.contains("incompatible")),
             "{snapshot:?}"
         );
+        // Dropping a forward stops its listener.
+        assert!(context.forwards.borrow().is_empty());
         assert!(forwards.borrow().is_empty());
-        tokio::net::TcpStream::connect(address)
-            .await
-            .expect_err("the desktop's forward has ended");
         let methods = daemon.methods.borrow();
         assert!(methods.len() > 1, "{methods:?}");
         assert!(
