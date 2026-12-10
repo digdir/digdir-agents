@@ -61,7 +61,7 @@ export function Agents(props: {
     const { agent, ask, view, failed } = opening;
     if (agent !== null && ask === "ssh" && view !== null && view in VIEW_LABEL) {
       setAsking({ kind: "ssh", agent, view: view as ViewKind });
-    } else if (agent !== null && ask === "start-anyway" && state.hostDisk !== null) {
+    } else if (agent !== null && ask === "start-anyway") {
       setAsking({ kind: "start-anyway", agent, disk: state.hostDisk });
     } else if (failed !== null) {
       shell.notify({ text: agent === null ? failed : `${agent}: ${failed}`, failed: true });

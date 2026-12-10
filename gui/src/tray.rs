@@ -25,6 +25,8 @@ const UPDATE_CHECK_INTERVAL: Duration = Duration::from_hours(6);
 pub(crate) enum Message {
     State(Box<State>),
     Update(Option<String>),
+    /// Starting at login was turned on or off, here or on the page.
+    StartAtLogin,
     Menu(MenuEvent),
 }
 
@@ -174,8 +176,17 @@ impl Shown {
 
     /// Takes a new state, and builds the menu again when what it shows changed.
     fn state(&mut self, state: State) {
-        let shown = menu_key(&state, self.update.as_deref(), self.tray.settings.starts_at_login());
         self.state = state;
+        self.refresh();
+    }
+
+    /// Builds the menu again when what it shows changed.
+    fn refresh(&mut self) {
+        let shown = menu_key(
+            &self.state,
+            self.update.as_deref(),
+            self.tray.settings.starts_at_login(),
+        );
         if self.menu.as_ref() != Some(&shown) {
             self.menu = Some(shown);
             self.show();
@@ -206,6 +217,8 @@ impl Shown {
                 if let Err(error) = settings.set_start_at_login(!settings.starts_at_login()) {
                     eprintln!("agent-gui: {error}");
                 }
+                // The menu may have checked the item itself, and a change that failed must not look as if it took.
+                self.show();
             }
             Some(("copy", url)) => {
                 if let Err(error) = copy(url) {
@@ -410,6 +423,15 @@ fn forward(tray: &Tray, mut states: watch::Receiver<State>, send: impl Fn(Messag
             }
         }
     });
+    let mut start_at_login = tray.settings.start_at_login_changes();
+    let changed = Arc::clone(&send);
+    tray.runtime.spawn(async move {
+        while start_at_login.changed().await.is_ok() {
+            if !changed(Message::StartAtLogin) {
+                break;
+            }
+        }
+    });
     let settings = Arc::clone(&tray.settings);
     tray.runtime.spawn(async move {
         loop {
@@ -455,6 +477,7 @@ mod platform {
                 Event::NewEvents(StartCause::Init) => shown.create(),
                 Event::UserEvent(Message::State(state)) => shown.state(*state),
                 Event::UserEvent(Message::Update(version)) => shown.update(version),
+                Event::UserEvent(Message::StartAtLogin) => shown.refresh(),
                 Event::UserEvent(Message::Menu(event)) => {
                     if matches!(shown.handle(&event), Next::Quit) {
                         *control_flow = ControlFlow::Exit;
@@ -486,6 +509,7 @@ mod platform {
             match message {
                 Message::State(state) => shown.state(*state),
                 Message::Update(version) => shown.update(version),
+                Message::StartAtLogin => shown.refresh(),
                 Message::Menu(event) => {
                     if matches!(shown.handle(&event), Next::Quit) {
                         break;

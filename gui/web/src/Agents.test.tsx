@@ -108,6 +108,13 @@ describe("the tray opening the page on an action that failed", () => {
     expect(screen.getByText("Start notes with little disk left?")).toBeTruthy();
   });
 
+  it("offers to start anyway when agentd refused before the page heard how full the disk is", () => {
+    const unknown = { ...returning, hostDisk: null };
+    render(<Agents state={unknown} shell={shell()} opening={opening({ agent: "notes", ask: "start-anyway" })} />);
+    expect(screen.getByText("Start notes with little disk left?")).toBeTruthy();
+    expect(screen.getByText(/The disk that holds agents is low on space./)).toBeTruthy();
+  });
+
   it("says why anything else failed", () => {
     const actions = shell();
     render(<Agents state={returning} shell={actions} opening={opening({ failed: "agentd is stopping" })} />);
