@@ -209,10 +209,10 @@ pub(crate) fn secure_file(path: &Path) -> Result<(), Error> {
     secure_file_for_host(path)
 }
 
-/// `~/.agent`. On Windows that is below `USERPROFILE`, not `LOCALAPPDATA`:
-/// endpoint-protection filters commonly applied to the `AppData` tree can leave
-/// `AF_UNIX` sockets there unconnectable and their files undeletable, which
-/// breaks the local API socket and Microsandbox.
+/// `~/.agent`. On Windows that is below `USERPROFILE`, not `LOCALAPPDATA`: a
+/// packaged (MSIX) app, such as the Claude desktop app, and the shells it starts
+/// can neither connect to nor delete an `AF_UNIX` socket under `AppData`, so
+/// `agentctl` run from one could not reach agentd there.
 fn default_home() -> Result<PathBuf, Error> {
     if !cfg!(any(unix, windows)) {
         return Err(Error::Invalid("unsupported host operating system".into()));

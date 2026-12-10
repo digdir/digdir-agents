@@ -47,6 +47,10 @@ use tokio::runtime::LocalRuntime;
 )]
 struct Arguments {
     /// Agent control-plane home.
+    ///
+    /// On Windows, choose a home outside `AppData` if `agentctl` may run from a packaged app, such as
+    /// a shell in the Claude desktop app. Such an app cannot connect to agentd's socket under
+    /// `AppData`, so every command there fails while agentd keeps running.
     #[arg(long, global = true)]
     home: Option<PathBuf>,
     #[command(subcommand)]
