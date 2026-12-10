@@ -137,10 +137,20 @@ if [ "${install_release}" = true ]; then
       if [ -f "${gui_source}" ]; then
         cp "${gui_source}" "${gui_source}.sha256" "${temporary}/"
       fi
-    elif curl -fsSL "${base}/${gui_archive}" -o "${temporary}/${gui_archive}"; then
-      curl -fsSL "${base}/${gui_archive}.sha256" -o "${temporary}/${gui_archive}.sha256"
     else
-      rm -f "${temporary}/${gui_archive}"
+      # Only a release without the GUI answers 404. Any other failure stops the install before it changes anything.
+      status="$(curl -sSL -o "${temporary}/${gui_archive}" -w '%{http_code}' "${base}/${gui_archive}")" || {
+        echo "Could not download ${gui_archive}" >&2
+        exit 1
+      }
+      case "${status}" in
+        200) curl -fsSL "${base}/${gui_archive}.sha256" -o "${temporary}/${gui_archive}.sha256" ;;
+        404) rm -f "${temporary}/${gui_archive}" ;;
+        *)
+          echo "Could not download ${gui_archive}: HTTP ${status}" >&2
+          exit 1
+          ;;
+      esac
     fi
     if [ -f "${temporary}/${gui_archive}" ]; then
       verify "${gui_archive}"

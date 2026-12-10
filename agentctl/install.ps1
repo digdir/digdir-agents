@@ -113,11 +113,16 @@ try {
                     Copy-Item "$GuiSource.sha256" "$GuiPath.sha256"
                 }
             } else {
+                # Only a release without the GUI answers 404. Any other failure stops the install before it changes anything.
                 try {
                     Invoke-WebRequest "$Base/$GuiArchive" -OutFile $GuiPath
-                    Invoke-WebRequest "$Base/$GuiArchive.sha256" -OutFile "$GuiPath.sha256"
                 } catch {
+                    $Response = $_.Exception.Response
+                    if ($null -eq $Response -or [int]$Response.StatusCode -ne 404) { throw }
                     if (Test-Path $GuiPath) { Remove-Item -Force $GuiPath }
+                }
+                if (Test-Path $GuiPath -PathType Leaf) {
+                    Invoke-WebRequest "$Base/$GuiArchive.sha256" -OutFile "$GuiPath.sha256"
                 }
             }
             if (Test-Path $GuiPath -PathType Leaf) {
