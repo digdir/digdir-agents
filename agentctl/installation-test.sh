@@ -86,6 +86,14 @@ if [ "$(uname -s)" = "Darwin" ]; then
   xattr -w no.digdir.agentctl.installation-test 1 "${target_binaries}/agentctl" "${target_binaries}/agentd"
 fi
 ./agentctl/package.sh "${target_archive}" "${target_binaries}"
+# Packaging a release without the GUI where one with it was takes the GUI's archive away, which an installer would
+# otherwise take for this release's.
+repackaged="${files_root}/agent-repackaged.tar.gz"
+./agentctl/package.sh "${repackaged}" "${target_binaries}"
+test -f "${files_root}/agent-gui-repackaged.tar.gz"
+./agentctl/package.sh "${repackaged}" "${old_binaries}"
+test ! -e "${files_root}/agent-gui-repackaged.tar.gz"
+test ! -e "${files_root}/agent-gui-repackaged.tar.gz.sha256"
 
 if [ "${RUNNER_OS:-}" = "Windows" ]; then
   # Standalone installation

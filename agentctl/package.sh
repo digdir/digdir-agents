@@ -65,4 +65,9 @@ if [ -f "${binary_directory}/agent-gui${executable_suffix}" ]; then
     *) echo "The archive's name must start with agent-, so that the GUI's archive can be found beside it" >&2; exit 1 ;;
   esac
   pack "${archive_directory}/agent-gui-${archive_name#agent-}" "agent-gui${executable_suffix}"
+else
+  # The installers take a GUI archive beside this one for its GUI, so one an earlier package left there goes.
+  case "${archive_name}" in
+    agent-*) rm -f "${archive_directory}/agent-gui-${archive_name#agent-}" "${archive_directory}/agent-gui-${archive_name#agent-}.sha256" ;;
+  esac
 fi
