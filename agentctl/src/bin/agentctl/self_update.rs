@@ -171,6 +171,7 @@ pub(super) fn resume_pending_before_command(home: &ControlPlaneHome) -> CommandR
 async fn update(home: &ControlPlaneHome, version: Option<&str>, check: bool) -> CommandResult<()> {
     let paths = InstallPaths::resolve()?;
     if let Some(journal) = UpdateJournal::read_unfinished(&paths)? {
+        finishes_as_asked(&journal, version)?;
         Completion::from_journal(paths, journal)?.run_target(home)?;
         return Ok(());
     }
@@ -566,6 +567,18 @@ fn compare_versions(current: &str, target: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Refuses to finish the unfinished update `journal` when `version` asks for another release, which finishing it would
+/// not install.
+fn finishes_as_asked(journal: &UpdateJournal, version: Option<&str>) -> Result<(), Error> {
+    match version {
+        Some(version) if !same_version(&journal.target_version, version)? => Err(Error::Invalid(format!(
+            "an update to {} is unfinished; run agentctl self update to finish it, then update to {version}",
+            journal.target_version
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn same_version(current: &str, target: &str) -> Result<bool, Error> {
     let current =
         parse_version(current).map_err(|error| Error::Invalid(format!("invalid current version: {error}")))?;
@@ -630,6 +643,18 @@ mod tests {
 
         let done = gui_command(Path::new("agent-gui"), &home, false, None);
         assert_eq!(arguments(&done), ["--home", &path, "--background"]);
+    }
+
+    #[test]
+    fn an_unfinished_update_is_finished_only_when_asked_for_its_release() {
+        let journal = UpdateJournal::new(None, PathBuf::from("/install/releases/v2.0.0"), "v2.0.0".into());
+        finishes_as_asked(&journal, None).expect("any update finishes it");
+        finishes_as_asked(&journal, Some("2.0.0")).expect("its release");
+        let error = finishes_as_asked(&journal, Some("v3.0.0")).expect_err("another release");
+        assert!(
+            error.to_string().contains("an update to v2.0.0 is unfinished"),
+            "{error}"
+        );
     }
 
     #[test]
