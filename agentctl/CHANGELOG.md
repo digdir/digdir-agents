@@ -47,6 +47,10 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 - `agentctl` with a home whose path is too long for agentd's socket, such as one deep in a temporary folder, says so and how long the socket path may be, instead of only `automatic startup exited with exit status: 1`. ([#579](https://github.com/digdir/digdir-agents/issues/579))
 - An agent started after `vnc` was removed from its `access` no longer keeps the VNC server listening inside it, as an agent on an image without Podman did at times. ([#563](https://github.com/digdir/digdir-agents/issues/563))
 
+### Security
+
+- Agents with `allow: all`, the default, no longer reach an address on a private network, such as `192.168.1.10`, that they dial directly or name in `/etc/hosts`, so they stay off your local network, a VPN and your machine's own services there.
+
 ## [0.1.0-preview.15] - 2026-11-18
 
 ### Added

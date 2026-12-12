@@ -208,10 +208,11 @@ svg { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; color: #1e2b
 <text class="h" x="980" y="332">Policy engine</text>
 <text class="code-sm" x="980" y="351" style="fill:#b3262b">AgentPolicyEngine</text>
 <g class="s">
-  <text x="980" y="374">· allow all, minus <tspan class="code-sm">network.deny</tspan></text>
-  <text x="980" y="394">· a secret only to its <tspan class="code-sm">allowedHosts</tspan></text>
-  <text x="980" y="414">· the host only for the Platform API</text>
-  <text x="980" y="434">· fails closed</text>
+  <text x="980" y="372">· allow all, minus <tspan class="code-sm">network.deny</tspan></text>
+  <text x="980" y="390">· private addresses only by name</text>
+  <text x="980" y="408">· a secret only to its <tspan class="code-sm">allowedHosts</tspan></text>
+  <text x="980" y="426">· the host only for the Platform API</text>
+  <text x="980" y="444">· fails closed</text>
 </g>
 
 <rect class="box store" x="962" y="485" width="256" height="148" rx="10"/>
