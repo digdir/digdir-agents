@@ -48,8 +48,19 @@ pub trait SignInFrontend {
 #[derive(Debug)]
 pub struct SignInFailure {
     pub error: Box<Error>,
-    /// Whether the program had signed in, so that the service may have issued a credential that nobody holds.
-    pub signed_in: bool,
+    /// Whether the service issued a credential that nobody holds now.
+    pub issued: Issued,
+}
+
+/// Whether a sign-in that kept nothing left a credential that the service issued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Issued {
+    /// It signed in, but agentd kept nothing.
+    Yes,
+    /// It may have signed in before it ended, such as a program that signed in and then failed.
+    Maybe,
+    /// It ended before the service issued anything.
+    No,
 }
 
 /// Runs the sign-in for `keep` in a short-lived agent, shown in `frontend`.
@@ -90,9 +101,11 @@ pub async fn sign_in(
 
     let program = match client.sign_in(&name, keep, frontend.size()).await {
         Ok(program) => program,
-        Err(error) => return Ok(Err(failed(error))),
+        // Refused before its program started, so it signed in to nothing.
+        Err(error) => return Ok(Err(failed(error, Issued::No))),
     };
-    Ok(relay(program, frontend, |output| sign_in.links(output)).await)
+    // The program may have signed in before it ended with an error.
+    Ok(relay(program, frontend, |output| sign_in.links(output), Issued::Maybe).await)
 }
 
 /// Signs in to the GitHub App with the client ID `client_id` with its device flow, shown in `frontend`.
@@ -110,25 +123,26 @@ pub async fn device_sign_in(
     frontend: &mut impl SignInFrontend,
 ) -> Result<Result<Kept, SignInFailure>, Error> {
     let program = client.device_sign_in(keep, client_id, frontend.size()).await?;
-    Ok(relay(program, frontend, |output| {
-        crate::sign_in::links(output, |url, _hyperlinked| crate::github::is_device_page(url))
-    })
-    .await)
+    // agentd ends a device sign-in with an error only before GitHub has issued the token, and with `notKept` after.
+    let links = |output: &[u8]| crate::sign_in::links(output, |url, _hyperlinked| crate::github::is_device_page(url));
+    Ok(relay(program, frontend, links, Issued::No).await)
 }
 
-fn failed(error: Error) -> SignInFailure {
+fn failed(error: Error, issued: Issued) -> SignInFailure {
     SignInFailure {
         error: Box::new(error),
-        signed_in: false,
+        issued,
     }
 }
 
 /// Relays a sign-in's `program` to `frontend`, opening the pages `links` finds in what it shows, and says what agentd
-/// kept, or why it kept nothing.
+/// kept, or why it kept nothing. `when_ended` says whether a sign-in that agentd says ended without signing in may
+/// have left a credential. One whose relay fails may have, whatever it is.
 async fn relay(
     program: RemoteProgram,
     frontend: &mut impl SignInFrontend,
     links: impl Fn(&[u8]) -> Vec<reqwest::Url>,
+    when_ended: Issued,
 ) -> Result<Kept, SignInFailure> {
     // The program may show its credential, and its links are on its last lines.
     let mut shown = Shown::new(LINKS_SHOWN);
@@ -142,20 +156,22 @@ async fn relay(
     };
     let ended = match frontend.relay(program, opens).await {
         Ok(ended) => ended,
-        Err(error) => return Err(failed(error)),
+        Err(error) => return Err(failed(error, Issued::Maybe)),
     };
     match ended {
         Ended::SignedIn(kept) => Ok(kept),
-        Ended::NotKept(reason) => Err(SignInFailure {
-            error: Box::new(Error::Invalid(reason)),
-            signed_in: true,
-        }),
-        Ended::Exited(code) => Err(failed(Error::Invalid(format!(
-            "the sign-in ended without signing in (exit code {code})"
-        )))),
-        Ended::Detached => Err(failed(Error::Invalid("the sign-in ended without signing in".into()))),
-        Ended::Error(message) => Err(failed(Error::Invalid(format!(
-            "the sign-in ended without signing in: {message}"
-        )))),
+        Ended::NotKept(reason) => Err(failed(Error::Invalid(reason), Issued::Yes)),
+        Ended::Exited(code) => Err(failed(
+            Error::Invalid(format!("the sign-in ended without signing in (exit code {code})")),
+            when_ended,
+        )),
+        Ended::Detached => Err(failed(
+            Error::Invalid("the sign-in ended without signing in".into()),
+            when_ended,
+        )),
+        Ended::Error(message) => Err(failed(
+            Error::Invalid(format!("the sign-in ended without signing in: {message}")),
+            when_ended,
+        )),
     }
 }

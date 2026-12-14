@@ -71,9 +71,9 @@ pub struct SignInCode {
 /// body.
 pub async fn request_code(github: &str, client_id: &str) -> Result<SignInCode, Error> {
     let started = Instant::now();
-    let mut answer = post(github, "/login/device/code", &[("client_id", client_id)], true).await?;
-    if answer.error.is_some() {
-        return Err(refusal(reqwest::StatusCode::OK, &answer, true));
+    let (status, mut answer) = post(github, "/login/device/code", &[("client_id", client_id)]).await?;
+    if !status.is_success() || answer.error.is_some() {
+        return Err(refusal(status, &answer, true));
     }
     let (Some(device_code), Some(user_code), Some(verification_uri), Some(expires_in)) = (
         answer.device_code.take(),
@@ -100,32 +100,47 @@ pub async fn request_code(github: &str, client_id: &str) -> Result<SignInCode, E
 /// The answer's refresh token and expiry are dropped: GitHub reports the token's expiry when it is checked, and
 /// nothing refreshes tokens yet.
 ///
+/// A poll that doesn't reach GitHub, or that GitHub fails to answer with a server error, is tried again at the next
+/// interval, as the person may approve meanwhile and the code stays valid until it expires.
+///
 /// # Errors
 ///
-/// Returns an error when the person denies the sign-in, the code expires, or GitHub can't be reached or refuses. No
-/// error contains a token or a response's body.
+/// Returns an error when the person denies the sign-in, GitHub refuses, or the code expires, saying why the last poll
+/// failed when it did. No error contains a token or a response's body.
 pub async fn wait_for_token(github: &str, client_id: &str, code: &SignInCode) -> Result<Zeroizing<String>, Error> {
     let mut interval = code.interval;
+    let mut failed: Option<Error> = None;
     loop {
         tokio::time::sleep(interval).await;
         if Instant::now() >= code.expires_at {
-            return Err(expired());
+            return Err(failed.map_or_else(expired, |failed| {
+                Error::Invalid(format!("{}. The last try failed: {failed}", expired_message()))
+            }));
         }
-        let answer = post(
-            github,
-            "/login/oauth/access_token",
-            &[
-                ("client_id", client_id),
-                ("device_code", code.device_code.as_str()),
-                ("grant_type", DEVICE_GRANT),
-            ],
-            false,
-        )
-        .await?;
+        let form = [
+            ("client_id", client_id),
+            ("device_code", code.device_code.as_str()),
+            ("grant_type", DEVICE_GRANT),
+        ];
+        let (status, answer) = match post(github, "/login/oauth/access_token", &form).await {
+            Ok(answered) => answered,
+            Err(error) => {
+                failed = Some(error);
+                continue;
+            }
+        };
+        if status.is_server_error() {
+            failed = Some(refusal(status, &answer, false));
+            continue;
+        }
+        failed = None;
+        if !status.is_success() {
+            return Err(refusal(status, &answer, false));
+        }
         match (answer.error.as_deref(), &answer.access_token) {
             (Some("authorization_pending"), _) => {}
             (Some("slow_down"), _) => interval = slowed(interval, answer.interval),
-            (Some(_), _) => return Err(refusal(reqwest::StatusCode::OK, &answer, false)),
+            (Some(_), _) => return Err(refusal(status, &answer, false)),
             (None, Some(token)) => return Ok(Zeroizing::new(token.clone())),
             (None, None) => {
                 return Err(Error::Invalid(
@@ -163,10 +178,9 @@ impl Drop for Answer {
     }
 }
 
-/// Posts `form` to `path` on `github` and reads GitHub's answer, in JSON as asked for. An answer with an `error` is
-/// returned as it is when its status is a success, as GitHub answers a sign-in not approved yet so. A `code_request`
-/// is the call for a one-time code, which GitHub answers with 404 for an unknown client ID.
-async fn post(github: &str, path: &str, form: &[(&str, &str)], code_request: bool) -> Result<Answer, Error> {
+/// Posts `form` to `path` on `github` and reads GitHub's answer, in JSON as asked for, whatever its status: GitHub
+/// answers a sign-in not approved yet with status 200 and an `error`. `Err` is a request that got no answer.
+async fn post(github: &str, path: &str, form: &[(&str, &str)]) -> Result<(reqwest::StatusCode, Answer), Error> {
     let response = reqwest::Client::new()
         .post(format!("{github}{path}"))
         .timeout(REQUEST_TIMEOUT)
@@ -183,10 +197,7 @@ async fn post(github: &str, path: &str, form: &[(&str, &str)], code_request: boo
     let status = response.status();
     // A body that isn't the JSON asked for is not shown, as it is not ours to trust.
     let answer = response.json::<Answer>().await.unwrap_or_default();
-    if status.is_success() {
-        return Ok(answer);
-    }
-    Err(refusal(status, &answer, code_request))
+    Ok((status, answer))
 }
 
 /// `form` encoded as a form's body, with the encoding URLs' queries use. The body goes to reqwest, which holds the
@@ -198,16 +209,17 @@ fn form_body(form: &[(&str, &str)]) -> String {
 }
 
 /// What to say for GitHub's refusal, answered with `status` and `answer`. GitHub may refuse either call with what its
-/// docs list for polling, so both are read alike.
+/// docs list for polling, so both are read alike. A `code_request` is the call for a one-time code, which GitHub
+/// answers with 404 for an unknown client ID, whatever its body says.
 fn refusal(status: reqwest::StatusCode, answer: &Answer, code_request: bool) -> Error {
     let message = match answer.error.as_deref() {
         Some("device_flow_disabled") => {
             "the app has Device Flow turned off. Turn on \"Enable Device Flow\" in the app's settings on GitHub".into()
         }
         Some("incorrect_client_credentials") => UNKNOWN_CLIENT.into(),
-        None if code_request && status == reqwest::StatusCode::NOT_FOUND => UNKNOWN_CLIENT.into(),
         Some("access_denied") => "the sign-in was denied on GitHub, so nothing was kept".into(),
         Some("expired_token") => return expired(),
+        _ if code_request && status == reqwest::StatusCode::NOT_FOUND => UNKNOWN_CLIENT.into(),
         error => {
             let mut message = format!("GitHub answered {status}");
             if let Some(error) = error {
@@ -226,7 +238,11 @@ const UNKNOWN_CLIENT: &str = "GitHub knows no app with that client ID. Check tha
                               Iv23li..., and not its numeric app ID";
 
 fn expired() -> Error {
-    Error::Invalid("the sign-in code expired before it was approved. Run the command again".into())
+    Error::Invalid(expired_message().into())
+}
+
+const fn expired_message() -> &'static str {
+    "the sign-in code expired before it was approved. Run the command again"
 }
 
 #[cfg(test)]
@@ -261,13 +277,18 @@ mod tests {
         let (token, requests) = code_and_wait(vec![
             CODE,
             ok(r#"{"error":"authorization_pending"}"#),
+            Canned {
+                status: "502 Bad Gateway",
+                headers: "",
+                body: "<html>try again</html>",
+            },
             ok(r#"{"error":"slow_down","interval":0}"#),
             ok(r#"{"access_token":"ghu_FAKE","refresh_token":"ghr_FAKE","expires_in":28800}"#),
         ])
         .await;
 
         assert_eq!(token.expect("token").as_str(), "ghu_FAKE");
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5, "a server error is tried again");
         assert!(requests[0].starts_with("POST /login/device/code "), "{}", requests[0]);
         assert!(
             requests[0].ends_with("\r\n\r\nclient_id=Iv23liFAKE"),
@@ -278,16 +299,16 @@ mod tests {
             assert!(request.contains("accept: application/json\r\n"), "{request}");
         }
         assert!(
-            requests[3].starts_with("POST /login/oauth/access_token "),
+            requests[4].starts_with("POST /login/oauth/access_token "),
             "{}",
-            requests[3]
+            requests[4]
         );
         assert!(
-            requests[3].ends_with(
+            requests[4].ends_with(
                 "client_id=Iv23liFAKE&device_code=DEVICE&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
             ),
             "{}",
-            requests[3]
+            requests[4]
         );
     }
 
@@ -309,6 +330,14 @@ mod tests {
                     status: "404 Not Found",
                     headers: "",
                     body: "<html>not found</html>",
+                }],
+                "not its numeric app ID",
+            ),
+            (
+                vec![Canned {
+                    status: "404 Not Found",
+                    headers: "",
+                    body: r#"{"error":"Not Found"}"#,
                 }],
                 "not its numeric app ID",
             ),
@@ -349,6 +378,31 @@ mod tests {
         let message = message(wait_for_token(&github, "Iv23liFAKE", &code).await);
         assert!(message.contains("expired"), "{message}");
         assert_eq!(requests.borrow().len(), 1, "no poll after expiry");
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn a_github_that_keeps_failing_until_the_code_expires_says_so() {
+        let (github, requests) = serve_in_order(vec![
+            CODE,
+            Canned {
+                status: "503 Service Unavailable",
+                headers: "",
+                body: "<html>down</html>",
+            },
+        ])
+        .await;
+        let mut code = request_code(&github, "Iv23liFAKE").await.expect("code");
+        code.expires_at = Instant::now() + Duration::from_millis(200);
+
+        let message = message(wait_for_token(&github, "Iv23liFAKE", &code).await);
+        assert!(
+            message.ends_with(
+                "expired before it was approved. Run the command again. The last try failed: GitHub answered 503 \
+                 Service Unavailable"
+            ),
+            "{message}"
+        );
+        assert!(requests.borrow().len() > 2, "failures are tried again");
     }
 
     #[tokio::test(flavor = "local")]

@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use agent::{
     Agent, Error,
     accounts::{self, AccountType},
+    client::Issued,
     control_api::Client,
     github::{Account, Login, TokenKind},
     names,
@@ -128,14 +129,17 @@ pub(crate) async fn keep(client: &Client, name: &str, token: &str, way: Way, use
     Ok(())
 }
 
-/// What becomes of a browser sign-in's token that was not kept: it is stored nowhere, but works
-/// on GitHub until it is revoked. Unless GitHub surely `issued` one, it says that one may exist.
-/// A sign-in to an `app` is revoked with the app's authorization, the GitHub CLI's otherwise.
-fn unkept_sign_in(issued: bool, app: bool) -> String {
-    let what = if issued {
-        "The token from the browser sign-in is stored nowhere, but works on GitHub"
-    } else {
-        "GitHub may have issued a token for the browser sign-in. It is stored nowhere, but would work on GitHub"
+/// What became of a browser sign-in's token that was not kept, unless GitHub surely `issued` none:
+/// it is stored nowhere, but works on GitHub until it is revoked. Unless GitHub surely issued one,
+/// it says that one may exist. A sign-in to an `app` is revoked with the app's authorization, the
+/// GitHub CLI's otherwise.
+fn unkept_sign_in(issued: Issued, app: bool) -> Option<String> {
+    let what = match issued {
+        Issued::No => return None,
+        Issued::Yes => "The token from the browser sign-in is stored nowhere, but works on GitHub",
+        Issued::Maybe => {
+            "GitHub may have issued a token for the browser sign-in. It is stored nowhere, but would work on GitHub"
+        }
     };
     let revoke = if app {
         format!(
@@ -148,7 +152,7 @@ fn unkept_sign_in(issued: bool, app: bool) -> String {
             agent::github::SIGN_IN_REVOKE_PAGE
         )
     };
-    format!("{what} until the account that approved it {revoke}")
+    Some(format!("{what} until the account that approved it {revoke}"))
 }
 
 /// The way the person picks at the terminal to get the token for `name`.
@@ -209,12 +213,13 @@ async fn sign_in(client: &Client, name: &str, app: Option<&str>, user: Option<&s
             "agentd kept something other than a GitHub login; is agentctl the same build as agentd?".into(),
         )
         .into()),
-        // `gh` may have signed in, and then GitHub issued a token that nobody holds.
-        Err(failure) => Err(CommandError::Message(format!(
-            "{}. {}",
-            failure.error,
-            unkept_sign_in(failure.signed_in, app.is_some())
-        ))),
+        // GitHub may have issued a token that nobody holds.
+        Err(failure) => Err(CommandError::Message(
+            match unkept_sign_in(failure.issued, app.is_some()) {
+                Some(unkept) => format!("{}. {unkept}", failure.error),
+                None => failure.error.to_string(),
+            },
+        )),
     }
 }
 
@@ -419,17 +424,20 @@ mod tests {
     #[test]
     fn the_browser_sign_in_is_the_default_and_an_unkept_token_from_it_is_explained() {
         assert_eq!(PICKED[0].0, Way::Web);
-        for issued in [false, true] {
+        let unkept = |issued, app| unkept_sign_in(issued, app).expect("a token may exist");
+        for issued in [Issued::Maybe, Issued::Yes] {
             assert!(
-                unkept_sign_in(issued, false).contains("https://github.com/settings/applications"),
-                "{issued}"
+                unkept(issued, false).contains("https://github.com/settings/applications"),
+                "{issued:?}"
             );
-            let app = unkept_sign_in(issued, true);
+            let app = unkept(issued, true);
             assert!(app.contains("https://github.com/settings/apps/authorizations"), "{app}");
             assert!(app.contains("other tokens from the app"), "{app}");
         }
-        assert!(unkept_sign_in(false, false).starts_with("GitHub may have issued a token"));
-        assert!(unkept_sign_in(true, false).starts_with("The token from the browser sign-in is stored nowhere"));
+        assert!(unkept(Issued::Maybe, false).starts_with("GitHub may have issued a token"));
+        assert!(unkept(Issued::Yes, false).starts_with("The token from the browser sign-in is stored nowhere"));
+        // A device sign-in that GitHub refused, such as with Device Flow turned off, has nothing to revoke.
+        assert_eq!(unkept_sign_in(Issued::No, true), None);
     }
 
     #[test]
