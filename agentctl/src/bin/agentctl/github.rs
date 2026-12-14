@@ -503,7 +503,7 @@ spec:
             text,
             "\
 LOGIN   ACCOUNT     KIND          EXPIRES
-digdir  digdir-bot  fine-grained  2027-01-13 (expired)
+digdir  digdir-bot  fine-grained  2027-01-13 10:00 UTC (expired)
 altinn  altinn-bot  classic       none stated
 "
         );

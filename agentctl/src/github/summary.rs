@@ -6,9 +6,13 @@ use time::OffsetDateTime;
 
 use super::{Account, EXPIRY_WARNING, Login};
 
+/// How close to its expiry a token's expiry is shown with its time of day. A GitHub App's token lives 8 hours, so its
+/// date alone says little.
+const SHOWN_WITH_TIME: time::Duration = time::Duration::DAY;
+
 impl Login {
-    /// What to warn of about the token: that it expires within [`EXPIRY_WARNING`], reaches every repository of its
-    /// account, or lacks recommended scopes.
+    /// What to warn of about the token: that it expires within [`EXPIRY_WARNING`], counted in hours within a day,
+    /// reaches every repository of its account, or lacks recommended scopes.
     #[must_use]
     pub fn warnings(&self, now: OffsetDateTime) -> Vec<String> {
         let account = &self.account;
@@ -17,7 +21,16 @@ impl Login {
             .expires_at
             .filter(|expires_at| *expires_at <= now + EXPIRY_WARNING)
         {
-            warnings.push(format!("the token expires on {}, within a week", expires_at.date()));
+            let left = expires_at - now;
+            warnings.push(if left > SHOWN_WITH_TIME {
+                format!("the token expires on {}, within a week", expires_at.date())
+            } else if left > time::Duration::HOUR {
+                // Rounded up, so a token GitHub just issued for 8 hours says 8, not 7.
+                let hours = (left.whole_minutes() + 59) / 60;
+                format!("the token expires in {hours} hours, and nothing here refreshes it")
+            } else {
+                "the token expires within an hour, and nothing here refreshes it".into()
+            });
         }
         warnings.extend(account.kind.reach_warning(&account.identity.login));
         if !self.missing_scopes.is_empty() {
@@ -52,14 +65,22 @@ impl Login {
 }
 
 impl Account {
-    /// The token's expiry date, marked when it has passed. GitHub states none for tokens without one.
+    /// The token's expiry date, with its time in UTC within a day of `now`, and marked when it has passed. GitHub
+    /// states none for tokens without one.
     #[must_use]
     pub fn expiry(&self, now: OffsetDateTime) -> String {
-        match self.expires_at {
-            None => "none stated".into(),
-            Some(expires_at) if self.expired(now) => format!("{} (expired)", expires_at.date()),
-            Some(expires_at) => expires_at.date().to_string(),
+        let Some(expires_at) = self.expires_at else {
+            return "none stated".into();
+        };
+        let expires_at = expires_at.to_offset(time::UtcOffset::UTC);
+        let mut text = expires_at.date().to_string();
+        if (expires_at - now).abs() <= SHOWN_WITH_TIME {
+            let _ = write!(text, " {:02}:{:02} UTC", expires_at.hour(), expires_at.minute());
         }
+        if self.expired(now) {
+            text.push_str(" (expired)");
+        }
+        text
     }
 }
 
@@ -118,6 +139,16 @@ mod tests {
             ["the token expires on 2027-01-13, within a week"]
         );
 
+        let app = checked(TokenKind::AppUser, Some(january()), &[]);
+        assert_eq!(
+            app.warnings(january() - time::Duration::minutes(479))[0],
+            "the token expires in 8 hours, and nothing here refreshes it"
+        );
+        assert_eq!(
+            app.warnings(january() - time::Duration::minutes(30))[0],
+            "the token expires within an hour, and nothing here refreshes it"
+        );
+
         let classic = checked(TokenKind::Classic, None, &["read:org"]);
         assert_eq!(
             classic.warnings(january()),
@@ -125,6 +156,24 @@ mod tests {
                 "this classic token reaches every repository digdir-bot can",
                 "the token lacks read:org, so some `gh` and Git commands will fail",
             ]
+        );
+    }
+
+    #[test]
+    fn the_expiry_shows_its_time_within_a_day() {
+        let account = checked(TokenKind::AppUser, Some(january()), &[]).account;
+        assert_eq!(account.expiry(january() - time::Duration::days(2)), "2027-01-13");
+        assert_eq!(
+            account.expiry(january() - time::Duration::HOUR * 8),
+            "2027-01-13 10:00 UTC"
+        );
+        assert_eq!(
+            account.expiry(january() + time::Duration::HOUR),
+            "2027-01-13 10:00 UTC (expired)"
+        );
+        assert_eq!(
+            account.expiry(january() + time::Duration::days(3)),
+            "2027-01-13 (expired)"
         );
     }
 }
