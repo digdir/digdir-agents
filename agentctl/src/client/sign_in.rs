@@ -88,30 +88,63 @@ pub async fn sign_in(
     };
     frontend.getting_ready(&name, ready).await?;
 
-    let failed = |error: Error| SignInFailure {
-        error: Box::new(error),
-        signed_in: false,
-    };
     let program = match client.sign_in(&name, keep, frontend.size()).await {
         Ok(program) => program,
         Err(error) => return Ok(Err(failed(error))),
     };
+    Ok(relay(program, frontend, |output| sign_in.links(output)).await)
+}
+
+/// Signs in to the GitHub App with the client ID `client_id` with its device flow, shown in `frontend`.
+///
+/// agentd runs the flow itself, so no agent gets ready first, and keeps the token as `keep`, a GitHub login. The outer
+/// result says whether the sign-in started, the inner one what agentd kept.
+///
+/// # Errors
+///
+/// Returns an error when `keep` is not a GitHub login or agentd runs as many device sign-ins as it allows.
+pub async fn device_sign_in(
+    client: &Client,
+    keep: Keep,
+    client_id: &str,
+    frontend: &mut impl SignInFrontend,
+) -> Result<Result<Kept, SignInFailure>, Error> {
+    let program = client.device_sign_in(keep, client_id, frontend.size()).await?;
+    Ok(relay(program, frontend, |output| {
+        crate::sign_in::links(output, |url, _hyperlinked| crate::github::is_device_page(url))
+    })
+    .await)
+}
+
+fn failed(error: Error) -> SignInFailure {
+    SignInFailure {
+        error: Box::new(error),
+        signed_in: false,
+    }
+}
+
+/// Relays a sign-in's `program` to `frontend`, opening the pages `links` finds in what it shows, and says what agentd
+/// kept, or why it kept nothing.
+async fn relay(
+    program: RemoteProgram,
+    frontend: &mut impl SignInFrontend,
+    links: impl Fn(&[u8]) -> Vec<reqwest::Url>,
+) -> Result<Kept, SignInFailure> {
     // The program may show its credential, and its links are on its last lines.
     let mut shown = Shown::new(LINKS_SHOWN);
     let mut found = BTreeSet::new();
-    let links = |bytes: &[u8]| {
+    let opens = |bytes: &[u8]| {
         shown.push(bytes);
-        sign_in
-            .links(shown.as_bytes())
+        links(shown.as_bytes())
             .into_iter()
             .filter(|link| found.insert(link.to_string()))
             .collect()
     };
-    let ended = match frontend.relay(program, links).await {
+    let ended = match frontend.relay(program, opens).await {
         Ok(ended) => ended,
-        Err(error) => return Ok(Err(failed(error))),
+        Err(error) => return Err(failed(error)),
     };
-    Ok(match ended {
+    match ended {
         Ended::SignedIn(kept) => Ok(kept),
         Ended::NotKept(reason) => Err(SignInFailure {
             error: Box::new(Error::Invalid(reason)),
@@ -124,5 +157,5 @@ pub async fn sign_in(
         Ended::Error(message) => Err(failed(Error::Invalid(format!(
             "the sign-in ended without signing in: {message}"
         )))),
-    })
+    }
 }

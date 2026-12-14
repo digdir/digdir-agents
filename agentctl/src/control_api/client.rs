@@ -9,19 +9,20 @@ use crate::{Agent, Error, control_plane, control_plane::WaitPolicy, harness, ses
 use super::frames::{Ended, Frame, FrameReader, write_frame};
 use super::protocol::{
     AccountLoginParams, AccountLogoutResult, AccountParams, AgentListParams, CODE_EXPOSED_FILES, DaemonInfo,
-    DefinitionListParams, DirectoryParams, ExecutionEnsureParams, ExposedFilesParams, JSON_RPC_VERSION, LoginParams,
-    LogoutParams, LogoutResult, MAX_RESPONSE_BYTES, METHOD_ACCOUNT_LIST, METHOD_ACCOUNT_LOGIN, METHOD_ACCOUNT_LOGOUT,
-    METHOD_APPLY, METHOD_AUTH_LOGIN, METHOD_AUTH_LOGINS, METHOD_AUTH_LOGOUT, METHOD_AUTH_SIGN_IN,
-    METHOD_AUTH_SIGN_IN_AGENT, METHOD_CONVERGE, METHOD_DEFINITIONS, METHOD_DELETE, METHOD_EXECUTION_ENSURE,
-    METHOD_EXPOSED_FILES, METHOD_GET, METHOD_HEALTH, METHOD_LIST, METHOD_PROGRESS, METHOD_RESOLVE_DIRECTORY,
-    METHOD_RESOURCES_WATCH, METHOD_RESTART, METHOD_RUN, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET,
-    METHOD_SESSION_ARCHIVE, METHOD_SESSION_DELETE, METHOD_SESSION_ENSURE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_TURNS, METHOD_SESSION_UNARCHIVE, METHOD_SHUTDOWN, METHOD_SSH_ACCESS,
-    METHOD_START, METHOD_STOP, METHOD_STOP_NOW, METHOD_VNC_ACCESS, METHOD_VOLUME_APPLY, METHOD_VOLUME_DELETE,
-    METHOD_VOLUME_GET, METHOD_VOLUME_LIST, METHOD_VOLUME_MANIFESTS, ManifestListParams, NameParams, ProgressParams,
-    ReadMessage, Request, ResourcesWatchParams, Response, RestartParams, SecretRemoveResult, SecretSetParams,
-    SessionEnsureParams, SessionListParams, SessionParams, SessionPromptParams, SessionTurnsParams, ShutdownParams,
-    ShutdownResult, SignInAgentParams, SignInParams, StartParams, read_message,
+    DefinitionListParams, DeviceSignInParams, DirectoryParams, ExecutionEnsureParams, ExposedFilesParams,
+    JSON_RPC_VERSION, LoginParams, LogoutParams, LogoutResult, MAX_RESPONSE_BYTES, METHOD_ACCOUNT_LIST,
+    METHOD_ACCOUNT_LOGIN, METHOD_ACCOUNT_LOGOUT, METHOD_APPLY, METHOD_AUTH_DEVICE_SIGN_IN, METHOD_AUTH_LOGIN,
+    METHOD_AUTH_LOGINS, METHOD_AUTH_LOGOUT, METHOD_AUTH_SIGN_IN, METHOD_AUTH_SIGN_IN_AGENT, METHOD_CONVERGE,
+    METHOD_DEFINITIONS, METHOD_DELETE, METHOD_EXECUTION_ENSURE, METHOD_EXPOSED_FILES, METHOD_GET, METHOD_HEALTH,
+    METHOD_LIST, METHOD_PROGRESS, METHOD_RESOLVE_DIRECTORY, METHOD_RESOURCES_WATCH, METHOD_RESTART, METHOD_RUN,
+    METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET, METHOD_SESSION_ARCHIVE, METHOD_SESSION_DELETE,
+    METHOD_SESSION_ENSURE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PROMPT, METHOD_SESSION_TURNS,
+    METHOD_SESSION_UNARCHIVE, METHOD_SHUTDOWN, METHOD_SSH_ACCESS, METHOD_START, METHOD_STOP, METHOD_STOP_NOW,
+    METHOD_VNC_ACCESS, METHOD_VOLUME_APPLY, METHOD_VOLUME_DELETE, METHOD_VOLUME_GET, METHOD_VOLUME_LIST,
+    METHOD_VOLUME_MANIFESTS, ManifestListParams, NameParams, ProgressParams, ReadMessage, Request,
+    ResourcesWatchParams, Response, RestartParams, SecretRemoveResult, SecretSetParams, SessionEnsureParams,
+    SessionListParams, SessionParams, SessionPromptParams, SessionTurnsParams, ShutdownParams, ShutdownResult,
+    SignInAgentParams, SignInParams, StartParams, read_message,
 };
 use super::protocol::{
     AgentDialParams, AgentExecParams, AgentTerminalParams, DialTarget, METHOD_AGENT_DIAL, METHOD_AGENT_EXEC,
@@ -814,6 +815,33 @@ impl Client {
                 SignInParams {
                     agent: agent.into(),
                     keep,
+                    size: TerminalSizeParams::from(size),
+                },
+            )
+            .await?;
+        Ok(RemoteProgram::new(stream))
+    }
+
+    /// Signs in to the GitHub App with the client ID `client_id` with its device flow, which agentd runs itself, and
+    /// keeps the token as `keep`, a GitHub login. The sign-in shows its one-time code in a terminal, and its stream
+    /// ends as [`Self::sign_in`]'s does. The token never reaches this client.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `keep` is not a GitHub login, agentd runs as many device sign-ins as it allows, or the
+    /// call fails.
+    pub async fn device_sign_in(
+        &self,
+        keep: crate::sign_in::Keep,
+        client_id: &str,
+        size: sandbox::terminal::TerminalSize,
+    ) -> Result<RemoteProgram, Error> {
+        let (_result, stream): (serde_json::Value, _) = self
+            .exchange_buffered(
+                METHOD_AUTH_DEVICE_SIGN_IN,
+                DeviceSignInParams {
+                    keep,
+                    client_id: client_id.into(),
                     size: TerminalSizeParams::from(size),
                 },
             )

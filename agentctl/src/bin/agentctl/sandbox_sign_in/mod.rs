@@ -25,12 +25,40 @@ pub(crate) async fn sign_in(client: &Client, service: &str, keep: Keep) -> Comma
     Ok(agent::client::sign_in(client, keep, &mut frontend).await?)
 }
 
+/// Signs in to the GitHub App with the client ID `client_id` with its device flow, which agentd runs, with the person
+/// at this terminal and GitHub's device page opening in this machine's browser. The results are those of
+/// [`agent::client::device_sign_in`].
+pub(crate) async fn device_sign_in(
+    client: &Client,
+    keep: Keep,
+    client_id: &str,
+) -> CommandResult<Result<Kept, SignInFailure>> {
+    let mut frontend = ThisTerminal {
+        client,
+        service: "GitHub",
+        blocked: crate::launch::launch_blocked(|name| std::env::var_os(name)),
+    };
+    frontend.where_it_opens();
+    Ok(agent::client::device_sign_in(client, keep, client_id, &mut frontend).await?)
+}
+
 /// This process's terminal, as a frontend for a sign-in.
 struct ThisTerminal<'a> {
     client: &'a Client,
     service: &'a str,
     /// Why a browser here would not reach the person, if it would not.
     blocked: Option<String>,
+}
+
+impl ThisTerminal<'_> {
+    /// Says where the sign-in page opens: in this machine's browser, or, where that would not reach the person, in a
+    /// browser they open the link in.
+    fn where_it_opens(&self) {
+        match &self.blocked {
+            None => println!("Its sign-in page opens in your browser."),
+            Some(reason) => println!("No browser here would reach you: {reason}. Open the link it shows in a browser."),
+        }
+    }
 }
 
 impl SignInFrontend for ThisTerminal<'_> {
@@ -48,10 +76,7 @@ impl SignInFrontend for ThisTerminal<'_> {
         wait.until(self.client, agent, ready).await?;
         wait.ready();
         drop(wait);
-        match &self.blocked {
-            None => println!("Its sign-in page opens in your browser."),
-            Some(reason) => println!("No browser here would reach you: {reason}. Open the link it shows in a browser."),
-        }
+        self.where_it_opens();
         Ok(())
     }
 

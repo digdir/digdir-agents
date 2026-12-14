@@ -52,6 +52,7 @@ holds.
 | `agents.v1.terminal` | A command of its own in a terminal, such as a shell | terminal |
 | `agents.v1.exec` | A command without a terminal, with standard input when the client asks for it | execution |
 | `authentication.v1.signIn` | A sign-in's program in a terminal, which ends with what `agentd` kept | terminal |
+| `authentication.v1.deviceSignIn` | A sign-in to a GitHub App that `agentd` runs itself, in a terminal, which ends with what `agentd` kept | terminal |
 | `agents.v1.dial` | A connection to a port on the guest's loopback interface | bytes |
 
 ### Frames
@@ -167,6 +168,13 @@ open the pages.
    and wakes the agents that use it. The stream ends with `signedIn` and what `agentd` kept, without
    the credential. When `agentd` cannot keep it, the stream ends with `notKept` and why, so the client can say that the
    service may have issued a credential that nobody holds.
+
+A sign-in to a GitHub App runs in `agentd` itself, with `authentication.v1.deviceSignIn`, and needs no agent. The
+app's device flow is two plain HTTP calls with no client secret, so there is no program to keep off the host. `agentd`
+shows the one-time code and GitHub's device page in the terminal, the client opens only that page, and the token goes
+from GitHub to `agentd`. The stream ends as above. It ends with an `error` when the person cancels or GitHub refuses
+before it issues a token, and with `notKept` once it has issued one. `agentd` runs at most four at once, since each
+polls GitHub until the person approves it or its code expires.
 
 The client never needs the credential, so a person confirms in the sign-in itself whatever only they can tell, such
 as whom a GitHub token acts as. A program that prints its credential on screen, as `claude setup-token` does, still

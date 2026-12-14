@@ -11,6 +11,7 @@ use crate::{
     resources::Changes, sessions,
 };
 
+use super::protocol::DeviceSignInParams;
 use super::protocol::{
     AccountLoginParams, AccountLogoutResult, AccountParams, AgentListParams, CODE_EXPOSED_FILES, CODE_IMMUTABLE,
     CODE_INTERNAL, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST, CODE_METHOD_NOT_FOUND, CODE_NOT_FOUND, CODE_PARSE_ERROR,
@@ -30,8 +31,8 @@ use super::protocol::{
 };
 use super::protocol::{
     AgentDialParams, AgentExecParams, AgentTerminalParams, DialTarget, METHOD_AGENT_DIAL, METHOD_AGENT_EXEC,
-    METHOD_AGENT_TERMINAL, METHOD_AUTH_SIGN_IN, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE, METHOD_SECRET_SET,
-    METHOD_SESSION_ATTACH, SecretRemoveResult, SecretSetParams, SessionAttachParams, SignInParams,
+    METHOD_AGENT_TERMINAL, METHOD_AUTH_DEVICE_SIGN_IN, METHOD_AUTH_SIGN_IN, METHOD_SECRET_LIST, METHOD_SECRET_REMOVE,
+    METHOD_SECRET_SET, METHOD_SESSION_ATTACH, SecretRemoveResult, SecretSetParams, SessionAttachParams, SignInParams,
 };
 use super::relay::{GuestBytes, Program, Stream};
 use crate::sandbox::TerminalSpec;
@@ -654,8 +655,8 @@ impl Keeper {
     }
 
     /// What keeps a sign-in's credential as `keep` says. It holds the sign-in's agent, as `hold` does, until it has
-    /// kept it, or is dropped unused.
-    fn keep(self, keep: crate::sign_in::Keep, hold: SignInHold) -> KeepCredential {
+    /// kept it, or is dropped unused. A sign-in agentd runs itself has no agent to hold.
+    fn keep(self, keep: crate::sign_in::Keep, hold: Option<SignInHold>) -> KeepCredential {
         use crate::sign_in::{Keep, Kept};
         Box::new(move |credential| {
             Box::pin(async move {
@@ -820,6 +821,8 @@ pub struct Server {
     on_error: ErrorHandler,
     lifecycle: Lifecycle,
     signing_in: Rc<SigningIn>,
+    /// Where device sign-ins reach GitHub.
+    github: crate::github::device::Endpoints,
 }
 
 impl Server {
@@ -856,6 +859,7 @@ impl Server {
             on_error,
             lifecycle: Lifecycle::default(),
             signing_in: Rc::default(),
+            github: crate::github::device::Endpoints::default(),
         }
     }
 
@@ -877,6 +881,13 @@ impl Server {
     #[must_use]
     pub fn with_secrets(mut self, secrets: Rc<dyn SecretsApi>) -> Self {
         self.secrets = Some(secrets);
+        self
+    }
+
+    /// Reaches GitHub at `github` for device sign-ins, such as a fake GitHub in tests.
+    #[must_use]
+    pub fn with_github(mut self, github: crate::github::device::Endpoints) -> Self {
+        self.github = github;
         self
     }
 
@@ -1156,11 +1167,15 @@ impl Server {
                     .await
                     .map_err(refused)?;
                 let hold = self.signing_in.hold(&params.agent, self.agents.clone());
-                let keep = self.keeper().keep(params.keep, hold);
+                let keep = self.keeper().keep(params.keep, Some(hold));
                 let program = streams
                     .sign_in(&params.agent, sign_in, size, keep)
                     .await
                     .map_err(refused)?;
+                Ok((nothing(), Stream::Program(program)))
+            }
+            METHOD_AUTH_DEVICE_SIGN_IN => {
+                let program = self.device_sign_in(id, request.params)?;
                 Ok((nothing(), Stream::Program(program)))
             }
             METHOD_AGENT_DIAL => {
@@ -1178,6 +1193,36 @@ impl Server {
             }
             _ => Err(error_response(id, CODE_METHOD_NOT_FOUND, "method not found")),
         }
+    }
+
+    /// Starts a sign-in to a GitHub App with its device flow, which agentd runs itself, as `value` asks. `Err` is the
+    /// response refusing it.
+    fn device_sign_in(&self, id: u64, value: Value) -> Result<Program, Response> {
+        let invalid = |message: &str| error_response(id, CODE_INVALID_PARAMS, message);
+        let params = serde_json::from_value::<DeviceSignInParams>(value)
+            .map_err(|_| invalid("what to keep, the app's client ID and size are required"))?;
+        params
+            .size
+            .size()
+            .map_err(|error| error_response(id, CODE_INVALID_PARAMS, error.to_string()))?;
+        let crate::sign_in::Keep::Github { login, user } = params.keep.clone() else {
+            return Err(invalid("a device sign-in keeps a GitHub login"));
+        };
+        let client_id = params.client_id.trim();
+        if client_id.is_empty() {
+            return Err(invalid("the app's client ID is required"));
+        }
+        let hold = self
+            .signing_in
+            .hold_device(&login)
+            .map_err(|error| result_response::<()>(id, Err(error)))?;
+        Ok(super::device_sign_in::start(
+            self.github.clone(),
+            client_id.to_owned(),
+            super::device_sign_in::Target { login, user },
+            self.keeper().keep(params.keep, None),
+            hold,
+        ))
     }
 
     /// What holds an upgrade back, and what it costs: the sessions', then the open streams'.
@@ -1809,7 +1854,12 @@ async fn disconnected<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
 fn opens_stream(method: &str) -> bool {
     matches!(
         method,
-        METHOD_SESSION_ATTACH | METHOD_AGENT_TERMINAL | METHOD_AGENT_EXEC | METHOD_AGENT_DIAL | METHOD_AUTH_SIGN_IN
+        METHOD_SESSION_ATTACH
+            | METHOD_AGENT_TERMINAL
+            | METHOD_AGENT_EXEC
+            | METHOD_AGENT_DIAL
+            | METHOD_AUTH_SIGN_IN
+            | METHOD_AUTH_DEVICE_SIGN_IN
     )
 }
 
@@ -1828,6 +1878,7 @@ fn is_mutating(method: &str) -> bool {
             | METHOD_AUTH_LOGOUT
             | METHOD_AUTH_SIGN_IN_AGENT
             | METHOD_AUTH_SIGN_IN
+            | METHOD_AUTH_DEVICE_SIGN_IN
             | METHOD_ACCOUNT_LOGIN
             | METHOD_ACCOUNT_LOGOUT
             | METHOD_SECRET_SET
@@ -1878,7 +1929,13 @@ struct SigningIn {
     holds: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
     /// The agents whose client left while a sign-in held them, deleted once none does.
     released: std::cell::RefCell<std::collections::BTreeMap<String, crate::AgentId>>,
+    /// How many device sign-ins agentd runs itself, by the GitHub login each keeps.
+    devices: Rc<std::cell::RefCell<std::collections::BTreeMap<String, usize>>>,
 }
+
+/// The most device sign-ins agentd runs at once. Each polls GitHub until it is approved or its code expires, so a
+/// client that opens many would otherwise have agentd poll for each.
+const MAX_DEVICE_SIGN_INS: usize = 4;
 
 impl SigningIn {
     /// Holds `agent` until the hold is dropped.
@@ -1900,13 +1957,38 @@ impl SigningIn {
         held
     }
 
+    /// Counts a device sign-in that keeps the GitHub login `login` until the hold is dropped, unless agentd runs
+    /// [`MAX_DEVICE_SIGN_INS`] already.
+    fn hold_device(&self, login: &str) -> Result<DeviceHold, Error> {
+        let running: usize = self.devices.borrow().values().sum();
+        if running >= MAX_DEVICE_SIGN_INS {
+            return Err(Error::Invalid(format!(
+                "agentd runs {MAX_DEVICE_SIGN_INS} GitHub sign-ins already, the most it allows. Finish one first"
+            )));
+        }
+        let login = login.to_ascii_lowercase();
+        *self.devices.borrow_mut().entry(login.clone()).or_default() += 1;
+        Ok(DeviceHold {
+            devices: self.devices.clone(),
+            login,
+        })
+    }
+
     /// What holds an upgrade back: a sign-in whose credential agentd may still be keeping.
     fn upgrade_blockers(&self) -> Vec<String> {
-        self.holds
+        let mut blockers: Vec<String> = self
+            .holds
             .borrow()
             .keys()
             .map(|agent| format!("agent/{agent} (signing in)"))
-            .collect()
+            .collect();
+        blockers.extend(
+            self.devices
+                .borrow()
+                .keys()
+                .map(|login| format!("github/{login} (signing in)")),
+        );
+        blockers
     }
 }
 
@@ -1916,6 +1998,24 @@ struct SignInHold {
     signing_in: Rc<SigningIn>,
     agents: Rc<dyn AgentApi>,
     agent: String,
+}
+
+/// A device sign-in's place among those agentd runs, until it has kept its token or ended without one.
+struct DeviceHold {
+    devices: Rc<std::cell::RefCell<std::collections::BTreeMap<String, usize>>>,
+    login: String,
+}
+
+impl Drop for DeviceHold {
+    fn drop(&mut self) {
+        let mut devices = self.devices.borrow_mut();
+        if let Some(count) = devices.get_mut(&self.login) {
+            *count -= 1;
+            if *count == 0 {
+                devices.remove(&self.login);
+            }
+        }
+    }
 }
 
 impl Drop for SignInHold {

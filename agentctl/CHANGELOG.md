@@ -15,6 +15,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 ### Added
 
+- `agentctl github login NAME --app --client-id CLIENT_ID` signs in through the browser to a GitHub App of your own that has Device Flow turned on, so agents reach only what both the user and the app can. agentd runs the sign-in and keeps the token, so it never reaches agentctl. ([#626](https://github.com/digdir/digdir-agents/issues/626))
 - `agentctl github login` takes a GitHub App's user access token (`ghu_`), such as one from the app's device flow. agentctl doesn't refresh it, so log in again once it expires. ([#591](https://github.com/digdir/digdir-agents/pull/591))
 - `agentctl tui` shows how much host disk each agent's root filesystem takes out of its capacity in the agent's status panel, such as `Disk: 12Gi/100Gi`, and the free space on the host's disk in the status line, in yellow while it is low. ([#228](https://github.com/digdir/digdir-agents/issues/228))
 - `agentctl apply` warns when the agents' root disks can together grow past the free space on the filesystem holding them: each one's `rootFilesystem.capacity`, less what the host has already allocated to it, added up over every agent. The agent is applied either way. ([#228](https://github.com/digdir/digdir-agents/issues/228))

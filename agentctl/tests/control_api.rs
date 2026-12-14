@@ -561,6 +561,16 @@ fn api_serving(
     volumes: Option<Rc<dyn VolumeApi>>,
     streams: Option<Rc<dyn StreamApi>>,
 ) -> ApiFixture {
+    api_serving_github(control_plane, volumes, streams, None)
+}
+
+/// As [`api_serving`], with device sign-ins reaching `github` when given.
+fn api_serving_github(
+    control_plane: Rc<ControlPlane>,
+    volumes: Option<Rc<dyn VolumeApi>>,
+    streams: Option<Rc<dyn StreamApi>>,
+    github: Option<agent::github::device::Endpoints>,
+) -> ApiFixture {
     let conversation = Rc::new(RefCell::new(vec![answered_turn("one", "1"), answered_turn("two", "2")]));
     let ensured = Rc::new(RefCell::new(Vec::new()));
     let sent = Rc::new(RefCell::new(Vec::new()));
@@ -606,6 +616,10 @@ fn api_serving(
     };
     let server = match streams {
         Some(streams) => Rc::new(Rc::into_inner(server).expect("the only server").with_streams(streams)),
+        None => server,
+    };
+    let server = match github {
+        Some(github) => Rc::new(Rc::into_inner(server).expect("the only server").with_github(github)),
         None => server,
     };
     let client = Client::new(Rc::new(InProcessConnector { server: server.clone() }));
@@ -3080,4 +3094,107 @@ async fn a_sign_in_keeps_its_credential_in_agentd_and_says_what_it_kept() {
         .expect_err("no such agent");
     assert!(matches!(&error, Error::Rpc(error) if error.code == -32004), "{error:?}");
     assert_eq!(streams.calls().len(), 4, "no other sign-in started");
+}
+
+/// Answers each request on a local port with the next of `bodies`, as JSON with status 200, and the last one again
+/// after them, so device sign-ins never reach the real GitHub. Returns the base URL.
+async fn fake_github(bodies: Vec<&'static str>) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::task::spawn_local(async move {
+        let mut answered = 0;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0_u8; 4096];
+            let _read = stream.read(&mut request).await;
+            let body = bodies[answered.min(bodies.len() - 1)];
+            answered += 1;
+            let _written = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    base
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_device_sign_in_runs_in_agentd_without_an_agent_and_keeps_the_token_once_confirmed() {
+    use agent::sign_in::{Keep, Kept};
+    let github = agent::github::device::Endpoints {
+        github: fake_github(vec![
+            r#"{"device_code":"DEVICE","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":0}"#,
+            r#"{"access_token":"github_pat_FAKE_good"}"#,
+        ])
+        .await,
+        api: fake_github(vec![r#"{"login":"bots-bot","id":42,"name":"Bots","email":"bots@example.com"}"#]).await,
+    };
+    let fixture = bundled::Fixture::new();
+    let streams = Rc::new(FakeStreams::default());
+    let api = api_serving_github(fixture.control_plane.clone(), None, Some(streams.clone()), Some(github));
+    let keep = |login: &str| Keep::Github {
+        login: login.into(),
+        user: None,
+    };
+
+    let terminal = api
+        .client
+        .device_sign_in(keep("bots"), "Iv23liFAKE", terminal_size(24, 80))
+        .await
+        .expect("sign in");
+    let (mut input, mut output) = terminal.split();
+    let mut shown = String::new();
+    while !shown.ends_with("[y/N] ") {
+        match output.next().await.expect("output") {
+            Output::Bytes(bytes) => shown.push_str(&String::from_utf8_lossy(&bytes)),
+            other => panic!("{other:?} after {shown}"),
+        }
+    }
+    assert!(shown.contains("ABCD-1234"), "{shown}");
+    assert!(shown.contains("https://github.com/login/device"), "{shown}");
+    assert!(
+        !shown.contains("github_pat_FAKE_good"),
+        "the token is never shown: {shown}"
+    );
+    input.input(bytes::Bytes::from_static(b"y\r")).await.expect("typed");
+    let ended = loop {
+        match output.next().await.expect("output") {
+            Output::Bytes(_) => {}
+            Output::Ended(ended) => break ended,
+            other @ Output::ErrorBytes(_) => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        ended,
+        Ended::SignedIn(Kept::Account(agent::accounts::Login::Github(agent::github::Login {
+            account: github_account("bots"),
+            missing_scopes: Vec::new(),
+        })))
+    );
+    assert!(streams.calls().is_empty(), "no sign-in agent ran");
+
+    for (keep, client_id, refused) in [
+        (
+            Keep::Harness {
+                harness: agent::Harness::Codex,
+                login: agent::harness::LoginName::default(),
+            },
+            "Iv23liFAKE",
+            "a device sign-in keeps a GitHub login",
+        ),
+        (keep("bots"), " ", "the app's client ID is required"),
+    ] {
+        let error = api
+            .client
+            .device_sign_in(keep, client_id, terminal_size(24, 80))
+            .await
+            .expect_err("refused");
+        assert!(error.to_string().contains(refused), "{error}");
+    }
 }

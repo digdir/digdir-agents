@@ -1,0 +1,363 @@
+//! A GitHub App's [device flow], which signs a user in to the app given only its client ID.
+//!
+//! The flow is two plain HTTP calls with no client secret, so agentd makes them itself. The person approves the
+//! sign-in in a browser at the address the flow shows, with the one-time code it shows.
+//!
+//! [device flow]: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token
+
+use std::{fmt::Write as _, time::Duration};
+
+use serde::Deserialize;
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+use crate::Error;
+
+/// Where GitHub serves the device flow. It is GitHub's web host, not its API's.
+pub const GITHUB: &str = "https://github.com";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// How much longer to wait between polls when GitHub asks to slow down without saying for how long.
+const SLOW_DOWN: Duration = Duration::from_secs(5);
+
+/// Where a device sign-in reaches GitHub: its web host for the flow, and its API to check the token.
+#[derive(Clone, Debug)]
+pub struct Endpoints {
+    /// GitHub's web host, such as [`GITHUB`].
+    pub github: String,
+    /// GitHub's API.
+    pub api: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            github: GITHUB.into(),
+            api: super::inspect::API.into(),
+        }
+    }
+}
+
+impl Endpoints {
+    /// Asks GitHub about `token`, as agentd does before keeping it as `name`, without keeping it.
+    ///
+    /// # Errors
+    ///
+    /// As [`super::check`]'s.
+    pub async fn check(&self, token: &str, name: &str) -> Result<super::Login, Error> {
+        super::check_at(&self.api, token, name).await
+    }
+}
+
+/// A one-time code GitHub issued for a sign-in, and how to wait for its approval.
+pub struct SignInCode {
+    /// What the person enters at [`Self::verification_uri`].
+    pub user_code: String,
+    /// Where the person approves the sign-in.
+    pub verification_uri: String,
+    /// What the app polls with. Whoever holds it while the code is valid gets the token, so it is kept like one.
+    device_code: Zeroizing<String>,
+    interval: Duration,
+    expires_at: Instant,
+}
+
+/// Asks GitHub at `github` for a one-time code to sign in to the app with the client ID `client_id`.
+///
+/// It asks for no scopes: an app's permissions limit its tokens instead.
+///
+/// # Errors
+///
+/// Returns an error when GitHub can't be reached or refuses, saying what to change. No error contains a response's
+/// body.
+pub async fn request_code(github: &str, client_id: &str) -> Result<SignInCode, Error> {
+    let started = Instant::now();
+    let mut answer = post(github, "/login/device/code", &[("client_id", client_id)], true).await?;
+    if answer.error.is_some() {
+        return Err(refusal(reqwest::StatusCode::OK, &answer, true));
+    }
+    let (Some(device_code), Some(user_code), Some(verification_uri), Some(expires_in)) = (
+        answer.device_code.take(),
+        answer.user_code.take(),
+        answer.verification_uri.take(),
+        answer.expires_in,
+    ) else {
+        return Err(Error::Invalid(
+            "GitHub's answer to the request for a sign-in code lacked the code".into(),
+        ));
+    };
+    Ok(SignInCode {
+        user_code,
+        verification_uri,
+        device_code: Zeroizing::new(device_code),
+        interval: Duration::from_secs(answer.interval.unwrap_or(5)),
+        expires_at: started + Duration::from_secs(expires_in),
+    })
+}
+
+/// Waits for the person to approve `code`, polling GitHub at `github` as often as it allows, and returns the token
+/// the app's user gets. Dropping the future stops polling.
+///
+/// The answer's refresh token and expiry are dropped: GitHub reports the token's expiry when it is checked, and
+/// nothing refreshes tokens yet.
+///
+/// # Errors
+///
+/// Returns an error when the person denies the sign-in, the code expires, or GitHub can't be reached or refuses. No
+/// error contains a token or a response's body.
+pub async fn wait_for_token(github: &str, client_id: &str, code: &SignInCode) -> Result<Zeroizing<String>, Error> {
+    let mut interval = code.interval;
+    loop {
+        tokio::time::sleep(interval).await;
+        if Instant::now() >= code.expires_at {
+            return Err(expired());
+        }
+        let answer = post(
+            github,
+            "/login/oauth/access_token",
+            &[
+                ("client_id", client_id),
+                ("device_code", code.device_code.as_str()),
+                ("grant_type", DEVICE_GRANT),
+            ],
+            false,
+        )
+        .await?;
+        match (answer.error.as_deref(), &answer.access_token) {
+            (Some("authorization_pending"), _) => {}
+            (Some("slow_down"), _) => interval = slowed(interval, answer.interval),
+            (Some(_), _) => return Err(refusal(reqwest::StatusCode::OK, &answer, false)),
+            (None, Some(token)) => return Ok(Zeroizing::new(token.clone())),
+            (None, None) => {
+                return Err(Error::Invalid(
+                    "GitHub's answer to the approved sign-in lacked the token".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// How long to wait between polls after GitHub asked to slow down: the `interval` it said, or [`SLOW_DOWN`] longer.
+fn slowed(interval: Duration, said: Option<u64>) -> Duration {
+    said.map_or(interval + SLOW_DOWN, Duration::from_secs)
+}
+
+/// What GitHub answers on either call. It answers a refusal, and a sign-in not approved yet, with status 200 and an
+/// `error`, as OAuth does. Dropping it zeroes the codes and the token it holds.
+#[derive(Default, Deserialize)]
+struct Answer {
+    error: Option<String>,
+    error_description: Option<String>,
+    device_code: Option<String>,
+    user_code: Option<String>,
+    verification_uri: Option<String>,
+    expires_in: Option<u64>,
+    interval: Option<u64>,
+    access_token: Option<String>,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.device_code.zeroize();
+        self.access_token.zeroize();
+    }
+}
+
+/// Posts `form` to `path` on `github` and reads GitHub's answer, in JSON as asked for. An answer with an `error` is
+/// returned as it is when its status is a success, as GitHub answers a sign-in not approved yet so. A `code_request`
+/// is the call for a one-time code, which GitHub answers with 404 for an unknown client ID.
+async fn post(github: &str, path: &str, form: &[(&str, &str)], code_request: bool) -> Result<Answer, Error> {
+    let response = reqwest::Client::new()
+        .post(format!("{github}{path}"))
+        .timeout(REQUEST_TIMEOUT)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("agentctl/", env!("CARGO_PKG_VERSION")),
+        )
+        .body(form_body(form))
+        .send()
+        .await
+        .map_err(|error| Error::Invalid(format!("could not reach GitHub to sign in: {}", error.without_url())))?;
+    let status = response.status();
+    // A body that isn't the JSON asked for is not shown, as it is not ours to trust.
+    let answer = response.json::<Answer>().await.unwrap_or_default();
+    if status.is_success() {
+        return Ok(answer);
+    }
+    Err(refusal(status, &answer, code_request))
+}
+
+/// `form` encoded as a form's body, with the encoding URLs' queries use. The body goes to reqwest, which holds the
+/// bytes it sends however they are given, so they are not zeroed here either.
+fn form_body(form: &[(&str, &str)]) -> String {
+    reqwest::Url::parse_with_params("http://form", form)
+        .map(|url| url.query().unwrap_or_default().to_owned())
+        .unwrap_or_default()
+}
+
+/// What to say for GitHub's refusal, answered with `status` and `answer`. GitHub may refuse either call with what its
+/// docs list for polling, so both are read alike.
+fn refusal(status: reqwest::StatusCode, answer: &Answer, code_request: bool) -> Error {
+    let message = match answer.error.as_deref() {
+        Some("device_flow_disabled") => {
+            "the app has Device Flow turned off. Turn on \"Enable Device Flow\" in the app's settings on GitHub".into()
+        }
+        Some("incorrect_client_credentials") => UNKNOWN_CLIENT.into(),
+        None if code_request && status == reqwest::StatusCode::NOT_FOUND => UNKNOWN_CLIENT.into(),
+        Some("access_denied") => "the sign-in was denied on GitHub, so nothing was kept".into(),
+        Some("expired_token") => return expired(),
+        error => {
+            let mut message = format!("GitHub answered {status}");
+            if let Some(error) = error {
+                let _ = write!(message, ": {error}");
+                if let Some(description) = &answer.error_description {
+                    let _ = write!(message, " ({description})");
+                }
+            }
+            message
+        }
+    };
+    Error::Invalid(message)
+}
+
+const UNKNOWN_CLIENT: &str = "GitHub knows no app with that client ID. Check that it is the app's client ID, such as \
+                              Iv23li..., and not its numeric app ID";
+
+fn expired() -> Error {
+    Error::Invalid("the sign-in code expired before it was approved. Run the command again".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+    use crate::github::fake::{Answer as Canned, ok, serve, serve_in_order};
+
+    const CODE: Canned = ok(r#"{"device_code":"DEVICE","user_code":"ABCD-1234","verification_uri":
+        "https://github.com/login/device","expires_in":900,"interval":0}"#);
+
+    async fn code_and_wait(answers: Vec<Canned>) -> (Result<Zeroizing<String>, Error>, Vec<String>) {
+        let (github, requests) = serve_in_order(answers).await;
+        let result = match request_code(&github, "Iv23liFAKE").await {
+            Ok(code) => wait_for_token(&github, "Iv23liFAKE", &code).await,
+            Err(error) => Err(error),
+        };
+        let requests = requests.borrow().clone();
+        (result, requests)
+    }
+
+    fn message(result: Result<Zeroizing<String>, Error>) -> String {
+        match result {
+            Ok(_) => panic!("signed in"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn a_sign_in_waits_while_pending_slows_down_and_returns_the_approved_token() {
+        let (token, requests) = code_and_wait(vec![
+            CODE,
+            ok(r#"{"error":"authorization_pending"}"#),
+            ok(r#"{"error":"slow_down","interval":0}"#),
+            ok(r#"{"access_token":"ghu_FAKE","refresh_token":"ghr_FAKE","expires_in":28800}"#),
+        ])
+        .await;
+
+        assert_eq!(token.expect("token").as_str(), "ghu_FAKE");
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].starts_with("POST /login/device/code "), "{}", requests[0]);
+        assert!(
+            requests[0].ends_with("\r\n\r\nclient_id=Iv23liFAKE"),
+            "no scope: {}",
+            requests[0]
+        );
+        for request in &requests {
+            assert!(request.contains("accept: application/json\r\n"), "{request}");
+        }
+        assert!(
+            requests[3].starts_with("POST /login/oauth/access_token "),
+            "{}",
+            requests[3]
+        );
+        assert!(
+            requests[3].ends_with(
+                "client_id=Iv23liFAKE&device_code=DEVICE&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+            ),
+            "{}",
+            requests[3]
+        );
+    }
+
+    #[test]
+    fn slowing_down_takes_the_interval_github_says_or_waits_five_seconds_longer() {
+        assert_eq!(slowed(Duration::from_secs(5), Some(12)), Duration::from_secs(12));
+        assert_eq!(slowed(Duration::from_secs(5), None), Duration::from_secs(10));
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn each_refusal_says_what_to_change_without_the_answer_body() {
+        for (answers, expected) in [
+            (
+                vec![ok(r#"{"error":"device_flow_disabled"}"#)],
+                "Turn on \"Enable Device Flow\"",
+            ),
+            (
+                vec![Canned {
+                    status: "404 Not Found",
+                    headers: "",
+                    body: "<html>not found</html>",
+                }],
+                "not its numeric app ID",
+            ),
+            (
+                vec![ok(r#"{"error":"incorrect_client_credentials"}"#)],
+                "not its numeric app ID",
+            ),
+            (vec![CODE, ok(r#"{"error":"access_denied"}"#)], "denied"),
+            (vec![CODE, ok(r#"{"error":"expired_token"}"#)], "expired"),
+            (
+                vec![
+                    CODE,
+                    ok(r#"{"error":"unsupported_grant_type","error_description":"Bad grant"}"#),
+                ],
+                "GitHub answered 200 OK: unsupported_grant_type (Bad grant)",
+            ),
+            (
+                vec![Canned {
+                    status: "500 Internal Server Error",
+                    headers: "",
+                    body: "<html>secret page</html>",
+                }],
+                "GitHub answered 500 Internal Server Error",
+            ),
+        ] {
+            let message = message(code_and_wait(answers).await.0);
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("html"), "{message}");
+        }
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn a_code_that_expires_while_waiting_stops_the_wait() {
+        let (github, requests) = serve(CODE).await;
+        let mut code = request_code(&github, "Iv23liFAKE").await.expect("code");
+        code.expires_at = Instant::now();
+
+        let message = message(wait_for_token(&github, "Iv23liFAKE", &code).await);
+        assert!(message.contains("expired"), "{message}");
+        assert_eq!(requests.borrow().len(), 1, "no poll after expiry");
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn an_unreachable_github_is_a_transport_error() {
+        let message = request_code("http://127.0.0.1:1", "Iv23liFAKE")
+            .await
+            .err()
+            .expect("unreachable")
+            .to_string();
+        assert!(message.starts_with("could not reach GitHub to sign in"), "{message}");
+    }
+}
