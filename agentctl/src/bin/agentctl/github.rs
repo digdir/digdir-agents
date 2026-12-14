@@ -196,7 +196,11 @@ async fn sign_in(client: &Client, name: &str, app: Option<&str>, user: Option<&s
     };
     match signed_in {
         Ok(agent::sign_in::Kept::Account(accounts::Login::Github(login))) => {
-            eprint!("{}", login.summary(OffsetDateTime::now_utc()));
+            // A sign-in to an app showed the token's details before asking to keep it. Others, and one given a
+            // `user`, which asks nothing, have not shown them yet.
+            if app.is_none() || user.is_some() {
+                eprint!("{}", login.summary(OffsetDateTime::now_utc()));
+            }
             println!("{}", stored_line(&login));
             println!("{}", manifest_line(&login.account.name));
             Ok(())
