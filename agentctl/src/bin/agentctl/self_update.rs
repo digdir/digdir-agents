@@ -59,6 +59,8 @@ impl Completion {
         if let Some(previous) = &self.previous_release {
             command.arg("--previous-release").arg(previous);
         }
+        // The target updater starts agentd.
+        agent::local::process::keep_output_from_daemons();
         let status = command.status()?;
         if !status.success() {
             return Err(Error::Daemon(format!("target updater exited with {status}")));

@@ -51,18 +51,32 @@ pub(crate) fn runnable(candidate: &std::path::Path) -> bool {
     candidate.is_file()
 }
 
-/// Configures a child daemon to run independently of the invoking terminal.
+/// Keeps a daemon that this process, or a child of it, starts from holding this process's output open.
 ///
-/// On Windows a child gets every handle of this process that may be inherited, not only the ones it is given. This
-/// process's own standard handles may be, as when its output is read through a pipe, so a daemon that outlives it
-/// would hold that pipe open and keep whoever reads it waiting, such as a script that runs the installer. So this
-/// process stops letting its standard handles be inherited. A child that is meant to share one still gets it, since
-/// the standard library hands each child a copy of its own.
+/// On Windows a child gets every handle of its parent that may be inherited, not only the ones it is given, and can
+/// pass them on. This process's own standard handles may be, as when its output is read through a pipe, so a daemon
+/// that outlives it would hold that pipe open and keep whoever reads it waiting, such as a script that runs the
+/// installer. So this process stops letting its standard handles be inherited. A child that is meant to share one still
+/// gets it, since the standard library hands each child a copy of its own.
+///
+/// A process calls it before it starts a child that may start a daemon. That child can only do the same for the copies
+/// it knows of.
+#[cfg(windows)]
+pub fn keep_output_from_daemons() {
+    windows::stop_inheriting_standard_handles();
+}
+
+/// Keeps a daemon that this process, or a child of it, starts from holding this process's output open. Only Windows
+/// hands a child more than the output it is given.
+#[cfg(unix)]
+pub const fn keep_output_from_daemons() {}
+
+/// Configures a child daemon to run independently of the invoking terminal, and of whoever reads its output.
 #[cfg(windows)]
 pub fn configure_detached(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt as _;
 
-    windows::stop_inheriting_standard_handles();
+    keep_output_from_daemons();
     command.creation_flags(windows::CREATE_NEW_PROCESS_GROUP | windows::CREATE_NO_WINDOW);
 }
 
@@ -121,14 +135,34 @@ mod windows_tests {
 
     use tokio::io::AsyncBufReadExt as _;
 
-    /// Set when this test runs as the program whose output is read.
-    const STARTER: &str = "AGENT_TEST_DETACHED_STARTER";
+    /// Set when this test runs as another program: [`STARTER`] or [`UPDATER`].
+    const ROLE: &str = "AGENT_TEST_DETACHED_ROLE";
+    /// Starts the daemon.
+    const STARTER: &str = "starter";
+    /// Runs the starter with its own output, as `agentctl self update` runs the target release's agentctl.
+    const UPDATER: &str = "updater";
+    /// Runs only the test below.
+    const THIS_TEST: [&str; 3] = [
+        "--exact",
+        "local::process::windows_tests::a_detached_program_does_not_keep_its_starters_output_open",
+        "--nocapture",
+    ];
     const STARTED: &str = "started ";
     const SHARED: &str = "shared-output";
 
     #[tokio::test]
     async fn a_detached_program_does_not_keep_its_starters_output_open() {
-        if std::env::var_os(STARTER).is_some() {
+        let role = std::env::var(ROLE).ok();
+        if role.as_deref() == Some(UPDATER) {
+            super::keep_output_from_daemons();
+            let starter = Command::new(std::env::current_exe().expect("this test"))
+                .args(THIS_TEST)
+                .env(ROLE, STARTER)
+                .status();
+            assert!(starter.expect("run the starter").success());
+            return;
+        }
+        if role.is_some() {
             let mut daemon = Command::new("ping");
             daemon
                 .args(["-n", "60", "127.0.0.1"])
@@ -143,13 +177,16 @@ mod windows_tests {
             assert!(echo.expect("run echo").success());
             return;
         }
+        for role in [STARTER, UPDATER] {
+            output_ends_before_the_daemon(role).await;
+        }
+    }
+
+    /// Reads the output of this test run as `role`, and checks that it ends while the daemon still runs.
+    async fn output_ends_before_the_daemon(role: &str) {
         let mut starter = tokio::process::Command::new(std::env::current_exe().expect("this test"))
-            .args([
-                "--exact",
-                "local::process::windows_tests::a_detached_program_does_not_keep_its_starters_output_open",
-                "--nocapture",
-            ])
-            .env(STARTER, "1")
+            .args(THIS_TEST)
+            .env(ROLE, role)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -172,12 +209,12 @@ mod windows_tests {
             let _ = Command::new("taskkill").args(["/F", "/PID", daemon]).output();
         }
         let _ = starter.wait().await;
-        assert!(daemon.is_some(), "the starter started no daemon: {read:?}");
+        assert!(daemon.is_some(), "the {role} started no daemon: {read:?}");
         assert!(
             read.iter().any(|line| line.trim() == SHARED),
-            "a program that shares the output wrote nothing: {read:?}"
+            "a program that shares the {role}'s output wrote nothing: {read:?}"
         );
-        assert!(ended, "the daemon kept the starter's output open");
+        assert!(ended, "the daemon kept the {role}'s output open");
     }
 }
 
