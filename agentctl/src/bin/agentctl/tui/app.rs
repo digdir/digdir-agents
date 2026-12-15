@@ -4940,6 +4940,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_agent_in_a_phase_this_build_does_not_know_is_shown_as_unknown() {
+        let mut agent = ready_agent("newer");
+        agent.status.phase = Some(AgentPhase::Unknown);
+
+        let state = agent_state(&agent);
+
+        assert_eq!((state.label, state.tone), ("Unknown", Tone::Gray));
+    }
+
+    #[test]
     fn agent_state_comes_from_typed_status_and_the_pass_in_progress() {
         let mut terminating = ready_agent("done");
         terminating.metadata.deletion_timestamp = Some(time::OffsetDateTime::now_utc());

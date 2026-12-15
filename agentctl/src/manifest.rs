@@ -188,14 +188,20 @@ impl Agent {
             && !(self.status.observed_generation == self.metadata.generation && self.status.is_stopped())
     }
 
-    /// Works out the agent's [`AgentPhase`]: deletion first, then a stop, restart or start under way, then the class
-    /// of the last failure, the pass in progress and readiness.
+    /// The agent's [`AgentPhase`]: the one agentd reports, which can be one this build does not know, or else the one
+    /// worked out from the rest of the agent.
+    #[must_use]
+    pub fn phase(&self) -> AgentPhase {
+        self.status.phase.unwrap_or_else(|| self.work_out_phase())
+    }
+
+    /// Works out the agent's [`AgentPhase`], whatever `status.phase` says: deletion first, then a stop, restart or start
+    /// under way, then the class of the last failure, the pass in progress and readiness.
     ///
     /// A failure counts only while its generation is current, so an agent stays `Retrying` through each retry, and a
     /// pass for a newer generation shows as `Provisioning` the change. A failed stop or restart reads as `Retrying`,
     /// like any other failed pass.
-    #[must_use]
-    pub fn phase(&self) -> AgentPhase {
+    pub(crate) fn work_out_phase(&self) -> AgentPhase {
         if self.metadata.deletion_timestamp.is_some() {
             return AgentPhase::Terminating;
         }

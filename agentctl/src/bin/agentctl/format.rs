@@ -828,12 +828,16 @@ mod tests {
         }];
         let mut terminating = agent.clone();
         terminating.metadata.deletion_timestamp = Some(time::OffsetDateTime::now_utc());
+        // A newer agentd knows better than this build's reading of the conditions.
+        let mut unknown = agent.clone();
+        unknown.status.phase = Some(agent::AgentPhase::Unknown);
 
-        let lines = agents_table(&[agent, terminating], false);
+        let lines = agents_table(&[agent, terminating, unknown], false);
         let columns = |line: &String| line.split_whitespace().take(3).map(str::to_owned).collect::<Vec<_>>();
 
         assert_eq!(columns(&lines[1]), ["minimal", "True", "Ready"], "{lines:#?}");
         assert_eq!(columns(&lines[2]), ["minimal", "False", "Terminating"], "{lines:#?}");
+        assert_eq!(columns(&lines[3]), ["minimal", "False", "Unknown"], "{lines:#?}");
     }
 
     #[test]
