@@ -4902,6 +4902,26 @@ pub(crate) mod tests {
         );
     }
 
+    /// `Ready` gives the wait as its reason until the pass that follows it ends.
+    #[test]
+    fn an_agent_whose_volumes_arrived_shows_the_pass_that_follows() {
+        let mut agent = provisioning_agent("analyst", None);
+        for condition in &mut agent.status.conditions {
+            condition.reason = Condition::REASON_WAITING_FOR_VOLUMES.into();
+        }
+        assert!(agent.status.ready_condition().is_some());
+
+        let state = agent_state(&agent);
+
+        assert_eq!(
+            (state.label, state.detail.as_str()),
+            (
+                "Provisioning",
+                "Resolve sandbox image · Pull OCI image: 1.0 KiB / 2.0 KiB"
+            )
+        );
+    }
+
     #[test]
     fn a_ready_agent_without_its_account_or_checkout_says_what_it_lacks() {
         let mut lacking = ready_agent("lacking");

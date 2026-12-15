@@ -231,16 +231,18 @@ impl Agent {
         if self.status.unresponsive().is_some() {
             return AgentPhase::Unresponsive;
         }
-        if failure.is_none() && ready.is_some_and(|ready| ready.reason == Condition::REASON_WAITING_FOR_VOLUMES) {
-            return AgentPhase::Waiting;
-        }
         let provisioning = self.status.progress.as_ref().is_some_and(|provisioning| {
             *provisioning.progress.status() == ::sandbox::progress::OperationStatus::Running
         });
         match (failure, provisioning) {
             (Some(crate::FailureKind::Invalid), _) => AgentPhase::Failed,
             (Some(crate::FailureKind::Transient), _) => AgentPhase::Retrying,
+            // A pass starts only once the wait for volumes is over, though `Ready` gives it as its reason until the pass
+            // ends.
             (None, true) => AgentPhase::Provisioning,
+            (None, false) if ready.is_some_and(|ready| ready.reason == Condition::REASON_WAITING_FOR_VOLUMES) => {
+                AgentPhase::Waiting
+            }
             (None, false) => match ready.map(|ready| ready.status) {
                 None => AgentPhase::Pending,
                 Some(ConditionStatus::True) => AgentPhase::Ready,

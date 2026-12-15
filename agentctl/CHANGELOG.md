@@ -33,6 +33,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 ### Fixed
 
+- An agent that waited for a volume shows `Provisioning` and its progress in `agentctl tui` once the volume is there, instead of `Waiting` until the agent is ready. ([#409](https://github.com/digdir/digdir-agents/pull/409))
 - On Windows, the mouse, keys with modifiers such as `Ctrl+←`, function keys, Insert and the keypad reach the program in a terminal you open in an agent, such as with `agentctl attach` or `agentctl exec -it`. The mouse wheel scrolls tmux back, and programs like htop and Midnight Commander take clicks. ([#634](https://github.com/digdir/digdir-agents/issues/634))
 - `agentctl prompt`, and `p` in `agentctl tui`, wait for a session that is still resuming and then deliver the prompt, instead of failing with `its harness is resuming`. ([#518](https://github.com/digdir/digdir-agents/issues/518))
 - `agentctl exec` passes standard input to the command when it is a pipe or a file, so `echo hello | agentctl exec agent/NAME -- cat` prints `hello`. With `-i`, it also passes a terminal's. When `agentctl exec` runs with a standard input that stays open without ending, such as a pipe a script inherited, a command that reads it now waits where it got end-of-file before. Add `</dev/null` when there is nothing to pass. ([#487](https://github.com/digdir/digdir-agents/issues/487))
