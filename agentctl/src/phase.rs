@@ -1,59 +1,9 @@
-//! How a client reads an agent's state from its typed status, so every client names it the same way.
+//! What a client shows beside an agent's [`AgentPhase`], so every client explains it the same way.
 
 use sandbox::progress::{OperationStatus, Progress};
 use time::OffsetDateTime;
 
-use crate::{Agent, Condition, ConditionStatus, FailureKind};
-
-/// The state of an agent as a person reads it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Phase {
-    /// The agent is being deleted.
-    Terminating,
-    /// The agent is stopped and its sandbox is down.
-    Stopped,
-    /// The agent was asked to stop and its sandbox is stopping.
-    Stopping,
-    /// The agent's sandbox is stopping so that it can start again.
-    Restarting,
-    /// The agent was asked to run and its sandbox is starting.
-    Starting,
-    /// The guest stopped answering.
-    Unresponsive,
-    /// Nothing is provisioned until the volumes the agent mounts have a copy.
-    Waiting,
-    /// The last pass failed in a way that retrying does not fix.
-    Failed,
-    /// The last pass failed and is retried.
-    Retrying,
-    /// A pass is provisioning the agent.
-    Provisioning,
-    /// No pass has run yet.
-    Pending,
-    /// The agent is ready for sessions.
-    Ready,
-}
-
-impl Phase {
-    /// The phase as a word.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Terminating => "Terminating",
-            Self::Stopped => "Stopped",
-            Self::Stopping => "Stopping",
-            Self::Restarting => "Restarting",
-            Self::Starting => "Starting",
-            Self::Unresponsive => "Unresponsive",
-            Self::Waiting => "Waiting",
-            Self::Failed => "Failed",
-            Self::Retrying => "Retrying",
-            Self::Provisioning => "Provisioning",
-            Self::Pending => "Pending",
-            Self::Ready => "Ready",
-        }
-    }
-}
+use crate::{Agent, AgentPhase, Condition};
 
 /// What a client shows beside the phase.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,110 +21,74 @@ pub enum Detail<'a> {
 /// An agent's phase, what to show beside it and since when.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Reading<'a> {
-    /// The phase.
-    pub phase: Phase,
+    /// The phase, as [`Agent::phase`] gives it.
+    pub phase: AgentPhase,
     /// What to show beside it.
     pub detail: Detail<'a>,
-    /// The detail says why the agent failed, and its cause is at its end.
+    /// The detail explains why the agent is not ready, and its cause is at its end.
     pub failure: bool,
     /// When the agent entered the phase, when known.
     pub since: Option<OffsetDateTime>,
 }
 
-/// Reads an agent's phase from its typed status: deletion first, then the class of the last failure, the pass in
-/// progress and readiness.
+/// Reads an agent's phase with the detail beside it and when the agent entered it.
 ///
-/// A failure holds while its generation is current, so an agent that is retrying stays Retrying through each retry,
-/// and its time in the phase is how long `Ready` has been in its current state. A pass for a newer generation is
-/// provisioning the change, and its time in the phase is the pass's own.
+/// The time in the phase is how long `Ready` has been in its current state, except while a pass provisions a change,
+/// when it is the pass's own.
 #[must_use]
 pub fn read(agent: &Agent) -> Reading<'_> {
-    let reading = |phase, detail, since| Reading {
+    let phase = agent.phase();
+    let reading = |detail, since| Reading {
         phase,
         detail,
         failure: false,
         since,
     };
-    let failed = |phase, detail, since| Reading {
+    let failed = |detail, since| Reading {
         failure: true,
-        ..reading(phase, detail, since)
+        ..reading(detail, since)
     };
-    if let Some(deleted) = agent.metadata.deletion_timestamp {
-        return reading(Phase::Terminating, Detail::None, Some(deleted));
-    }
     let ready = agent.status.ready_condition();
     let entered = ready.and_then(|ready| ready.last_transition_time);
     let message = || Detail::Message(ready.map_or_else(String::new, |ready| ready.detail().trim_end().to_owned()));
-    let failure = agent
-        .status
-        .failure
-        .filter(|_| agent.status.observed_generation == agent.metadata.generation);
-    let changing = if agent.spec.is_stopped() {
-        if !stop_pending(agent) {
-            return reading(Phase::Stopped, Detail::None, entered);
+    let pass = provisioning(agent);
+    let progress = || pass.map_or(Detail::None, Detail::Progress);
+    match phase {
+        AgentPhase::Terminating => reading(Detail::None, agent.metadata.deletion_timestamp),
+        AgentPhase::Stopped => reading(Detail::None, entered),
+        // Starting a stopped sandbox shows the pass; a sandbox that is up but not ready yet says why.
+        AgentPhase::Starting if ready.is_some_and(|ready| !starting(ready)) => failed(message(), entered),
+        // A retry under way shows its pass, and between retries the last failure says why.
+        AgentPhase::Retrying if pass.is_none() => failed(message(), entered),
+        AgentPhase::Starting | AgentPhase::Stopping | AgentPhase::Restarting | AgentPhase::Retrying => {
+            reading(progress(), entered)
         }
-        // A failed stop reads as Retrying below, like any other failed pass.
-        failure.is_none().then_some(Phase::Stopping)
-    } else if agent.restart_pending() {
-        // Until its sandbox has stopped; a failed stop reads as Retrying below.
-        failure.is_none().then_some(Phase::Restarting)
-    } else {
-        // A running agent recorded stopped, as a start or a restart leaves it, starts next.
-        ready
-            .is_some_and(|ready| {
-                [Condition::REASON_STARTING, Condition::REASON_STOPPED].contains(&ready.reason.as_str())
-            })
-            .then_some(Phase::Starting)
-    };
-    if let Some(phase) = changing {
-        let detail = provisioning(agent).map_or(Detail::None, Detail::Progress);
-        return reading(phase, detail, entered);
-    }
-    // Retried like any transient failure, but nothing reaches the guest until it responds again.
-    if agent.status.unresponsive().is_some() {
-        return failed(Phase::Unresponsive, message(), entered);
-    }
-    // Nothing is provisioned until the volumes it mounts have a copy, so it says which and why.
-    if failure.is_none() && ready.is_some_and(|ready| ready.reason == Condition::REASON_WAITING_FOR_VOLUMES) {
-        return reading(Phase::Waiting, message(), entered);
-    }
-    match (failure, provisioning(agent)) {
-        (Some(FailureKind::Invalid), _) => failed(Phase::Failed, message(), entered),
-        (Some(FailureKind::Transient), Some(progress)) => reading(Phase::Retrying, Detail::Progress(progress), entered),
-        (Some(FailureKind::Transient), None) => failed(Phase::Retrying, message(), entered),
-        (None, Some(progress)) => reading(
-            Phase::Provisioning,
-            Detail::Progress(progress),
-            Some(pass_started(progress)),
-        ),
-        (None, None) => match ready.map(|ready| ready.status) {
-            None => reading(Phase::Pending, Detail::None, None),
-            Some(ConditionStatus::True) => {
-                let shortfalls = Condition::shortfalls(&agent.status.conditions)
-                    .map(|condition| condition.message.as_str())
-                    .collect::<Vec<_>>();
-                let detail = if shortfalls.is_empty() {
-                    Detail::None
-                } else {
-                    Detail::Shortfalls(shortfalls)
-                };
-                reading(Phase::Ready, detail, entered)
-            }
-            Some(_) => failed(Phase::Starting, message(), entered),
-        },
+        AgentPhase::Unresponsive | AgentPhase::Failed => failed(message(), entered),
+        // Nothing is provisioned until the volumes it mounts have a copy, so it says which and why.
+        AgentPhase::Waiting => reading(message(), entered),
+        AgentPhase::Provisioning => reading(progress(), pass.map(pass_started).or(entered)),
+        AgentPhase::Pending | AgentPhase::Unknown => reading(Detail::None, None),
+        AgentPhase::Ready => {
+            let shortfalls = Condition::shortfalls(&agent.status.conditions)
+                .map(|condition| condition.message.as_str())
+                .collect::<Vec<_>>();
+            let detail = if shortfalls.is_empty() {
+                Detail::None
+            } else {
+                Detail::Shortfalls(shortfalls)
+            };
+            reading(detail, entered)
+        }
     }
 }
 
-/// Whether the agent was asked to stop and no pass for that generation has recorded it stopped yet.
-#[must_use]
-pub fn stop_pending(agent: &Agent) -> bool {
-    agent.spec.is_stopped()
-        && !(agent.status.observed_generation == agent.metadata.generation && agent.status.is_stopped())
+/// Whether a `Ready` condition records a start under way, or a stop that a start comes after.
+fn starting(ready: &Condition) -> bool {
+    [Condition::REASON_STARTING, Condition::REASON_STOPPED].contains(&ready.reason.as_str())
 }
 
 /// The agent's pass while it is running.
-#[must_use]
-pub fn provisioning(agent: &Agent) -> Option<&Progress> {
+fn provisioning(agent: &Agent) -> Option<&Progress> {
     let progress = &agent.status.progress.as_ref()?.progress;
     (*progress.status() == OperationStatus::Running).then_some(progress)
 }

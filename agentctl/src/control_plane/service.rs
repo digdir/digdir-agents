@@ -305,7 +305,8 @@ impl ControlPlane {
                 Err(error) => return Err(error),
                 Ok(record) => {
                     self.notifier.notify(record.id);
-                    return Ok(projected(record));
+                    let progress = self.provisioning.summary(record.id);
+                    return Ok(projected(record, progress));
                 }
             }
         }
@@ -763,8 +764,7 @@ impl ControlPlane {
     /// provisioning progress, provenance and volume revisions into status.
     pub(super) fn resource(&self, record: AgentRecord) -> Agent {
         let progress = self.provisioning.summary(record.id);
-        let mut agent = projected(record);
-        agent.status.progress = progress;
+        let mut agent = projected(record, progress);
         agent
             .status
             .conditions
@@ -773,10 +773,12 @@ impl ControlPlane {
     }
 }
 
-/// The agent a stored record holds, with its origin, provenance and the revisions of the volumes it
-/// mounts projected into status.
-pub(super) fn projected(record: AgentRecord) -> Agent {
+/// The agent a stored record holds, with the `progress` of its pass, its phase, origin, provenance and
+/// the revisions of the volumes it mounts projected into status.
+pub(super) fn projected(record: AgentRecord, progress: Option<crate::progress::Provisioning>) -> Agent {
     let mut agent = record.agent;
+    agent.status.progress = progress;
+    agent.metadata.agent_id = Some(record.id);
     agent.status.volumes = agent
         .spec
         .sandbox
@@ -799,6 +801,7 @@ pub(super) fn projected(record: AgentRecord) -> Agent {
     agent.status.origin = Some(record.origin);
     agent.status.lifetime = (record.lifetime != crate::Lifetime::UntilDeleted).then_some(record.lifetime);
     agent.status.bindings = record.bindings;
+    agent.status.phase = Some(agent.work_out_phase());
     agent
 }
 

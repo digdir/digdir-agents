@@ -5,10 +5,10 @@
 //! generated from these by `cargo test`.
 
 use agent::{
-    Agent, Condition, ConditionStatus,
+    Agent, AgentPhase, Condition, ConditionStatus,
     gui::{Forward, Snapshot},
     launch::Editor,
-    phase::{Detail, Phase},
+    phase::Detail,
     sessions::{Session, State as SessionState},
 };
 use sandbox::progress::Progress;
@@ -78,6 +78,8 @@ pub(crate) enum PhaseView {
     Provisioning,
     Pending,
     Ready,
+    /// One a newer agentd reports, which this build does not know.
+    Unknown,
 }
 
 /// How a state is coloured, by the design system's colour names.
@@ -325,20 +327,21 @@ impl AgentView {
 }
 
 /// The library's phase in the page's words and colours.
-const fn phase(phase: Phase, detail: &Detail<'_>) -> (PhaseView, &'static str, Tone) {
+const fn phase(phase: AgentPhase, detail: &Detail<'_>) -> (PhaseView, &'static str, Tone) {
     match phase {
-        Phase::Terminating => (PhaseView::Terminating, "Deleting", Tone::Warning),
-        Phase::Stopped => (PhaseView::Stopped, "Stopped", Tone::Neutral),
-        Phase::Stopping => (PhaseView::Stopping, "Stopping", Tone::Neutral),
-        Phase::Restarting => (PhaseView::Restarting, "Restarting", Tone::Info),
-        Phase::Starting => (PhaseView::Starting, "Starting", Tone::Info),
-        Phase::Unresponsive => (PhaseView::Unresponsive, "Not responding", Tone::Danger),
-        Phase::Waiting => (PhaseView::Waiting, "Waiting", Tone::Warning),
-        Phase::Failed => (PhaseView::Failed, "Needs attention", Tone::Danger),
-        Phase::Retrying => (PhaseView::Retrying, "Retrying", Tone::Warning),
-        Phase::Provisioning => (PhaseView::Provisioning, "Setting up", Tone::Info),
-        Phase::Pending => (PhaseView::Pending, "Pending", Tone::Neutral),
-        Phase::Ready => match detail {
+        AgentPhase::Terminating => (PhaseView::Terminating, "Deleting", Tone::Warning),
+        AgentPhase::Stopped => (PhaseView::Stopped, "Stopped", Tone::Neutral),
+        AgentPhase::Stopping => (PhaseView::Stopping, "Stopping", Tone::Neutral),
+        AgentPhase::Restarting => (PhaseView::Restarting, "Restarting", Tone::Info),
+        AgentPhase::Starting => (PhaseView::Starting, "Starting", Tone::Info),
+        AgentPhase::Unresponsive => (PhaseView::Unresponsive, "Not responding", Tone::Danger),
+        AgentPhase::Waiting => (PhaseView::Waiting, "Waiting", Tone::Warning),
+        AgentPhase::Failed => (PhaseView::Failed, "Needs attention", Tone::Danger),
+        AgentPhase::Retrying => (PhaseView::Retrying, "Retrying", Tone::Warning),
+        AgentPhase::Provisioning => (PhaseView::Provisioning, "Setting up", Tone::Info),
+        AgentPhase::Pending => (PhaseView::Pending, "Pending", Tone::Neutral),
+        AgentPhase::Unknown => (PhaseView::Unknown, "Unknown", Tone::Neutral),
+        AgentPhase::Ready => match detail {
             Detail::Shortfalls(_) => (PhaseView::Ready, "Ready", Tone::Warning),
             _ => (PhaseView::Ready, "Ready", Tone::Success),
         },

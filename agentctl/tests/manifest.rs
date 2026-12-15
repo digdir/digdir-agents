@@ -376,6 +376,44 @@ fn status_tolerates_unknown_fields_inside_provenance_and_conditions() {
 }
 
 #[test]
+fn status_reads_a_phase_it_does_not_know_as_unknown() {
+    let status: agent::Status = serde_json::from_value(serde_json::json!({
+        "observedGeneration": 1,
+        "phase": "Hibernating"
+    }))
+    .expect("a newer phase should decode");
+    assert_eq!(status.phase, Some(agent::AgentPhase::Unknown));
+}
+
+#[test]
+fn a_phase_is_written_in_json_as_it_is_shown() {
+    use agent::AgentPhase::{
+        Failed, Pending, Provisioning, Ready, Restarting, Retrying, Starting, Stopped, Stopping, Terminating, Unknown,
+        Unresponsive, Waiting,
+    };
+    for phase in [
+        Pending,
+        Provisioning,
+        Waiting,
+        Starting,
+        Ready,
+        Retrying,
+        Unresponsive,
+        Failed,
+        Stopping,
+        Restarting,
+        Stopped,
+        Terminating,
+        Unknown,
+    ] {
+        assert_eq!(
+            serde_json::to_value(phase).expect("serialize the phase"),
+            phase.as_str()
+        );
+    }
+}
+
+#[test]
 fn rejects_skills_without_a_directory_name_or_with_duplicate_names() {
     let mut agent = support::agent("worker");
     agent.spec.skills = vec![agent::SkillSpec {

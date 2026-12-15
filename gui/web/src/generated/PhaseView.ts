@@ -3,4 +3,4 @@
 /**
  * The agent's phase, for the page to decide what applies.
  */
-export type PhaseView = "terminating" | "stopped" | "stopping" | "restarting" | "starting" | "unresponsive" | "waiting" | "failed" | "retrying" | "provisioning" | "pending" | "ready";
+export type PhaseView = "terminating" | "stopped" | "stopping" | "restarting" | "starting" | "unresponsive" | "waiting" | "failed" | "retrying" | "provisioning" | "pending" | "ready" | "unknown";

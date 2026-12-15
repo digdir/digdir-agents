@@ -5,9 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use agent::phase::{Detail as PhaseDetail, Phase};
+use agent::phase::Detail as PhaseDetail;
 use agent::{
-    Agent, Effort, Harness, HarnessSpec, Model, ModelSelection, RunState,
+    Agent, AgentPhase, Effort, Harness, HarnessSpec, Model, ModelSelection, RunState,
     sessions::{Session, SessionName, State, Turn},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2078,7 +2078,7 @@ impl App {
                 self.modal = Some(Modal::ConfirmDelete { agent: name, sessions });
             }
             // Starting before the stop is recorded would cancel it, so wait for it.
-            KeyCode::Char('x') if agent::phase::stop_pending(agent) => {}
+            KeyCode::Char('x') if agent.stop_pending() => {}
             KeyCode::Char('x') if agent.spec.is_stopped() => {
                 return Action::SetRunState {
                     agent: name,
@@ -2951,7 +2951,7 @@ impl App {
         }
         match self.selected_row() {
             Some(Row::Agent(group)) => match self.group_agent(group) {
-                Some(agent) if agent::phase::stop_pending(agent) => &STOPPING_AGENT_HINTS,
+                Some(agent) if agent.stop_pending() => &STOPPING_AGENT_HINTS,
                 Some(agent) if agent.spec.is_stopped() => &STOPPED_AGENT_HINTS,
                 _ => &AGENT_HINTS,
             },
@@ -2992,11 +2992,15 @@ struct AgentState {
 fn agent_state(agent: &Agent) -> AgentState {
     let reading = agent::phase::read(agent);
     let tone = match (reading.phase, &reading.detail) {
-        (Phase::Terminating | Phase::Unresponsive | Phase::Failed, _) => Tone::Red,
-        (Phase::Stopped | Phase::Pending, _) => Tone::Gray,
-        (Phase::Waiting | Phase::Retrying, _) | (Phase::Ready, PhaseDetail::Shortfalls(_)) => Tone::Yellow,
-        (Phase::Ready, _) => Tone::Green,
-        (Phase::Stopping | Phase::Restarting | Phase::Starting | Phase::Provisioning, _) => Tone::Cyan,
+        (AgentPhase::Terminating | AgentPhase::Unresponsive | AgentPhase::Failed, _) => Tone::Red,
+        (AgentPhase::Stopped | AgentPhase::Pending | AgentPhase::Unknown, _) => Tone::Gray,
+        (AgentPhase::Waiting | AgentPhase::Retrying, _) | (AgentPhase::Ready, PhaseDetail::Shortfalls(_)) => {
+            Tone::Yellow
+        }
+        (AgentPhase::Ready, _) => Tone::Green,
+        (AgentPhase::Stopping | AgentPhase::Restarting | AgentPhase::Starting | AgentPhase::Provisioning, _) => {
+            Tone::Cyan
+        }
     };
     let detail = match reading.detail {
         PhaseDetail::None => String::new(),
@@ -3006,7 +3010,7 @@ fn agent_state(agent: &Agent) -> AgentState {
     };
     AgentState {
         tone,
-        label: reading.phase.label(),
+        label: reading.phase.as_str(),
         detail,
         failure: reading.failure,
         since: reading.since,
@@ -3121,6 +3125,7 @@ pub(crate) mod tests {
             kind: agent::volumes::KIND.into(),
             metadata: agent::Metadata {
                 name: name.into(),
+                agent_id: None,
                 generation: 1,
                 deletion_timestamp: None,
                 restart_timestamp: None,
@@ -4855,6 +4860,30 @@ pub(crate) mod tests {
         );
     }
 
+    /// The wait stays recorded until the pass that follows it ends, and so does the failed copy that a volume applied
+    /// again recovers from.
+    #[test]
+    fn an_agent_whose_volumes_arrived_shows_the_pass_that_follows() {
+        for failure in [None, Some(FailureKind::Invalid)] {
+            let mut agent = provisioning_agent("analyst", failure);
+            for condition in &mut agent.status.conditions {
+                condition.reason = Condition::REASON_WAITING_FOR_VOLUMES.into();
+            }
+            assert!(agent.status.ready_condition().is_some());
+
+            let state = agent_state(&agent);
+
+            assert_eq!(
+                (state.label, state.detail.as_str()),
+                (
+                    "Provisioning",
+                    "Resolve sandbox image · Pull OCI image: 1.0 KiB / 2.0 KiB"
+                ),
+                "after {failure:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_ready_agent_without_its_account_or_checkout_says_what_it_lacks() {
         let mut lacking = ready_agent("lacking");
@@ -4890,6 +4919,16 @@ pub(crate) mod tests {
                 "run `agentctl github login default` · could not clone"
             )
         );
+    }
+
+    #[test]
+    fn an_agent_in_a_phase_this_build_does_not_know_is_shown_as_unknown() {
+        let mut agent = ready_agent("newer");
+        agent.status.phase = Some(AgentPhase::Unknown);
+
+        let state = agent_state(&agent);
+
+        assert_eq!((state.label, state.tone), ("Unknown", Tone::Gray));
     }
 
     #[test]
