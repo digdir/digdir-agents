@@ -89,6 +89,7 @@ impl VolumeService {
             manifest_path: request.manifest_path,
             env_file: None,
         };
+        desired.metadata.uid = None;
         desired.metadata.generation = 1;
         desired.metadata.deletion_timestamp = None;
         desired.metadata.restart_timestamp = None;

@@ -332,6 +332,21 @@ async fn applying_a_source_that_matches_the_latest_revision_again_clears_a_faile
 
 /// Two folders can declare a volume with the same name, such as `docs` in two repositories. The
 /// second is refused rather than pointing the first one's agents at its source.
+/// Volumes share their metadata type with agents, whose uid only agentd sets.
+#[tokio::test(flavor = "local")]
+async fn a_volume_does_not_keep_a_uid_from_its_manifest() {
+    let fixture = volume_fixture();
+    let temporary = TempDirectory::new("volume-uid");
+    std::fs::create_dir_all(temporary.path().join("docs")).expect("source");
+    let mut request = volume_request("docs", temporary.path().join("docs"));
+    request.volume.metadata.uid = Some("38f41de4-6ff7-4679-ae46-678bc61e4dcb".parse().expect("Agent ID"));
+
+    let applied = fixture.service.apply(request).await.expect("apply");
+
+    assert_eq!(applied.metadata.uid, None);
+    assert_eq!(fixture.service.get("docs").await.expect("get").metadata.uid, None);
+}
+
 #[tokio::test(flavor = "local")]
 async fn a_volume_named_like_one_applied_from_another_folder_is_refused() {
     let fixture = volume_fixture();

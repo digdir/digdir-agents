@@ -189,7 +189,7 @@ pub struct Metadata {
     /// Stable resource name.
     pub name: String,
     /// The identity of this agent, which `agentd` sets when it creates the agent. A deleted agent's name can be used
-    /// again, and a different uid tells a client that holds on to an agent that this is a new one.
+    /// again, and a different uid tells a client that holds on to an agent that this is a new one. A volume has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<crate::AgentId>,
     /// Desired-state revision managed by the control plane.
