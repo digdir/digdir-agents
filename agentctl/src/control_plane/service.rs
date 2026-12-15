@@ -305,7 +305,8 @@ impl ControlPlane {
                 Err(error) => return Err(error),
                 Ok(record) => {
                     self.notifier.notify(record.id);
-                    return Ok(projected(record, None));
+                    let progress = self.provisioning.summary(record.id);
+                    return Ok(projected(record, progress));
                 }
             }
         }
