@@ -577,7 +577,7 @@ fn compare_versions(current: &str, target: &str) -> Result<(), Error> {
 fn finishes_as_asked(journal: &UpdateJournal, version: Option<&str>) -> Result<(), Error> {
     match version {
         Some(version) if !same_version(&journal.target_version, version)? => Err(Error::Invalid(format!(
-            "an update to {} is unfinished; run agentctl self update to finish it, then update to {version}",
+            "an update to {} is unfinished; finish it first with agentctl self update",
             journal.target_version
         ))),
         _ => Ok(()),
