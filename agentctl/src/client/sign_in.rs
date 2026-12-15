@@ -59,7 +59,7 @@ pub enum Issued {
     Yes,
     /// It may have signed in before it ended, such as a program that signed in and then failed.
     Maybe,
-    /// It ended before the service issued anything.
+    /// The service issued nothing, or the error already says where to revoke what it may have issued.
     No,
 }
 
@@ -110,20 +110,23 @@ pub async fn sign_in(
 
 /// Signs in to the GitHub App with the client ID `client_id` with its device flow, shown in `frontend`.
 ///
-/// agentd runs the flow itself, so no agent gets ready first, and keeps the token as `keep`, a GitHub login. The outer
-/// result says whether the sign-in started, the inner one what agentd kept.
+/// agentd runs the flow itself, so no agent gets ready first, and keeps the token as the GitHub login `login`. Without
+/// the `user` it must act as, the person confirms whom it acts as. The outer result says whether the sign-in started,
+/// the inner one what agentd kept.
 ///
 /// # Errors
 ///
-/// Returns an error when `keep` is not a GitHub login or agentd runs as many device sign-ins as it allows.
+/// Returns an error when agentd runs as many device sign-ins as it allows.
 pub async fn device_sign_in(
     client: &Client,
-    keep: Keep,
+    login: &str,
+    user: Option<&str>,
     client_id: &str,
     frontend: &mut impl SignInFrontend,
 ) -> Result<Result<Kept, SignInFailure>, Error> {
-    let program = client.device_sign_in(keep, client_id, frontend.size()).await?;
-    // agentd ends a device sign-in with an error only before GitHub has issued the token, and with `notKept` after.
+    let program = client.device_sign_in(login, user, client_id, frontend.size()).await?;
+    // agentd ends a device sign-in with `notKept` once it has a token to keep. An error before that says itself where to
+    // revoke a token GitHub may have issued.
     let links = |output: &[u8]| crate::sign_in::links(output, |url, _hyperlinked| crate::github::is_device_page(url));
     Ok(relay(program, frontend, links, Issued::No).await)
 }

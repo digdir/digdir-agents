@@ -190,13 +190,14 @@ async fn sign_in(client: &Client, name: &str, app: Option<&str>, user: Option<&s
         "\nApprove the sign-in as {who}. GitHub approves it as whoever the browser is signed in as, \
          so if that is you, sign out first or open the link in a private window.\n"
     );
-    let keep = agent::sign_in::Keep::Github {
-        login: name.to_owned(),
-        user: user.map(str::to_owned),
-    };
-    let signed_in = match app {
-        Some(client_id) => crate::sandbox_sign_in::device_sign_in(client, keep, client_id).await?,
-        None => crate::sandbox_sign_in::sign_in(client, "GitHub", keep).await?,
+    let signed_in = if let Some(client_id) = app {
+        crate::sandbox_sign_in::device_sign_in(client, name, user, client_id).await?
+    } else {
+        let keep = agent::sign_in::Keep::Github {
+            login: name.to_owned(),
+            user: user.map(str::to_owned),
+        };
+        crate::sandbox_sign_in::sign_in(client, "GitHub", keep).await?
     };
     match signed_in {
         Ok(agent::sign_in::Kept::Account(accounts::Login::Github(login))) => {

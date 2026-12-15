@@ -378,7 +378,10 @@ pub(crate) struct SignInParams {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct DeviceSignInParams {
     /// The GitHub login to keep the token as.
-    pub keep: crate::sign_in::Keep,
+    pub login: String,
+    /// The GitHub user the token must act as. Without one, the person confirms whom it acts as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     /// The app's client ID, such as `Iv23li...`.
     pub client_id: String,
     pub size: TerminalSizeParams,

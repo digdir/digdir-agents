@@ -823,16 +823,17 @@ impl Client {
     }
 
     /// Signs in to the GitHub App with the client ID `client_id` with its device flow, which agentd runs itself, and
-    /// keeps the token as `keep`, a GitHub login. The sign-in shows its one-time code in a terminal, and its stream
-    /// ends as [`Self::sign_in`]'s does. The token never reaches this client.
+    /// keeps the token as the GitHub login `login`. Without the `user` it must act as, the person confirms whom it acts
+    /// as. The sign-in shows its one-time code in a terminal, and its stream ends as [`Self::sign_in`]'s does. The token
+    /// never reaches this client.
     ///
     /// # Errors
     ///
-    /// Returns an error when `keep` is not a GitHub login, agentd runs as many device sign-ins as it allows, or the
-    /// call fails.
+    /// Returns an error when agentd runs as many device sign-ins as it allows, or the call fails.
     pub async fn device_sign_in(
         &self,
-        keep: crate::sign_in::Keep,
+        login: &str,
+        user: Option<&str>,
         client_id: &str,
         size: sandbox::terminal::TerminalSize,
     ) -> Result<RemoteProgram, Error> {
@@ -840,7 +841,8 @@ impl Client {
             .exchange_buffered(
                 METHOD_AUTH_DEVICE_SIGN_IN,
                 DeviceSignInParams {
-                    keep,
+                    login: login.into(),
+                    user: user.map(str::to_owned),
                     client_id: client_id.into(),
                     size: TerminalSizeParams::from(size),
                 },

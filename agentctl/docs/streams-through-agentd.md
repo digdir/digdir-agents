@@ -172,9 +172,9 @@ open the pages.
 A sign-in to a GitHub App runs in `agentd` itself, with `authentication.v1.deviceSignIn`, and needs no agent. The
 app's device flow is two plain HTTP calls with no client secret, so there is no program to keep off the host. `agentd`
 shows the one-time code and GitHub's device page in the terminal, the client opens only that page, and the token goes
-from GitHub to `agentd`. The stream ends as above. It ends with an `error` when the person cancels or GitHub refuses
-before it issues a token, and with `notKept` once it has issued one. `agentd` runs at most four at once, since each
-polls GitHub until the person approves it or its code expires.
+from GitHub to `agentd`. The stream ends as above. It ends with `notKept` once `agentd` has a token to keep, and with an
+`error` before that, which says itself where to revoke a token GitHub may have issued. `agentd` limits how many run at
+once, since each polls GitHub until the person approves it or its code expires.
 
 The client never needs the credential, so a person confirms in the sign-in itself whatever only they can tell, such
 as whom a GitHub token acts as. A program that prints its credential on screen, as `claude setup-token` does, still

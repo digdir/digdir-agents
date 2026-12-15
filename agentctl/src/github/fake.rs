@@ -23,6 +23,15 @@ pub(crate) const fn ok(body: &'static str) -> Answer {
     }
 }
 
+/// An answer of `200 OK` of which only `body` arrives before the connection closes.
+pub(crate) const fn cut_off(body: &'static str) -> Answer {
+    Answer {
+        status: "200 OK",
+        headers: "Content-Length: 1000\r\n",
+        body,
+    }
+}
+
 /// Answers every request with `answer` until the test ends, returning the base URL and every request received.
 pub(crate) async fn serve(answer: Answer) -> (String, Rc<RefCell<Vec<String>>>) {
     serve_in_order(vec![answer]).await
@@ -43,13 +52,17 @@ pub(crate) async fn serve_in_order(answers: Vec<Answer>) -> (String, Rc<RefCell<
             let request = read_request(&mut stream).await;
             seen.borrow_mut().push(request);
             let Answer { status, headers, body } = answers[answered.min(answers.len() - 1)];
+            let length = if headers.contains("Content-Length") {
+                String::new()
+            } else {
+                format!("Content-Length: {}\r\n", body.len())
+            };
             answered += 1;
             let _ = stream
                 .write_all(
                     format!(
-                        "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\
-                         Connection: close\r\n\r\n{body}",
-                        body.len()
+                        "HTTP/1.1 {status}\r\n{headers}{length}Content-Type: application/json\r\n\
+                         Connection: close\r\n\r\n{body}"
                     )
                     .as_bytes(),
                 )

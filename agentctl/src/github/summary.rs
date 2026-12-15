@@ -25,8 +25,8 @@ impl Login {
             warnings.push(if left > SHOWN_WITH_TIME {
                 format!("the token expires on {}, within a week", expires_at.date())
             } else if left > time::Duration::HOUR {
-                // Rounded up, so a token GitHub just issued for 8 hours says 8, not 7.
-                let hours = (left.whole_minutes() + 59) / 60;
+                // Rounded up, so a token GitHub just issued for 8 hours says 8, not 7, and never as few as 1.
+                let hours = (left - time::Duration::NANOSECOND).whole_hours() + 1;
                 format!("the token expires in {hours} hours, and nothing here refreshes it")
             } else {
                 "the token expires within an hour, and nothing here refreshes it".into()
@@ -142,6 +142,14 @@ mod tests {
         let app = checked(TokenKind::AppUser, Some(january()), &[]);
         assert_eq!(
             app.warnings(january() - time::Duration::minutes(479))[0],
+            "the token expires in 8 hours, and nothing here refreshes it"
+        );
+        assert_eq!(
+            app.warnings(january() - time::Duration::HOUR - time::Duration::MILLISECOND)[0],
+            "the token expires in 2 hours, and nothing here refreshes it"
+        );
+        assert_eq!(
+            app.warnings(january() - time::Duration::HOUR * 8)[0],
             "the token expires in 8 hours, and nothing here refreshes it"
         );
         assert_eq!(

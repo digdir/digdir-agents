@@ -26,6 +26,9 @@ const CTRL_C: u8 = 0x03;
 const CTRL_D: u8 = 0x04;
 /// The longest answer read to the question whether to keep the token. Anything longer is no yes.
 const MAX_ANSWER: usize = 16;
+/// How many pieces of input and of output wait to be taken. Beyond it, whoever sends waits, so a client that types
+/// without end or stops reading cannot fill agentd's memory.
+const QUEUED: usize = 8;
 
 /// What a device sign-in keeps its token as.
 pub(super) struct Target {
@@ -45,8 +48,8 @@ pub(super) fn start(
     keep: KeepCredential,
     hold: impl Sized + 'static,
 ) -> Program {
-    let (shows, events) = mpsc::unbounded_channel();
-    let (typed, input) = mpsc::unbounded_channel();
+    let (shows, events) = mpsc::channel(QUEUED);
+    let (typed, input) = mpsc::channel(QUEUED);
     let stop = Rc::new(Notify::new());
     let terminal = Terminal {
         shows: shows.clone(),
@@ -54,9 +57,10 @@ pub(super) fn start(
         stop: stop.clone(),
     };
     tokio::task::spawn_local(async move {
-        let _hold = hold;
         let ended = run(terminal, &endpoints, &client_id, target, keep).await;
-        let _gone = shows.send(OwnEvent::Ended(ended));
+        // Before the client learns that it ended, so that it can start another at once.
+        drop(hold);
+        let _gone = shows.send(OwnEvent::Ended(ended)).await;
     });
     let events = futures_util::stream::unfold(events, |mut events| async move {
         let event = events.recv().await?;
@@ -78,10 +82,12 @@ async fn run(
         Some(Err(error)) => return Ended::Error(error.to_string()),
         Some(Ok(code)) => code,
     };
-    terminal.show(&format!(
-        "Copy your one-time code: {}\nThen enter it at {}\n\nWaiting for GitHub...\n",
-        code.user_code, code.verification_uri
-    ));
+    terminal
+        .show(&format!(
+            "Copy your one-time code: {}\nThen enter it at {}\n\nWaiting for GitHub...\n",
+            code.user_code, code.verification_uri
+        ))
+        .await;
     let token = match terminal
         .until(device::wait_for_token(&endpoints.github, client_id, &code))
         .await
@@ -115,11 +121,13 @@ async fn confirm(
         Some(Err(error)) => return Some(Ended::NotKept(error.to_string())),
         Some(Ok(checked)) => checked,
     };
-    terminal.show(&checked.summary(time::OffsetDateTime::now_utc()));
-    terminal.show(&format!(
-        "\nKeep the token as the login {login}, for agents to act as {}? [y/N] ",
-        checked.account.identity.login
-    ));
+    terminal.show(&checked.summary(time::OffsetDateTime::now_utc())).await;
+    terminal
+        .show(&format!(
+            "\nKeep the token as the login {login}, for agents to act as {}? [y/N] ",
+            checked.account.identity.login
+        ))
+        .await;
     match terminal.read_line().await {
         None => Some(cancelled(true)),
         Some(answer) if answer.trim().starts_with(['y', 'Y']) => None,
@@ -138,20 +146,20 @@ fn cancelled(issued: bool) -> Ended {
 
 /// The sign-in's side of its terminal.
 struct Terminal {
-    shows: mpsc::UnboundedSender<OwnEvent>,
-    input: mpsc::UnboundedReceiver<Bytes>,
+    shows: mpsc::Sender<OwnEvent>,
+    input: mpsc::Receiver<Bytes>,
     stop: Rc<Notify>,
 }
 
 impl Terminal {
     /// Shows `text`, with its lines ended as a terminal ends them.
-    fn show(&self, text: &str) {
-        self.raw(text.replace('\n', "\r\n").into_bytes());
+    async fn show(&self, text: &str) {
+        self.raw(text.replace('\n', "\r\n").into_bytes()).await;
     }
 
-    fn raw(&self, bytes: impl Into<Bytes>) {
+    async fn raw(&self, bytes: impl Into<Bytes>) {
         // A client that has gone sees nothing, and the sign-in still ends as it would.
-        let _gone = self.shows.send(OwnEvent::Output(bytes.into()));
+        let _gone = self.shows.send(OwnEvent::Output(bytes.into())).await;
     }
 
     /// Waits for `work`, or `None` once the person presses Ctrl-C or the client goes. What the person types meanwhile
@@ -183,21 +191,21 @@ impl Terminal {
             for &byte in &typed {
                 match byte {
                     b'\r' | b'\n' => {
-                        self.show("\n");
+                        self.show("\n").await;
                         return Some(line);
                     }
                     CTRL_C | CTRL_D => {
-                        self.show("\n");
+                        self.show("\n").await;
                         return None;
                     }
                     0x7f | 0x08 => {
                         if line.pop().is_some() {
-                            self.raw(&b"\x08 \x08"[..]);
+                            self.raw(&b"\x08 \x08"[..]).await;
                         }
                     }
                     b' '..=b'~' if line.len() < MAX_ANSWER => {
                         line.push(char::from(byte));
-                        self.raw(vec![byte]);
+                        self.raw(vec![byte]).await;
                     }
                     _ => {}
                 }
@@ -207,13 +215,15 @@ impl Terminal {
 }
 
 /// What the client types, for the sign-in to read. It has no size to change.
-struct Typed(mpsc::UnboundedSender<Bytes>);
+struct Typed(mpsc::Sender<Bytes>);
 
 impl ExecutionInput for Typed {
     fn write_input(&self, bytes: Bytes) -> LocalFuture<'_, Result<(), sandbox::Error>> {
-        // A sign-in that has ended takes no more, which is no error of the client's.
-        let _ended = self.0.send(bytes);
-        Box::pin(std::future::ready(Ok(())))
+        Box::pin(async move {
+            // A sign-in that has ended takes no more, which is no error of the client's.
+            let _ended = self.0.send(bytes).await;
+            Ok(())
+        })
     }
 
     fn close_input(&self) -> LocalFuture<'_, Result<(), sandbox::Error>> {
@@ -259,8 +269,8 @@ mod tests {
 
     /// A device sign-in running against a fake GitHub, and the tokens its `keep` was given.
     struct Running {
-        shows: mpsc::UnboundedReceiver<OwnEvent>,
-        typed: mpsc::UnboundedSender<Bytes>,
+        shows: mpsc::Receiver<OwnEvent>,
+        typed: mpsc::Sender<Bytes>,
         stop: Rc<Notify>,
         shown: String,
         kept: Rc<RefCell<Vec<String>>>,
@@ -271,8 +281,8 @@ mod tests {
         let (github, _) = serve_in_order(flow).await;
         let (api, _) = serve(BOT).await;
         let endpoints = device::Endpoints { github, api };
-        let (shows_to, shows) = mpsc::unbounded_channel();
-        let (typed, input) = mpsc::unbounded_channel();
+        let (shows_to, shows) = mpsc::channel(QUEUED);
+        let (typed, input) = mpsc::channel(QUEUED);
         let stop = Rc::new(Notify::new());
         let terminal = Terminal {
             shows: shows_to,
@@ -332,10 +342,14 @@ mod tests {
         }
 
         fn types(&self, text: &str) {
-            self.typed.send(Bytes::copy_from_slice(text.as_bytes())).expect("typed");
+            self.typed
+                .try_send(Bytes::copy_from_slice(text.as_bytes()))
+                .expect("typed");
         }
 
-        async fn ended(self) -> (Ended, Vec<String>) {
+        /// Waits until the sign-in has ended, taking what it shows meanwhile, as a client does.
+        async fn ended(mut self) -> (Ended, Vec<String>) {
+            while self.shows.recv().await.is_some() {}
             let ended = self.ended.await.expect("the sign-in ends");
             let kept = self.kept.borrow().clone();
             (ended, kept)
@@ -382,6 +396,37 @@ mod tests {
         let (ended, kept) = running.ended().await;
         assert!(matches!(ended, Ended::SignedIn(_)), "{ended:?}");
         assert_eq!(kept, ["ghu_FAKE"]);
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn an_oauth_apps_token_is_refused_with_where_to_revoke_it() {
+        for user in [None, Some("digdir-bot")] {
+            let running = start(vec![CODE, ok(r#"{"access_token":"gho_FAKE"}"#)], user).await;
+            let (ended, kept) = running.ended().await;
+            let Ended::Error(message) = ended else {
+                panic!("{ended:?}");
+            };
+            assert!(message.contains("OAuth app's"), "{message}");
+            assert!(
+                message.ends_with("https://github.com/settings/applications"),
+                "{message}"
+            );
+            assert!(!message.contains("gho_FAKE"), "{message}");
+            assert_eq!(kept, Vec::<String>::new());
+        }
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn input_waits_while_the_sign_in_takes_none() {
+        let (typed, mut input) = mpsc::channel(QUEUED);
+        let typed = Typed(typed);
+        for _ in 0..QUEUED {
+            typed.write_input(Bytes::from_static(b"x")).await.expect("queued");
+        }
+        let mut more = typed.write_input(Bytes::from_static(b"y"));
+        assert!(futures_util::poll!(&mut more).is_pending(), "a full queue pushes back");
+        input.recv().await.expect("taken");
+        more.await.expect("room again");
     }
 
     #[tokio::test(flavor = "local")]

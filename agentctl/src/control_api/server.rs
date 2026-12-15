@@ -1200,27 +1200,31 @@ impl Server {
     fn device_sign_in(&self, id: u64, value: Value) -> Result<Program, Response> {
         let invalid = |message: &str| error_response(id, CODE_INVALID_PARAMS, message);
         let params = serde_json::from_value::<DeviceSignInParams>(value)
-            .map_err(|_| invalid("what to keep, the app's client ID and size are required"))?;
+            .map_err(|_| invalid("the login, the app's client ID and size are required"))?;
         params
             .size
             .size()
             .map_err(|error| error_response(id, CODE_INVALID_PARAMS, error.to_string()))?;
-        let crate::sign_in::Keep::Github { login, user } = params.keep.clone() else {
-            return Err(invalid("a device sign-in keeps a GitHub login"));
-        };
         let client_id = params.client_id.trim();
         if client_id.is_empty() {
             return Err(invalid("the app's client ID is required"));
         }
         let hold = self
             .signing_in
-            .hold_device(&login)
+            .hold_device(&params.login)
             .map_err(|error| result_response::<()>(id, Err(error)))?;
+        let keep = crate::sign_in::Keep::Github {
+            login: params.login.clone(),
+            user: params.user.clone(),
+        };
         Ok(super::device_sign_in::start(
             self.github.clone(),
             client_id.to_owned(),
-            super::device_sign_in::Target { login, user },
-            self.keeper().keep(params.keep, None),
+            super::device_sign_in::Target {
+                login: params.login,
+                user: params.user,
+            },
+            self.keeper().keep(keep, None),
             hold,
         ))
     }

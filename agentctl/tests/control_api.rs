@@ -175,7 +175,7 @@ impl AuthenticationApi for FakeAuthentication {
 struct FakeAccounts;
 
 impl AccountsApi for FakeAccounts {
-    /// Accepts only `github_pat_FAKE_good`, as GitHub would reject anything else.
+    /// Accepts only `github_pat_FAKE_good` and `ghu_FAKE_good`, as GitHub would reject anything else.
     fn login<'a>(
         &'a self,
         _account_type: AccountType,
@@ -183,7 +183,7 @@ impl AccountsApi for FakeAccounts {
         credential: &'a str,
     ) -> LocalFuture<'a, Result<agent::accounts::Login, Error>> {
         Box::pin(async move {
-            if credential != "github_pat_FAKE_good" {
+            if !["github_pat_FAKE_good", "ghu_FAKE_good"].contains(&credential) {
                 return Err(Error::Invalid("GitHub rejected the token".into()));
             }
             Ok(agent::accounts::Login::Github(agent::github::Login {
@@ -3126,11 +3126,11 @@ async fn fake_github(bodies: Vec<&'static str>) -> String {
 
 #[tokio::test(flavor = "local")]
 async fn a_device_sign_in_runs_in_agentd_without_an_agent_and_keeps_the_token_once_confirmed() {
-    use agent::sign_in::{Keep, Kept};
+    use agent::sign_in::Kept;
     let github = agent::github::device::Endpoints {
         github: fake_github(vec![
             r#"{"device_code":"DEVICE","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":0}"#,
-            r#"{"access_token":"github_pat_FAKE_good"}"#,
+            r#"{"access_token":"ghu_FAKE_good"}"#,
         ])
         .await,
         api: fake_github(vec![r#"{"login":"bots-bot","id":42,"name":"Bots","email":"bots@example.com"}"#]).await,
@@ -3138,14 +3138,10 @@ async fn a_device_sign_in_runs_in_agentd_without_an_agent_and_keeps_the_token_on
     let fixture = bundled::Fixture::new();
     let streams = Rc::new(FakeStreams::default());
     let api = api_serving_github(fixture.control_plane.clone(), None, Some(streams.clone()), Some(github));
-    let keep = |login: &str| Keep::Github {
-        login: login.into(),
-        user: None,
-    };
 
     let terminal = api
         .client
-        .device_sign_in(keep("bots"), "Iv23liFAKE", terminal_size(24, 80))
+        .device_sign_in("bots", None, "Iv23liFAKE", terminal_size(24, 80))
         .await
         .expect("sign in");
     let (mut input, mut output) = terminal.split();
@@ -3158,10 +3154,7 @@ async fn a_device_sign_in_runs_in_agentd_without_an_agent_and_keeps_the_token_on
     }
     assert!(shown.contains("ABCD-1234"), "{shown}");
     assert!(shown.contains("https://github.com/login/device"), "{shown}");
-    assert!(
-        !shown.contains("github_pat_FAKE_good"),
-        "the token is never shown: {shown}"
-    );
+    assert!(!shown.contains("ghu_FAKE_good"), "the token is never shown: {shown}");
     input.input(bytes::Bytes::from_static(b"y\r")).await.expect("typed");
     let ended = loop {
         match output.next().await.expect("output") {
@@ -3179,22 +3172,58 @@ async fn a_device_sign_in_runs_in_agentd_without_an_agent_and_keeps_the_token_on
     );
     assert!(streams.calls().is_empty(), "no sign-in agent ran");
 
-    for (keep, client_id, refused) in [
-        (
-            Keep::Harness {
-                harness: agent::Harness::Codex,
-                login: agent::harness::LoginName::default(),
-            },
-            "Iv23liFAKE",
-            "a device sign-in keeps a GitHub login",
-        ),
-        (keep("bots"), " ", "the app's client ID is required"),
-    ] {
-        let error = api
-            .client
-            .device_sign_in(keep, client_id, terminal_size(24, 80))
-            .await
-            .expect_err("refused");
-        assert!(error.to_string().contains(refused), "{error}");
+    let error = api
+        .client
+        .device_sign_in("bots", None, " ", terminal_size(24, 80))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("the app's client ID is required"), "{error}");
+}
+
+#[tokio::test(flavor = "local")]
+async fn device_sign_ins_are_limited_and_hold_an_upgrade_back_until_they_end() {
+    // Every sign-in waits for its approval, as none polls before the test ends.
+    let code = r#"{"device_code":"DEVICE","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":600}"#;
+    let github = agent::github::device::Endpoints {
+        github: fake_github(vec![code]).await,
+        api: fake_github(vec!["{}"]).await,
+    };
+    let fixture = bundled::Fixture::new();
+    let streams = Rc::new(FakeStreams::default());
+    let api = api_serving_github(fixture.control_plane.clone(), None, Some(streams), Some(github));
+    let sign_in = |login: &'static str| {
+        api.client
+            .device_sign_in(login, None, "Iv23liFAKE", terminal_size(24, 80))
+    };
+    let cancel = async |terminal: agent::control_api::RemoteProgram| {
+        let (mut input, mut output) = terminal.split();
+        input.input(bytes::Bytes::from_static(b"\x03")).await.expect("typed");
+        while !matches!(output.next().await.expect("output"), Output::Ended(_)) {}
+    };
+
+    let mut running = Vec::new();
+    for login in ["bots", "Bots", "other", "third"] {
+        running.push(sign_in(login).await.expect("within the limit"));
     }
+    let error = sign_in("fifth").await.expect_err("over the limit");
+    assert!(error.to_string().contains("the most it allows"), "{error}");
+
+    // The first of two that keep the same login, which the second still holds.
+    cancel(running.remove(0)).await;
+    let error = api.client.shutdown_for_upgrade().await.expect_err("sign-ins run");
+    for login in ["bots", "other", "third"] {
+        assert!(
+            error.to_string().contains(&format!("github/{login} (signing in)")),
+            "{error}"
+        );
+    }
+    running.push(sign_in("fifth").await.expect("a place is free again"));
+
+    for terminal in running {
+        cancel(terminal).await;
+    }
+    api.client
+        .shutdown_for_upgrade()
+        .await
+        .expect("nothing holds the upgrade back once every sign-in has ended");
 }
