@@ -178,43 +178,38 @@ mod windows_tests {
             return;
         }
         for role in [STARTER, UPDATER] {
-            output_ends_before_the_daemon(role).await;
-        }
-    }
-
-    /// Reads the output of this test run as `role`, and checks that it ends while the daemon still runs.
-    async fn output_ends_before_the_daemon(role: &str) {
-        let mut starter = tokio::process::Command::new(std::env::current_exe().expect("this test"))
-            .args(THIS_TEST)
-            .env(ROLE, role)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start the starter");
-        let mut lines = tokio::io::BufReader::new(starter.stdout.take().expect("piped output")).lines();
-        let mut read = Vec::new();
-        // The daemon runs for a minute, so output that ends well before that was not held open by it.
-        let ended = tokio::time::timeout(Duration::from_secs(20), async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                read.push(line);
+            let mut starter = tokio::process::Command::new(std::env::current_exe().expect("this test"))
+                .args(THIS_TEST)
+                .env(ROLE, role)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start the starter");
+            let mut lines = tokio::io::BufReader::new(starter.stdout.take().expect("piped output")).lines();
+            let mut read = Vec::new();
+            // The daemon runs for a minute, so output that ends well before that was not held open by it.
+            let ended = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    read.push(line);
+                }
+            })
+            .await
+            .is_ok();
+            let daemon = read
+                .iter()
+                .find_map(|line| line.strip_prefix(STARTED))
+                .map(str::to_owned);
+            if let Some(daemon) = &daemon {
+                let _ = Command::new("taskkill").args(["/F", "/PID", daemon]).output();
             }
-        })
-        .await
-        .is_ok();
-        let daemon = read
-            .iter()
-            .find_map(|line| line.strip_prefix(STARTED))
-            .map(str::to_owned);
-        if let Some(daemon) = &daemon {
-            let _ = Command::new("taskkill").args(["/F", "/PID", daemon]).output();
+            let _ = starter.wait().await;
+            assert!(daemon.is_some(), "the {role} started no daemon: {read:?}");
+            assert!(
+                read.iter().any(|line| line.trim() == SHARED),
+                "a program that shares the {role}'s output wrote nothing: {read:?}"
+            );
+            assert!(ended, "the daemon kept the {role}'s output open");
         }
-        let _ = starter.wait().await;
-        assert!(daemon.is_some(), "the {role} started no daemon: {read:?}");
-        assert!(
-            read.iter().any(|line| line.trim() == SHARED),
-            "a program that shares the {role}'s output wrote nothing: {read:?}"
-        );
-        assert!(ended, "the daemon kept the {role}'s output open");
     }
 }
 
