@@ -181,7 +181,8 @@ export function Agents(props: {
                   label={`More actions for ${agent.name}`}
                   icon
                   items={[
-                    agent.phase === "ready" && {
+                    // An agent that is not responding is the one to restart, so this does not wait for it to be ready.
+                    agent.wantsRunning && {
                       label: "Restart",
                       onSelect: () => void act(() => api.restart(agent.name)),
                     },

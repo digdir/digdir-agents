@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Agents } from "./Agents";
-import type { Opening } from "./api";
+import { api, type Opening } from "./api";
 import { AddAgentSoon, LoginsSoon } from "./ComingSoon";
 import { attention, empty, returning } from "./fixtures";
 import { describe as describeEnded } from "./ended";
@@ -43,6 +43,25 @@ describe("Agents", () => {
     render(<Agents state={{ ...returning, agents: [stopping] }} shell={shell()} />);
     expect(screen.getByText("Show log")).toBeTruthy();
     expect(screen.queryByText(/^Start$/)).toBeNull();
+  });
+
+  it("offers to restart an agent that is not responding, and not a stopped one", async () => {
+    const restart = vi.spyOn(api, "restart").mockResolvedValue(undefined);
+    const unresponsive = {
+      ...returning.agents[0],
+      phase: "unresponsive" as const,
+      label: "Not responding",
+      tone: "danger" as const,
+    };
+    render(<Agents state={{ ...returning, agents: [unresponsive] }} shell={shell()} />);
+    await userEvent.click(screen.getByText("Restart"));
+    expect(restart).toHaveBeenCalledWith("altinn-studio");
+    cleanup();
+
+    render(<Agents state={{ ...returning, agents: [returning.agents[2]] }} shell={shell()} />);
+    expect(screen.getByText("Show log")).toBeTruthy();
+    expect(screen.queryByText("Restart")).toBeNull();
+    restart.mockRestore();
   });
 
   it("says that a stopped agent's sessions start with it, and offers no terminal", async () => {
