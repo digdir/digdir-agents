@@ -127,7 +127,8 @@ impl Shown {
                 }
             }
             // Starting before agentd has recorded a stop would cancel it, so Start waits for the agent to stop.
-            if agent.wants_running {
+            // One being deleted may still be asked to run, but agentd refuses to stop it.
+            if agent.wants_running && agent.phase != PhaseView::Terminating {
                 items.push(Box::new(item("stop", "Stop")));
             } else if agent.phase == PhaseView::Stopped {
                 items.push(Box::new(item("start", "Start")));
