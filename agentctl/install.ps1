@@ -98,8 +98,8 @@ try {
         if ($InstallMode -eq "standalone") {
             New-Item -ItemType Directory -Force -Path $BinDirectory | Out-Null
             # Another install to the same folder would use the same staged and set-aside copies, so one waits for none.
-            # Only a sharing violation means another install holds it. Any other failure, such as a folder this person
-            # cannot write to, says why itself.
+            # The folder is there by now, so an I/O error here is the lock being held. A refusal, such as a folder this
+            # person cannot write to, says why itself.
             try {
                 $InstallLock = [IO.File]::Open((Join-Path $BinDirectory ".agent-install.lock"), "OpenOrCreate", "ReadWrite", "None")
             } catch [System.IO.IOException] {
