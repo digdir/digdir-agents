@@ -173,11 +173,14 @@ try {
                 throw "$($Running -join ', ') in $BinDirectory is in use. Quit agent-gui from its tray icon and stop agentd, then install again"
             }
             # Each program is copied beside its destination first, and an old one is set aside rather than overwritten,
-            # so a failure partway puts back the programs there were.
+            # so a failure partway puts back the programs there were. The new ones are held open like the old ones, so
+            # none starts until all are in place.
             $SetAside = @()
             try {
                 foreach ($Binary in $Binaries) {
-                    Copy-Item -Force (Join-Path $SourceRelease $Binary) (Join-Path $BinDirectory "$Binary.new")
+                    $Staged = Join-Path $BinDirectory "$Binary.new"
+                    Copy-Item -Force (Join-Path $SourceRelease $Binary) $Staged
+                    $HeldPrograms += [IO.File]::Open($Staged, "Open", "Write", "ReadWrite, Delete")
                 }
                 foreach ($Binary in $Binaries + $Stale) {
                     $Destination = Join-Path $BinDirectory $Binary
@@ -193,11 +196,9 @@ try {
                 foreach ($Binary in $SetAside) {
                     $Destination = Join-Path $BinDirectory $Binary
                     try {
-                        if (Test-Path "$Destination.old" -PathType Leaf) {
-                            Move-Item -Force "$Destination.old" $Destination
-                        } elseif (Test-Path $Destination -PathType Leaf) {
-                            Remove-Item -Force $Destination
-                        }
+                        # The new one is held open, so it can be renamed but not replaced.
+                        if (Test-Path $Destination -PathType Leaf) { Move-Item -Force $Destination "$Destination.new" }
+                        if (Test-Path "$Destination.old" -PathType Leaf) { Move-Item -Force "$Destination.old" $Destination }
                     } catch {
                         $Kept += $Binary
                     }
@@ -207,12 +208,12 @@ try {
                 }
                 throw $Failure
             } finally {
+                # Windows deletes a file only once no one has it open.
+                foreach ($Held in $HeldPrograms) { $Held.Dispose() }
                 foreach ($Binary in $Binaries) {
                     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.new")
                 }
             }
-            # Windows deletes a file only once no one has it open.
-            foreach ($Held in $HeldPrograms) { $Held.Dispose() }
             # Only once every program is in place, so that a failure keeps the copies it set aside.
             foreach ($Binary in $Binaries + $Stale) {
                 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.old")

@@ -47,7 +47,7 @@ cleanup() {
     pwsh -NoProfile -Command '
       Get-CimInstance Win32_Process |
         Where-Object {
-          $_.Name -eq "agentd.exe" -and
+          $_.Name -in "agentd.exe", "agent-gui.exe" -and
           ($_.CommandLine -like "*$env:AGENT_SMOKE_ID*" -or $_.ExecutablePath -like "*$env:AGENT_SMOKE_ID*")
         } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
@@ -137,8 +137,8 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   # PowerShell starts it, since Git Bash may follow the junction itself.
   # shellcheck disable=SC2016 # PowerShell expands its own environment variables.
   STAND_IN="$(cygpath -w "${standalone_root}/elsewhere/agent-gui.exe")" pwsh -NoProfile -Command '
-    Start-Process -FilePath $env:STAND_IN -ArgumentList "-n", "120", "127.0.0.1" -WindowStyle Hidden
-  '
+    (Start-Process -FilePath $env:STAND_IN -ArgumentList "-n", "120", "127.0.0.1" -WindowStyle Hidden -PassThru).Id
+  ' >"${files_root}/gui-stand-in.pid"
   sleep 2
   if pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)" 2>"${files_root}/running.log"; then
     echo "the standalone install replaced programs while the GUI ran" >&2
@@ -148,7 +148,11 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   test ! -e "${standalone_root}/bin/agent-gui.exe.old"
   test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${target_version}"
   test -e "${standalone_root}/bin/agent-gui.exe"
-  pwsh -NoProfile -Command 'Get-Process -Name agent-gui | Stop-Process -Force -PassThru | Wait-Process'
+  # By its number, since the person running this may have a GUI of their own open.
+  # shellcheck disable=SC2016 # PowerShell expands its own environment variables.
+  GUI_STAND_IN="$(tr -d '\r\n' <"${files_root}/gui-stand-in.pid")" pwsh -NoProfile -Command '
+    Stop-Process -Id $env:GUI_STAND_IN -Force -PassThru | Wait-Process
+  '
   # Nor while another install to the same folder runs, here a stand-in that holds its lock for a while.
   # shellcheck disable=SC2016 # PowerShell expands its own variables.
   pwsh -NoProfile -Command '
@@ -166,29 +170,37 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   grep -q "Another install" "${files_root}/beside.log"
   test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${target_version}"
   wait "${install_stand_in}"
-  # No GUI starts once the install has looked for one. This tries to start the stand-in when the install has copied its
-  # first program, which it does after it looked.
+  # No program starts from when the install has looked for running ones until all are replaced. This tries to start the
+  # GUI stand-in once the install has copied its first program, and the new agentd once that is in place, while the GUI
+  # is yet to be taken away.
   # shellcheck disable=SC2016 # PowerShell expands its own variables.
   INSTALLER="$(cygpath -w agentctl/install.ps1)" pwsh -NoProfile -Command '
     $ErrorActionPreference = "Stop"
-    $global:Tried = $false
-    $global:Started = $false
-    function global:Copy-Item {
-      Microsoft.PowerShell.Management\Copy-Item @args
-      if ($global:Tried -or "$args" -notlike "*.exe.new*") { return }
-      $global:Tried = $true
-      $gui = Join-Path $env:AGENT_INSTALL_DIR "agent-gui.exe"
+    $global:Tried = @()
+    $global:Started = @()
+    function global:Start-During([string]$Program, [string[]]$Arguments) {
+      if ($global:Tried -contains $Program) { return }
+      $global:Tried += $Program
+      $path = Join-Path $env:AGENT_INSTALL_DIR $Program
       try {
-        $started = Start-Process -FilePath $gui -ArgumentList "-n", "120", "127.0.0.1" -WindowStyle Hidden -PassThru
+        $process = Start-Process -FilePath $path -ArgumentList $Arguments -WindowStyle Hidden -PassThru
       } catch {
         return
       }
-      $global:Started = $true
-      $started | Stop-Process -Force
+      $global:Started += $Program
+      $process | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    function global:Copy-Item {
+      Microsoft.PowerShell.Management\Copy-Item @args
+      if ("$args" -like "*.exe.new*") { Start-During "agent-gui.exe" "-n", "120", "127.0.0.1" }
+    }
+    function global:Move-Item {
+      Microsoft.PowerShell.Management\Move-Item @args
+      if ("$args" -like "*agentd.exe.new*") { Start-During "agentd.exe" "--version" }
     }
     & $env:INSTALLER
-    if (-not $global:Tried) { throw "the install copied no program, so this tried to start no GUI" }
-    if ($global:Started) { throw "a GUI started while the standalone install replaced its programs" }
+    if ($global:Tried.Count -ne 2) { throw "this tried to start only: $($global:Tried -join ", ")" }
+    if ($global:Started) { throw "$($global:Started -join ", ") started while the standalone install replaced it" }
   '
   test ! -e "${standalone_root}/bin/agent-gui.exe"
   test ! -e "${standalone_root}/bin/agent-gui.exe.old"
