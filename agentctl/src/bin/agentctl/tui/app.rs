@@ -4902,24 +4902,28 @@ pub(crate) mod tests {
         );
     }
 
-    /// `Ready` gives the wait as its reason until the pass that follows it ends.
+    /// The wait stays recorded until the pass that follows it ends, and so does the failed copy that a volume applied
+    /// again recovers from.
     #[test]
     fn an_agent_whose_volumes_arrived_shows_the_pass_that_follows() {
-        let mut agent = provisioning_agent("analyst", None);
-        for condition in &mut agent.status.conditions {
-            condition.reason = Condition::REASON_WAITING_FOR_VOLUMES.into();
+        for failure in [None, Some(FailureKind::Invalid)] {
+            let mut agent = provisioning_agent("analyst", failure);
+            for condition in &mut agent.status.conditions {
+                condition.reason = Condition::REASON_WAITING_FOR_VOLUMES.into();
+            }
+            assert!(agent.status.ready_condition().is_some());
+
+            let state = agent_state(&agent);
+
+            assert_eq!(
+                (state.label, state.detail.as_str()),
+                (
+                    "Provisioning",
+                    "Resolve sandbox image · Pull OCI image: 1.0 KiB / 2.0 KiB"
+                ),
+                "after {failure:?}"
+            );
         }
-        assert!(agent.status.ready_condition().is_some());
-
-        let state = agent_state(&agent);
-
-        assert_eq!(
-            (state.label, state.detail.as_str()),
-            (
-                "Provisioning",
-                "Resolve sandbox image · Pull OCI image: 1.0 KiB / 2.0 KiB"
-            )
-        );
     }
 
     #[test]

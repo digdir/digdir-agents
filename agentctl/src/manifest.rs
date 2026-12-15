@@ -234,15 +234,15 @@ impl Agent {
         let provisioning = self.status.progress.as_ref().is_some_and(|provisioning| {
             *provisioning.progress.status() == ::sandbox::progress::OperationStatus::Running
         });
+        let waiting = ready.is_some_and(|ready| ready.reason == Condition::REASON_WAITING_FOR_VOLUMES);
         match (failure, provisioning) {
+            // A pass starts only once the wait for volumes is over, but the wait and the failed copy behind it stay
+            // recorded until the pass ends.
+            (_, true) if waiting => AgentPhase::Provisioning,
             (Some(crate::FailureKind::Invalid), _) => AgentPhase::Failed,
             (Some(crate::FailureKind::Transient), _) => AgentPhase::Retrying,
-            // A pass starts only once the wait for volumes is over, though `Ready` gives it as its reason until the pass
-            // ends.
             (None, true) => AgentPhase::Provisioning,
-            (None, false) if ready.is_some_and(|ready| ready.reason == Condition::REASON_WAITING_FOR_VOLUMES) => {
-                AgentPhase::Waiting
-            }
+            (None, false) if waiting => AgentPhase::Waiting,
             (None, false) => match ready.map(|ready| ready.status) {
                 None => AgentPhase::Pending,
                 Some(ConditionStatus::True) => AgentPhase::Ready,
