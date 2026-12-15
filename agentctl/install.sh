@@ -130,8 +130,10 @@ if [ "${install_release}" = true ]; then
   if [ "${install_mode}" = standalone ]; then
     # A GUI keeps running from the program it started as, holds the home and refuses the new agentd, so nothing
     # changes while one runs. It holds gui.lock in the home while it does. This shell keeps the lock until it exits, so
-    # no GUI starts from the old program meanwhile. A home that does not exist yet has no GUI.
-    if [ -d "${agent_home}" ]; then
+    # no GUI starts from the old program meanwhile. An installed GUI that has not run yet makes the home when it starts,
+    # so the home is made for the lock then.
+    if [ -d "${agent_home}" ] || [ -e "${bin_directory}/agent-gui" ]; then
+      mkdir -p "${agent_home}"
       exec 9>>"${agent_home}/gui.lock"
       if command -v flock >/dev/null 2>&1; then
         flock -n 9 && locked=0 || locked=$?

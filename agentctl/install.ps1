@@ -105,15 +105,6 @@ try {
                 if (($_.Exception.GetBaseException().HResult -band 0xFFFF) -ne 32) { throw }
                 throw "Another install to $BinDirectory is running. Install again once it has finished"
             }
-            # Windows does not replace a running program, and replacing only some of these would leave programs of
-            # two releases side by side, which refuse to work together. So nothing changes while one of them runs.
-            $Running = @("agentctl.exe", "agentd.exe", "agent-gui.exe") | Where-Object {
-                $Destination = Join-Path $BinDirectory $_
-                Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq $Destination }
-            }
-            if ($Running) {
-                throw "$($Running -join ', ') in $BinDirectory is running. Quit agent-gui from its tray icon and stop agentd, then install again"
-            }
             foreach ($Required in @("agentctl.exe", "agentd.exe")) {
                 if (-not (Test-Path (Join-Path $SourceRelease $Required) -PathType Leaf)) {
                     throw "The agentctl archive has no $Required"
@@ -159,6 +150,16 @@ try {
             } else {
                 # A GUI that a newer release left would run against this release's agentd.
                 $Stale = @("agent-gui.exe")
+            }
+            # Windows does not replace a running program, and replacing only some of these would leave programs of
+            # two releases side by side, which refuse to work together. So nothing changes while one of them runs. This
+            # waits until everything is downloaded, so that little time is left for one to start.
+            $Running = @("agentctl.exe", "agentd.exe", "agent-gui.exe") | Where-Object {
+                $Destination = Join-Path $BinDirectory $_
+                Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq $Destination }
+            }
+            if ($Running) {
+                throw "$($Running -join ', ') in $BinDirectory is running. Quit agent-gui from its tray icon and stop agentd, then install again"
             }
             # Each program is copied beside its destination first, and an old one is set aside rather than overwritten,
             # so a failure partway puts back the programs there were.
