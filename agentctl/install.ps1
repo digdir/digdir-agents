@@ -98,11 +98,11 @@ try {
         if ($InstallMode -eq "standalone") {
             New-Item -ItemType Directory -Force -Path $BinDirectory | Out-Null
             # Another install to the same folder would use the same staged and set-aside copies, so one waits for none.
-            # The folder is there by now, so an I/O error here is the lock being held. A refusal, such as a folder this
-            # person cannot write to, says why itself.
             try {
                 $InstallLock = [IO.File]::Open((Join-Path $BinDirectory ".agent-install.lock"), "OpenOrCreate", "ReadWrite", "None")
             } catch [System.IO.IOException] {
+                # Only a sharing violation, error 32, is the lock being held. Any other failure says why itself.
+                if (($_.Exception.GetBaseException().HResult -band 0xFFFF) -ne 32) { throw }
                 throw "Another install to $BinDirectory is running. Install again once it has finished"
             }
             # Windows does not replace a running program, and replacing only some of these would leave programs of

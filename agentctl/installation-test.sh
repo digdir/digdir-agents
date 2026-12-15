@@ -156,10 +156,11 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   ' &
   install_stand_in=$!
   sleep 5
-  if pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)"; then
+  if pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)" 2>"${files_root}/beside.log"; then
     echo "the standalone install ran beside another one" >&2
     exit 1
   fi
+  grep -q "Another install" "${files_root}/beside.log"
   test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${target_version}"
   wait "${install_stand_in}"
   pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)"
@@ -280,8 +281,21 @@ else
   test "$("${standalone_root}/bin/agentctl" --version)" = "agentctl ${target_version}"
   kill "${gui_stand_in}"
   wait "${gui_stand_in}" || true
-  # A release from before the GUI, installed over it, takes the GUI away.
-  AGENT_INSTALL_MODE=standalone \
+  # A release from before the GUI, installed over it, takes the GUI away. The install holds the GUI's lock while it
+  # replaces the programs, which this stand-in for `install` checks.
+  mkdir "${standalone_root}/tools"
+  cat > "${standalone_root}/tools/install" <<'EOF_INSTALL'
+#!/bin/sh
+if perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' \
+  "${AGENT_HOME}/gui.lock"; then
+  echo "a GUI could start while the install replaces its programs" >&2
+  exit 1
+fi
+PATH="${PATH#*:}" exec install "$@"
+EOF_INSTALL
+  chmod 0755 "${standalone_root}/tools/install"
+  PATH="${standalone_root}/tools:${PATH}" \
+    AGENT_INSTALL_MODE=standalone \
     AGENT_INSTALL_ROOT="${standalone_root}/managed" \
     AGENT_INSTALL_DIR="${standalone_root}/bin" \
     AGENT_HOME="${standalone_root}/home" \

@@ -129,12 +129,31 @@ if [ "${install_release}" = true ]; then
   chmod 0755 "${source_release}/agentctl" "${source_release}/agentd"
   if [ "${install_mode}" = standalone ]; then
     # A GUI keeps running from the program it started as, holds the home and refuses the new agentd, so nothing
-    # changes while one runs. It holds gui.lock in the home while it does.
-    if [ -e "${agent_home}/gui.lock" ] && command -v perl >/dev/null 2>&1 &&
-      ! perl -MFcntl=:flock -e 'open(my $f, "<", $ARGV[0]) or exit 0; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' \
-        "${agent_home}/gui.lock"; then
-      echo "agent-gui is running for ${agent_home}. Quit it from its icon in the menu bar or the tray, then install again" >&2
-      exit 1
+    # changes while one runs. It holds gui.lock in the home while it does. This shell keeps the lock until it exits, so
+    # no GUI starts from the old program meanwhile. A home that does not exist yet has no GUI.
+    if [ -d "${agent_home}" ]; then
+      exec 9>>"${agent_home}/gui.lock"
+      if command -v flock >/dev/null 2>&1; then
+        flock -n 9 && locked=0 || locked=$?
+      elif command -v perl >/dev/null 2>&1; then
+        # macOS has no flock command. The lock belongs to the file this shell has open, so it outlives perl.
+        perl -MFcntl=:flock -e 'open(my $f, ">>&=", 9) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' &&
+          locked=0 || locked=$?
+      else
+        echo "Install flock or perl, which tell whether agent-gui is running, then install again" >&2
+        exit 1
+      fi
+      case "${locked}" in
+        0) ;;
+        1)
+          echo "agent-gui is running for ${agent_home}. Quit it from its icon in the menu bar or the tray, then install again" >&2
+          exit 1
+          ;;
+        *)
+          echo "Could not tell whether agent-gui is running for ${agent_home}" >&2
+          exit 1
+          ;;
+      esac
     fi
     binaries="agentctl agentd"
     # The GUI's archive is beside the release's, named agent-gui- in place of agent-, and a release from before the
