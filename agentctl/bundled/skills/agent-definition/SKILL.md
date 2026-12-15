@@ -101,8 +101,10 @@ the tests start with Compose, `browser` for browser tests, `desktop` for the des
   the machine the host may run on. An agent that needs only a few hosts lists them in `allow` instead, such as
   `[github.com, "*.github.com"]`, and reaches no other. Its harnesses' hosts must be among them. It reaches them only
   by name through its own DNS, since agentd checks that DNS gave it the address it dials, so an address, an
-  `/etc/hosts` entry, `curl --resolve` and a resolver of its own are refused. An existing agent that allows all takes
-  a list only once deleted and applied again.
+  `/etc/hosts` entry, `curl --resolve` and a resolver of its own are refused. An agent that allows all is refused an
+  address on a private network, such as `192.168.1.10`, in the same ways, which keeps it off the networks its host is
+  on and off the host's own addresses there. An existing agent that allows all takes a list only once deleted and
+  applied again.
 - **Harnesses:** Claude Code as the default and Codex as optional, unless the role needs others. `optional` lets the
   agent start without a login the host lacks. An agent that only runs commands, with `agentctl exec` or over SSH,
   declares none, and runs no sessions.
