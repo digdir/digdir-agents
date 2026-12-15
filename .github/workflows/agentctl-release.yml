@@ -292,6 +292,8 @@ jobs:
       actions: read
       contents: write
       packages: write
+      # To find the pull request merged as this commit.
+      pull-requests: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
       TAG: agentctl/${{ needs.version.outputs.version }}
@@ -305,42 +307,60 @@ jobs:
         with:
           persist-credentials: false
 
-      # The assemble job names the release by the tree it built. Only a successful run in this repository counts, since
-      # a fork's pull request runs its own workflow file. The oldest is the one a consumer could already have seen.
+      # The assemble job names the release by the tree it built, but a run on any branch can upload an artifact by that
+      # name. So only the merged pull request's run counts. The oldest is the one a consumer could already have seen.
       - name: Find the run that built this tree
         id: build
         env:
           GH_TOKEN: ${{ github.token }}
-          REPOSITORY_ID: ${{ github.repository_id }}
         run: |
           set -euo pipefail
-          name="release-$(git rev-parse 'HEAD^{tree}')"
-          run_id=""
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          name="release-${tree}"
           if [ "${GITHUB_EVENT_NAME}" != push ]; then
             run_id="${GITHUB_RUN_ID}"
           else
-            artifacts="repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${name}&per_page=100"
-            built="[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == ${REPOSITORY_ID})]"
+            pull="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+              | jq -c --arg sha "${GITHUB_SHA}" --arg branch "${GITHUB_REF_NAME}" \
+                'map(select(.merged_at != null and .merge_commit_sha == $sha and .base.ref == $branch))
+                | first // empty | {number, head: .head.sha}')"
+            if [ -z "${pull}" ]; then
+              echo "::error::no pull request was merged into ${GITHUB_REF_NAME} as ${GITHUB_SHA}." \
+                "Run this workflow on main by hand, which builds and publishes the release"
+              exit 1
+            fi
+            number="$(jq -r .number <<< "${pull}")"
+            echo "Looking for the run of pull request #${number} at $(jq -r .head <<< "${pull}")"
+            # A pull request's run loads its workflows from the merge it built, so that merge must have the landed tree.
+            loaded_from='select(.event == "pull_request" and .head_sha == $pull.head
+              and .path == ".github/workflows/agentctl-release.yml")
+              | first(.referenced_workflows[]? | select(.ref == "refs/pull/\($pull.number)/merge") | .sha)'
+            run_id=""
             while read -r id; do
-              run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}" \
-                --jq '"\(.status) \(.conclusion) \(.path)"')"
-              case "${run}" in
-                "completed success .github/workflows/agentctl-release.yml") run_id="${id}"; break ;;
+              run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}")"
+              merge="$(jq -r --argjson pull "${pull}" "${loaded_from}" <<< "${run}")"
+              if [ -z "${merge}" ] \
+                || [ "$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${merge}" --jq .tree.sha)" != "${tree}" ]; then
+                echo "Skipping run ${id}, which is not a run of pull request #${number} at that head on this tree"
+                continue
+              fi
+              case "$(jq -r '"\(.status) \(.conclusion)"' <<< "${run}")" in
+                "completed success") run_id="${id}"; break ;;
+                "completed "*) ;;
                 # A newer run has other files, so wait for this one.
-                *" .github/workflows/agentctl-release.yml")
-                  if [ "${run%% *}" != completed ]; then
-                    echo "::error::run ${id}, which built this tree, has not finished; re-run this job once it has"
-                    exit 1
-                  fi
+                *)
+                  echo "::error::run ${id}, which built this tree, has not finished; re-run this job once it has"
+                  exit 1
                   ;;
               esac
-            done < <(gh api "${artifacts}" --jq "${built} | sort_by(.created_at) | .[].workflow_run.id")
-          fi
-          if [ -z "${run_id}" ]; then
-            echo "::error::no successful run built ${VERSION} from this tree (${name})." \
-              "If main moved after the release pull request's checks ran, they built another tree." \
-              "Run this workflow on main by hand, which builds and publishes the release"
-            exit 1
+            done < <(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${name}&per_page=100" \
+              --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | .[].workflow_run.id')
+            if [ -z "${run_id}" ]; then
+              echo "::error::no successful run of pull request #${number} built ${VERSION} from this tree" \
+                "(${name}). If main moved after its checks ran, they built another tree." \
+                "Run this workflow on main by hand, which builds and publishes the release"
+              exit 1
+            fi
           fi
           echo "Publishing the release built in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
           {
