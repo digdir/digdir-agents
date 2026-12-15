@@ -55,6 +55,18 @@ struct Arguments {
     failed_update_reason: Option<String>,
 }
 
+impl Arguments {
+    /// The update the updater that started this GUI failed to install, and why.
+    ///
+    /// Reinstalling the version that runs stops the GUI too, and that version is no update to offer.
+    fn failed_update(&self) -> Option<(String, String)> {
+        self.failed_update
+            .clone()
+            .zip(self.failed_update_reason.clone())
+            .filter(|(version, _)| version != agent::build_version())
+    }
+}
+
 fn main() -> ExitCode {
     match run(&Arguments::parse()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -110,10 +122,7 @@ fn run(arguments: &Arguments) -> Result<(), String> {
             dev_url(origin, &url)
         );
     }
-    let failed_update = arguments
-        .failed_update
-        .clone()
-        .zip(arguments.failed_update_reason.clone());
+    let failed_update = arguments.failed_update();
     let settings = Arc::new(Settings::new(home, agentctl).with_failed_update(failed_update.clone()));
     let states = follow(&runtime, &core);
     let app = server::App {
@@ -222,4 +231,28 @@ fn follow(runtime: &tokio::runtime::Runtime, core: &agent::gui::CoreHandle) -> w
         }
     });
     states
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::Arguments;
+
+    fn failed(version: &str) -> Option<(String, String)> {
+        Arguments::parse_from([
+            "agent-gui",
+            "--failed-update",
+            version,
+            "--failed-update-reason",
+            "a session is working",
+        ])
+        .failed_update()
+    }
+
+    #[test]
+    fn a_failed_update_is_offered_again_unless_it_is_the_version_that_runs() {
+        assert_eq!(failed("v9.0.0"), Some(("v9.0.0".into(), "a session is working".into())));
+        assert_eq!(failed(agent::build_version()), None);
+    }
 }
