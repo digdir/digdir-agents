@@ -112,27 +112,36 @@ pub(crate) fn describe_agent_lines(agent: &Agent) -> Vec<String> {
     };
 
     let secrets = secret_sources(agent);
+    let agent_id = agent
+        .metadata
+        .agent_id
+        .as_ref()
+        .map_or_else(|| "-".into(), ToString::to_string);
 
     let mut lines = vec![
         format!("Name:       {}", agent.metadata.name),
+        format!("Agent ID:   {agent_id}"),
         format!("Generation: {}", agent.metadata.generation),
         format!("Run state:  {:?}", agent.spec.run_state()),
-        format!("Source:     {source}"),
+    ];
+    if agent.status.is_ephemeral() {
+        lines.push("Lifetime:   until its client is gone".to_owned());
+    }
+    lines.push(format!("Source:     {source}"));
+    lines.extend(
+        agent
+            .status
+            .bindings
+            .iter()
+            .map(|(target, source)| format!("Mounted:    {} at {}", source.display(), target.as_str())),
+    );
+    lines.extend([
         format!("Secrets:    {secrets}"),
         format!("Harnesses:  {}", format_harnesses(&agent.spec)),
         format!("Access:     {}", format_access(&agent.spec)),
         format!("Provider:   {provider}"),
         format!("Sandbox:    {sandbox}"),
-    ];
-    for (offset, (target, source)) in agent.status.bindings.iter().enumerate() {
-        lines.insert(
-            4 + offset,
-            format!("Mounted:    {} at {}", source.display(), target.as_str()),
-        );
-    }
-    if agent.status.is_ephemeral() {
-        lines.insert(3, "Lifetime:   until its client is gone".to_owned());
-    }
+    ]);
     if let Some(failure) = agent.status.failure {
         lines.push(format!("Failure:    {}", failure_kind(failure)));
     }
@@ -802,6 +811,52 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(written, [".", "./agents/desktop", "./agents/desktop/agent.nested.yaml"]);
+    }
+
+    #[test]
+    fn describe_shows_the_lifetime_after_the_run_state_and_the_mounts_after_the_source() {
+        let mut agent: Agent =
+            serde_yaml_ng::from_str(include_str!("../../../tests/fixtures/agent.yaml")).expect("fixture manifest");
+        agent.status.lifetime = Some(agent::Lifetime::Ephemeral);
+        agent.status.bindings = ["/work/a", "/work/b"]
+            .map(|target| (sandbox::SandboxPath::new(target), "/host".into()))
+            .into();
+
+        let lines = describe_agent_lines(&agent);
+        let fields = lines
+            .iter()
+            .filter_map(|line| line.split_once(':').map(|(field, _)| field))
+            .take(8)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            fields,
+            [
+                "Name",
+                "Agent ID",
+                "Generation",
+                "Run state",
+                "Lifetime",
+                "Source",
+                "Mounted",
+                "Mounted"
+            ],
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn describe_shows_the_agent_id() {
+        let mut agent: Agent =
+            serde_yaml_ng::from_str(include_str!("../../../tests/fixtures/agent.yaml")).expect("fixture manifest");
+        agent.metadata.agent_id = Some("38f41de4-6ff7-4679-ae46-678bc61e4dcb".parse().expect("Agent ID"));
+
+        let lines = describe_agent_lines(&agent);
+
+        assert!(
+            lines.contains(&"Agent ID:   38f41de4-6ff7-4679-ae46-678bc61e4dcb".to_owned()),
+            "{lines:#?}"
+        );
     }
 
     /// Pasted, every command `vnc-info` suggests reaches the agent's own home, not the default.

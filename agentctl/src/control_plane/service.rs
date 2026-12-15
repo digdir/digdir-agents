@@ -777,6 +777,7 @@ impl ControlPlane {
 /// mounts projected into status.
 pub(super) fn projected(record: AgentRecord) -> Agent {
     let mut agent = record.agent;
+    agent.metadata.agent_id = Some(record.id);
     agent.status.volumes = agent
         .spec
         .sandbox

@@ -3203,6 +3203,7 @@ pub(crate) mod tests {
             kind: agent::volumes::KIND.into(),
             metadata: agent::Metadata {
                 name: name.into(),
+                agent_id: None,
                 generation: 1,
                 deletion_timestamp: None,
                 restart_timestamp: None,

@@ -1016,6 +1016,63 @@ async fn the_host_disk_reports_the_space_last_measured() {
 }
 
 #[tokio::test(flavor = "local")]
+async fn an_agent_keeps_its_id_until_it_is_deleted_and_a_new_one_with_its_name_gets_another() {
+    let fixture = fixture();
+    let applied = fixture
+        .control_plane
+        .apply(apply_request("worker"))
+        .await
+        .expect("apply");
+    let id = applied.metadata.agent_id.expect("ID on the applied agent");
+    assert_eq!(id, stored(&fixture, "worker").await.id);
+    assert_eq!(
+        serde_json::to_value(&applied).expect("JSON")["metadata"]["agentId"],
+        id.to_string()
+    );
+
+    let mut changed = apply_request("worker");
+    changed.agent.spec.sandbox.resources.cpu = "3".parse().expect("CPU");
+    // An agent ID in a manifest is not the client's to choose, so apply ignores it as it ignores a generation.
+    changed.agent.metadata.agent_id = Some("00000000-0000-4000-8000-000000000000".parse().expect("Agent ID"));
+    let reapplied = fixture.control_plane.apply(changed).await.expect("reapply");
+    assert_eq!(reapplied.metadata.agent_id, Some(id));
+    assert_eq!(
+        stored(&fixture, "worker").await.agent.metadata.agent_id,
+        None,
+        "the manifest's ID is dropped, not only hidden behind agentd's"
+    );
+    assert_eq!(
+        fixture
+            .control_plane
+            .get("worker")
+            .await
+            .expect("get")
+            .metadata
+            .agent_id,
+        Some(id)
+    );
+    assert_eq!(
+        fixture.control_plane.list().await.expect("list")[0].metadata.agent_id,
+        Some(id)
+    );
+
+    fixture.control_plane.delete("worker").await.expect("delete");
+    reconcile(&fixture, "worker").await;
+    let recreated = fixture
+        .control_plane
+        .apply(apply_request("worker"))
+        .await
+        .expect("apply again");
+    let new_id = recreated.metadata.agent_id.expect("ID on the new agent");
+    assert_ne!(new_id, id);
+    assert_eq!(new_id, stored(&fixture, "worker").await.id);
+    assert!(
+        stored(&fixture, "worker").await.agent.metadata.agent_id.is_none(),
+        "the store keeps the id beside the agent, not in it"
+    );
+}
+
+#[tokio::test(flavor = "local")]
 async fn lists_agents_and_resolves_the_nearest_unique_source_directory() {
     let fixture = fixture();
     let root = std::env::temp_dir().join("agent-platform-sources");
