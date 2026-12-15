@@ -190,13 +190,14 @@ pub(crate) fn agents_table(agents: &[Agent], wide: bool) -> Vec<String> {
     let rows = agents
         .iter()
         .map(|agent| {
-            let ready = agent.status.ready_condition();
-            let ready_value = ready.map_or("Unknown", |condition| condition_status(condition.status));
-            let status = if agent.metadata.deletion_timestamp.is_some() {
-                "Terminating"
+            // READY follows the phase, so it cannot say True beside a STATUS such as Terminating.
+            let phase = agent.phase();
+            let ready_value = if phase == agent::AgentPhase::Ready {
+                "True"
             } else {
-                ready.map_or("Pending", |condition| condition.reason.as_str())
+                "False"
             };
+            let status = phase.as_str();
             let provider = agent
                 .status
                 .sandbox
@@ -811,6 +812,32 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(written, [".", "./agents/desktop", "./agents/desktop/agent.nested.yaml"]);
+    }
+
+    #[test]
+    fn get_agents_says_ready_only_in_the_ready_phase() {
+        let mut agent: Agent =
+            serde_yaml_ng::from_str(include_str!("../../../tests/fixtures/agent.yaml")).expect("fixture manifest");
+        agent.status.observed_generation = agent.metadata.generation;
+        agent.status.conditions = vec![agent::Condition {
+            kind: agent::Condition::READY.into(),
+            status: agent::ConditionStatus::True,
+            reason: "SandboxReady".into(),
+            message: String::new(),
+            last_transition_time: None,
+        }];
+        let mut terminating = agent.clone();
+        terminating.metadata.deletion_timestamp = Some(time::OffsetDateTime::now_utc());
+        // A newer agentd knows better than this build's reading of the conditions.
+        let mut unknown = agent.clone();
+        unknown.status.phase = Some(agent::AgentPhase::Unknown);
+
+        let lines = agents_table(&[agent, terminating, unknown], false);
+        let columns = |line: &String| line.split_whitespace().take(3).map(str::to_owned).collect::<Vec<_>>();
+
+        assert_eq!(columns(&lines[1]), ["minimal", "True", "Ready"], "{lines:#?}");
+        assert_eq!(columns(&lines[2]), ["minimal", "False", "Terminating"], "{lines:#?}");
+        assert_eq!(columns(&lines[3]), ["minimal", "False", "Unknown"], "{lines:#?}");
     }
 
     #[test]

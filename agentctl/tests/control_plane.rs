@@ -1073,6 +1073,42 @@ async fn an_agent_keeps_its_id_until_it_is_deleted_and_a_new_one_with_its_name_g
 }
 
 #[tokio::test(flavor = "local")]
+async fn every_resource_carries_the_phase_and_the_store_keeps_none() {
+    let fixture = fixture();
+    let applied = fixture
+        .control_plane
+        .apply(apply_request("worker"))
+        .await
+        .expect("apply");
+    assert_eq!(applied.status.phase, Some(agent::AgentPhase::Pending));
+
+    reconcile(&fixture, "worker").await;
+    let ready = fixture.control_plane.get("worker").await.expect("get");
+    assert_eq!(ready.status.phase, Some(agent::AgentPhase::Ready));
+    assert_eq!(
+        fixture.control_plane.list().await.expect("list")[0].status.phase,
+        Some(agent::AgentPhase::Ready)
+    );
+    assert_eq!(stored(&fixture, "worker").await.agent.status.phase, None);
+
+    fixture
+        .control_plane
+        .set_run_state("worker", agent::RunState::Stopped)
+        .await
+        .expect("stop");
+    assert_eq!(
+        fixture.control_plane.get("worker").await.expect("get").status.phase,
+        Some(agent::AgentPhase::Stopping)
+    );
+
+    fixture.control_plane.delete("worker").await.expect("delete");
+    assert_eq!(
+        fixture.control_plane.get("worker").await.expect("get").status.phase,
+        Some(agent::AgentPhase::Terminating)
+    );
+}
+
+#[tokio::test(flavor = "local")]
 async fn lists_agents_and_resolves_the_nearest_unique_source_directory() {
     let fixture = fixture();
     let root = std::env::temp_dir().join("agent-platform-sources");
@@ -3429,6 +3465,29 @@ async fn provisioning_is_projected_but_not_stored_and_omitted_after_success() {
         changes.revision(),
         revision,
         "a resync that changes nothing wakes no watcher"
+    );
+}
+
+#[tokio::test(flavor = "local")]
+async fn an_apply_during_a_pass_answers_with_the_phase_a_get_does() {
+    let store = Rc::new(memory::InMemoryAgentStore::new());
+    let provisioning = ProvisioningState::default();
+    let control_plane = ControlPlane::new(store.clone(), Rc::new(NotificationCounter::default()))
+        .with_provisioning(provisioning.clone());
+    control_plane.apply(apply_request("worker")).await.expect("apply");
+    let id = store.get_by_name("worker").await.expect("stored agent").id;
+    let pass = SandboxObserver::new(id, provisioning);
+    let _phase = pass.reporter().start_phase(agent::progress::SETUP).await;
+
+    let mut changed = apply_request("worker");
+    changed.agent.spec.sandbox.resources.cpu = "3".parse().expect("CPU");
+    let applied = control_plane.apply(changed).await.expect("apply a change");
+
+    assert_eq!(applied.metadata.generation, 2);
+    assert_eq!(applied.status.phase, Some(agent::AgentPhase::Provisioning));
+    assert_eq!(
+        control_plane.get("worker").await.expect("get").status.phase,
+        applied.status.phase
     );
 }
 
