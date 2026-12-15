@@ -130,21 +130,23 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   # A release from before the GUI, installed over it, takes the GUI away.
   AGENT_VERSION="${old_version}"
   AGENT_LOCAL_ARCHIVE="$(cygpath -w "${old_archive}")"
-  # Windows does not replace a running program, so while the GUI runs, here a stand-in at its path, the install
-  # changes nothing.
+  # While the GUI runs, here a stand-in at its path, the install changes nothing. The stand-in is started through a
+  # junction, as a program can be started by any of the paths that lead to it.
   cp /c/Windows/System32/PING.EXE "${standalone_root}/bin/agent-gui.exe"
-  "${standalone_root}/bin/agent-gui.exe" -n 120 127.0.0.1 >/dev/null &
+  cmd //c mklink //J "$(cygpath -w "${standalone_root}/elsewhere")" "$(cygpath -w "${standalone_root}/bin")" >/dev/null
+  "${standalone_root}/elsewhere/agent-gui.exe" -n 120 127.0.0.1 >/dev/null &
   sleep 2
-  if pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)"; then
+  if pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)" 2>"${files_root}/running.log"; then
     echo "the standalone install replaced programs while the GUI ran" >&2
     exit 1
   fi
+  grep -q "agent-gui.exe in" "${files_root}/running.log"
+  test ! -e "${standalone_root}/bin/agent-gui.exe.old"
   test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${target_version}"
   test -e "${standalone_root}/bin/agent-gui.exe"
   # shellcheck disable=SC2016 # PowerShell expands its own environment variables.
-  pwsh -NoProfile -Command '
-    $gui = Join-Path $env:AGENT_INSTALL_DIR "agent-gui.exe"
-    Get-Process | Where-Object { $_.Path -ieq $gui } | Stop-Process -Force -PassThru | Wait-Process
+  STAND_IN="$(cygpath -w "${standalone_root}/elsewhere/agent-gui.exe")" pwsh -NoProfile -Command '
+    Get-Process | Where-Object { $_.Path -ieq $env:STAND_IN } | Stop-Process -Force -PassThru | Wait-Process
   '
   # Nor while another install to the same folder runs, here a stand-in that holds its lock for a while.
   # shellcheck disable=SC2016 # PowerShell expands its own variables.
