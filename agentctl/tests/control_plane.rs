@@ -1033,6 +1033,11 @@ async fn an_agent_keeps_its_uid_until_it_is_deleted_and_a_new_one_with_its_name_
     let reapplied = fixture.control_plane.apply(changed).await.expect("reapply");
     assert_eq!(reapplied.metadata.uid, Some(uid));
     assert_eq!(
+        stored(&fixture, "worker").await.agent.metadata.uid,
+        None,
+        "the manifest's uid is dropped, not only hidden behind agentd's"
+    );
+    assert_eq!(
         fixture.control_plane.get("worker").await.expect("get").metadata.uid,
         Some(uid)
     );
