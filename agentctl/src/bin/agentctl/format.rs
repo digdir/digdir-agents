@@ -112,15 +112,15 @@ pub(crate) fn describe_agent_lines(agent: &Agent) -> Vec<String> {
     };
 
     let secrets = secret_sources(agent);
-    let uid = agent
+    let agent_id = agent
         .metadata
-        .uid
+        .agent_id
         .as_ref()
         .map_or_else(|| "-".into(), ToString::to_string);
 
     let mut lines = vec![
         format!("Name:       {}", agent.metadata.name),
-        format!("UID:        {uid}"),
+        format!("Agent ID:   {agent_id}"),
         format!("Generation: {}", agent.metadata.generation),
         format!("Run state:  {:?}", agent.spec.run_state()),
     ];
@@ -833,7 +833,7 @@ mod tests {
             fields,
             [
                 "Name",
-                "UID",
+                "Agent ID",
                 "Generation",
                 "Run state",
                 "Lifetime",
@@ -846,15 +846,15 @@ mod tests {
     }
 
     #[test]
-    fn describe_shows_the_uid() {
+    fn describe_shows_the_agent_id() {
         let mut agent: Agent =
             serde_yaml_ng::from_str(include_str!("../../../tests/fixtures/agent.yaml")).expect("fixture manifest");
-        agent.metadata.uid = Some("38f41de4-6ff7-4679-ae46-678bc61e4dcb".parse().expect("Agent ID"));
+        agent.metadata.agent_id = Some("38f41de4-6ff7-4679-ae46-678bc61e4dcb".parse().expect("Agent ID"));
 
         let lines = describe_agent_lines(&agent);
 
         assert!(
-            lines.contains(&"UID:        38f41de4-6ff7-4679-ae46-678bc61e4dcb".to_owned()),
+            lines.contains(&"Agent ID:   38f41de4-6ff7-4679-ae46-678bc61e4dcb".to_owned()),
             "{lines:#?}"
         );
     }

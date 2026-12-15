@@ -85,7 +85,7 @@ pub(crate) fn volume_request(name: &str, source: PathBuf) -> ApplyVolumeRequest 
             kind: agent::volumes::KIND.into(),
             metadata: agent::Metadata {
                 name: name.into(),
-                uid: None,
+                agent_id: None,
                 generation: 0,
                 deletion_timestamp: None,
                 restart_timestamp: None,
@@ -330,19 +330,19 @@ async fn applying_a_source_that_matches_the_latest_revision_again_clears_a_faile
     assert_eq!(copies(&restored), (vec![1], None));
 }
 
-/// Volumes share their metadata type with agents, whose uid only agentd sets.
+/// Volumes share their metadata type with agents, whose ID only agentd sets.
 #[tokio::test(flavor = "local")]
-async fn a_volume_does_not_keep_a_uid_from_its_manifest() {
+async fn a_volume_does_not_keep_an_agent_id_from_its_manifest() {
     let fixture = volume_fixture();
-    let temporary = TempDirectory::new("volume-uid");
+    let temporary = TempDirectory::new("volume-agent-id");
     std::fs::create_dir_all(temporary.path().join("docs")).expect("source");
     let mut request = volume_request("docs", temporary.path().join("docs"));
-    request.volume.metadata.uid = Some("38f41de4-6ff7-4679-ae46-678bc61e4dcb".parse().expect("Agent ID"));
+    request.volume.metadata.agent_id = Some("38f41de4-6ff7-4679-ae46-678bc61e4dcb".parse().expect("Agent ID"));
 
     let applied = fixture.service.apply(request).await.expect("apply");
 
-    assert_eq!(applied.metadata.uid, None);
-    assert_eq!(fixture.service.get("docs").await.expect("get").metadata.uid, None);
+    assert_eq!(applied.metadata.agent_id, None);
+    assert_eq!(fixture.service.get("docs").await.expect("get").metadata.agent_id, None);
 }
 
 /// Two folders can declare a volume with the same name, such as `docs` in two repositories. The
