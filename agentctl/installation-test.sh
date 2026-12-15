@@ -134,7 +134,11 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   # junction, as a program can be started by any of the paths that lead to it.
   cp /c/Windows/System32/PING.EXE "${standalone_root}/bin/agent-gui.exe"
   cmd //c mklink //J "$(cygpath -w "${standalone_root}/elsewhere")" "$(cygpath -w "${standalone_root}/bin")" >/dev/null
-  "${standalone_root}/elsewhere/agent-gui.exe" -n 120 127.0.0.1 >/dev/null &
+  # PowerShell starts it, since Git Bash may follow the junction itself.
+  # shellcheck disable=SC2016 # PowerShell expands its own environment variables.
+  STAND_IN="$(cygpath -w "${standalone_root}/elsewhere/agent-gui.exe")" pwsh -NoProfile -Command '
+    Start-Process -FilePath $env:STAND_IN -ArgumentList "-n", "120", "127.0.0.1" -WindowStyle Hidden
+  '
   sleep 2
   if pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)" 2>"${files_root}/running.log"; then
     echo "the standalone install replaced programs while the GUI ran" >&2
@@ -144,10 +148,7 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   test ! -e "${standalone_root}/bin/agent-gui.exe.old"
   test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${target_version}"
   test -e "${standalone_root}/bin/agent-gui.exe"
-  # shellcheck disable=SC2016 # PowerShell expands its own environment variables.
-  STAND_IN="$(cygpath -w "${standalone_root}/elsewhere/agent-gui.exe")" pwsh -NoProfile -Command '
-    Get-Process | Where-Object { $_.Path -ieq $env:STAND_IN } | Stop-Process -Force -PassThru | Wait-Process
-  '
+  pwsh -NoProfile -Command 'Get-Process -Name agent-gui | Stop-Process -Force -PassThru | Wait-Process'
   # Nor while another install to the same folder runs, here a stand-in that holds its lock for a while.
   # shellcheck disable=SC2016 # PowerShell expands its own variables.
   pwsh -NoProfile -Command '
@@ -165,8 +166,32 @@ if [ "${RUNNER_OS:-}" = "Windows" ]; then
   grep -q "Another install" "${files_root}/beside.log"
   test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${target_version}"
   wait "${install_stand_in}"
-  pwsh -NoProfile -File "$(cygpath -w agentctl/install.ps1)"
+  # No GUI starts once the install has looked for one. This tries to start the stand-in when the install has copied its
+  # first program, which it does after it looked.
+  # shellcheck disable=SC2016 # PowerShell expands its own variables.
+  INSTALLER="$(cygpath -w agentctl/install.ps1)" pwsh -NoProfile -Command '
+    $ErrorActionPreference = "Stop"
+    $global:Tried = $false
+    $global:Started = $false
+    function global:Copy-Item {
+      Microsoft.PowerShell.Management\Copy-Item @args
+      if ($global:Tried -or "$args" -notlike "*.exe.new*") { return }
+      $global:Tried = $true
+      $gui = Join-Path $env:AGENT_INSTALL_DIR "agent-gui.exe"
+      try {
+        $started = Start-Process -FilePath $gui -ArgumentList "-n", "120", "127.0.0.1" -WindowStyle Hidden -PassThru
+      } catch {
+        return
+      }
+      $global:Started = $true
+      $started | Stop-Process -Force
+    }
+    & $env:INSTALLER
+    if (-not $global:Tried) { throw "the install copied no program, so this tried to start no GUI" }
+    if ($global:Started) { throw "a GUI started while the standalone install replaced its programs" }
+  '
   test ! -e "${standalone_root}/bin/agent-gui.exe"
+  test ! -e "${standalone_root}/bin/agent-gui.exe.old"
   test "$("${standalone_root}/bin/agentctl.exe" --version | tr -d '\r')" = "agentctl ${old_version}"
   unset AGENT_INSTALL_MODE
 

@@ -69,6 +69,7 @@ $Temporary = Join-Path ([System.IO.Path]::GetTempPath()) ("agentctl-install-" + 
 $SourceRelease = Join-Path $Temporary "release"
 New-Item -ItemType Directory -Path $Temporary | Out-Null
 $InstallLock = $null
+$HeldPrograms = @()
 try {
     $ReleasesDirectory = Join-Path $InstallRoot "releases"
     $Target = Join-Path $ReleasesDirectory "$Version-$Platform"
@@ -154,17 +155,18 @@ try {
             # Windows lets a running program be renamed but not deleted, so one set aside would go on running beside
             # the new programs, which refuse to work with a program of another release. So nothing changes while one of
             # them runs. No one may write to a running program, which tells it apart however the path it was started by
-            # is spelled. This waits until everything is downloaded, so that little time is left for one to start.
-            $Running = @("agentctl.exe", "agentd.exe", "agent-gui.exe") | Where-Object {
-                $Destination = Join-Path $BinDirectory $_
-                if (-not (Test-Path $Destination -PathType Leaf)) { return $false }
+            # is spelled. Nor does Windows start a program that is open for writing, so each stays open until it is
+            # replaced, and none starts meanwhile. Sharing it for deletion lets it be renamed all the same.
+            $Running = @()
+            foreach ($Program in @("agentctl.exe", "agentd.exe", "agent-gui.exe")) {
+                $Destination = Join-Path $BinDirectory $Program
+                if (-not (Test-Path $Destination -PathType Leaf)) { continue }
                 try {
-                    [IO.File]::Open($Destination, "Open", "Write", "ReadWrite, Delete").Dispose()
-                    $false
+                    $HeldPrograms += [IO.File]::Open($Destination, "Open", "Write", "ReadWrite, Delete")
                 } catch [System.IO.IOException] {
                     # Only a sharing violation, error 32, is the program being in use. Any other failure says why itself.
                     if (($_.Exception.GetBaseException().HResult -band 0xFFFF) -ne 32) { throw }
-                    $true
+                    $Running += $Program
                 }
             }
             if ($Running) {
@@ -209,6 +211,8 @@ try {
                     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.new")
                 }
             }
+            # Windows deletes a file only once no one has it open.
+            foreach ($Held in $HeldPrograms) { $Held.Dispose() }
             # Only once every program is in place, so that a failure keeps the copies it set aside.
             foreach ($Binary in $Binaries + $Stale) {
                 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $BinDirectory "$Binary.old")
@@ -236,6 +240,7 @@ try {
     Invoke-Completion $Journal
 } finally {
     # Also when the install fails, as in a PowerShell session that runs it again once the person has seen why.
+    foreach ($Held in $HeldPrograms) { $Held.Dispose() }
     if ($InstallLock) { $InstallLock.Dispose() }
     if (Test-Path $Temporary) { Remove-Item -Recurse -Force $Temporary }
 }
