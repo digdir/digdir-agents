@@ -64,6 +64,14 @@ describe("Agents", () => {
     restart.mockRestore();
   });
 
+  it("offers neither Restart nor Stop for an agent being deleted, which agentd refuses", () => {
+    const deleting = { ...returning.agents[0], phase: "terminating" as const, label: "Deleting" };
+    render(<Agents state={{ ...returning, agents: [deleting] }} shell={shell()} />);
+    expect(screen.getByText("Show log")).toBeTruthy();
+    expect(screen.queryByText("Restart")).toBeNull();
+    expect(screen.queryByText("Stop")).toBeNull();
+  });
+
   it("says that a stopped agent's sessions start with it, and offers no terminal", async () => {
     render(<Agents state={returning} shell={shell()} />);
     await userEvent.click(screen.getByRole("button", { name: "Show details of notes" }));

@@ -137,6 +137,8 @@ export function Agents(props: {
           // An agent that needs attention opens to say why, and the button closes it like any other.
           const expanded = open.has(agent.name) !== (agent.tone === "danger");
           const busy = BUSY.has(agent.phase);
+          // One being deleted may still be asked to run, but agentd changes nothing about it any more.
+          const stoppable = agent.wantsRunning && agent.phase !== "terminating";
           const toggle = () =>
             setOpen((shown) => {
               const next = new Set(shown);
@@ -182,11 +184,11 @@ export function Agents(props: {
                   icon
                   items={[
                     // An agent that is not responding is the one to restart, so this does not wait for it to be ready.
-                    agent.wantsRunning && {
+                    stoppable && {
                       label: "Restart",
                       onSelect: () => void act(() => api.restart(agent.name)),
                     },
-                    agent.wantsRunning && { label: "Stop", onSelect: () => void act(() => api.stop(agent.name)) },
+                    stoppable && { label: "Stop", onSelect: () => void act(() => api.stop(agent.name)) },
                     { label: "Show log", onSelect: () => setAsking({ kind: "log", agent: agent.name }) },
                     {
                       label: "Delete",
