@@ -57,7 +57,7 @@ pub fn read(agent: &Agent) -> Reading<'_> {
         AgentPhase::Terminating => reading(Detail::None, agent.metadata.deletion_timestamp),
         AgentPhase::Stopped => reading(Detail::None, entered),
         // Starting a stopped sandbox shows the pass; a sandbox that is up but not ready yet says why.
-        AgentPhase::Starting if ready.is_some_and(|ready| !starting(ready)) => failed(message(), entered),
+        AgentPhase::Starting if ready.is_some_and(|ready| !ready.records_start()) => failed(message(), entered),
         // A retry under way shows its pass, and between retries the last failure says why.
         AgentPhase::Retrying if pass.is_none() => failed(message(), entered),
         AgentPhase::Starting | AgentPhase::Stopping | AgentPhase::Restarting | AgentPhase::Retrying => {
@@ -80,11 +80,6 @@ pub fn read(agent: &Agent) -> Reading<'_> {
             reading(detail, entered)
         }
     }
-}
-
-/// Whether a `Ready` condition records a start under way, or a stop that a start comes after.
-fn starting(ready: &Condition) -> bool {
-    [Condition::REASON_STARTING, Condition::REASON_STOPPED].contains(&ready.reason.as_str())
 }
 
 /// The agent's pass while it is running.

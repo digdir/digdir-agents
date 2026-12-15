@@ -218,11 +218,8 @@ impl Agent {
         } else if self.restart_pending() {
             failure.is_none().then_some(AgentPhase::Restarting)
         } else {
-            // A running agent recorded stopped, as a start or a restart leaves it, starts next.
             ready
-                .is_some_and(|ready| {
-                    [Condition::REASON_STARTING, Condition::REASON_STOPPED].contains(&ready.reason.as_str())
-                })
+                .is_some_and(Condition::records_start)
                 .then_some(AgentPhase::Starting)
         };
         if let Some(phase) = changing {
@@ -1611,6 +1608,12 @@ impl Condition {
     #[must_use]
     pub fn any_ready(conditions: &[Self]) -> bool {
         Self::find_ready(conditions).is_some_and(|condition| condition.status == ConditionStatus::True)
+    }
+
+    /// Returns whether this `Ready` condition of an agent asked to run records its sandbox starting. One recorded
+    /// stopped, as a start or a restart leaves it, starts next.
+    pub(crate) fn records_start(&self) -> bool {
+        [Self::REASON_STARTING, Self::REASON_STOPPED].contains(&self.reason.as_str())
     }
 
     /// The conditions saying that a ready agent works without something it needs, such as its
