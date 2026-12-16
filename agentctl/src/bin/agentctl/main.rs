@@ -751,7 +751,30 @@ enum GithubCommand {
     },
 }
 
+/// A Windows main thread has 1 MiB, where Linux and macOS give it 8 MiB, and parsing agentctl's
+/// command line alone comes close to 1 MiB in a debug build. So agentctl runs on a thread with the
+/// same 8 MiB on every platform, as agentd does. The pages are committed only as they are used.
+const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "this thread runs all of agentctl in place of the main thread, not blocking work to hand to `common::blocking`"
+)]
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("agentctl".into())
+        .stack_size(STACK_SIZE)
+        .spawn(run_process)
+    {
+        Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(error) => {
+            eprintln!("agentctl: could not start: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_process() -> ExitCode {
     if launch::as_browser(|name| std::env::var_os(name)) {
         return open_argument();
     }
