@@ -1,6 +1,6 @@
 //! Ed25519 key pairs in OpenSSH encoding.
 
-use ssh_key::{Algorithm, LineEnding, PrivateKey, rand_core::OsRng};
+use ssh_key::{Algorithm, LineEnding, PrivateKey, getrandom::SysRng, rand_core::UnwrapErr};
 use zeroize::Zeroizing;
 
 use crate::Error;
@@ -20,7 +20,8 @@ impl KeyPair {
     ///
     /// Returns an error when the key cannot be generated or encoded.
     pub fn generate_ed25519(comment: &str) -> Result<Self, Error> {
-        let mut key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).map_err(|error| key_error(&error))?;
+        let mut key =
+            PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).map_err(|error| key_error(&error))?;
         key.set_comment(comment);
         Self::from_private(&key)
     }
