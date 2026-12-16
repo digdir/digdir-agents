@@ -7,7 +7,7 @@ mod attach;
 mod sign_in;
 
 pub use attach::{AttachFrontend, attach_session};
-pub use sign_in::{SignInFailure, SignInFrontend, sign_in};
+pub use sign_in::{Issued, SignInFailure, SignInFrontend, device_sign_in, sign_in};
 
 /// Why a program's stream failed that agentd ended as only a sign-in's ends.
 pub const AS_A_SIGN_IN: &str = "agentd ended the program as a sign-in";

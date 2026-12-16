@@ -5,15 +5,19 @@
 //! acts as and when it expires. The token stays in the host's secret store. What is listed and
 //! returned about it never contains it.
 
+pub mod device;
+#[cfg(test)]
+pub(crate) mod fake;
 mod inspect;
 mod sign_in;
+mod summary;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub use inspect::SCOPES;
 pub(crate) use sign_in::DEFINITION as SIGN_IN_DEFINITION;
-pub use sign_in::{REVOKE_PAGE as SIGN_IN_REVOKE_PAGE, sandbox_sign_in};
+pub use sign_in::{REVOKE_PAGE as SIGN_IN_REVOKE_PAGE, is_device_page, sandbox_sign_in};
 
 use crate::{
     Error,
@@ -498,53 +502,13 @@ mod tests {
 
     use sandbox::secret_store::{SecretReference, SecretStore as _};
     use tempfile::TempDir;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    use super::*;
-
-    /// One canned answer of the fake GitHub API: the status line, extra headers each ending in
-    /// CRLF, and the body.
-    struct Answer {
-        status: &'static str,
-        headers: &'static str,
-        body: &'static str,
-    }
-
-    const BOT: Answer = Answer {
-        status: "200 OK",
-        headers: "",
-        body: r#"{"login":"digdir-bot","id":42,"name":"Digdir Bot","email":"bot@example.com"}"#,
+    use super::{
+        fake::{Answer, ok, serve},
+        *,
     };
 
-    /// Answers every request with `answer` until the test ends, returning the API base URL and
-    /// every request received. Tests never reach the real GitHub.
-    async fn serve(answer: Answer) -> (String, Rc<RefCell<Vec<String>>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind API endpoint");
-        let api = format!("http://{}", listener.local_addr().expect("local address"));
-        let requests = Rc::new(RefCell::new(Vec::new()));
-        let seen = requests.clone();
-        tokio::task::spawn_local(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut chunk = [0_u8; 4_096];
-                let read = stream.read(&mut chunk).await.unwrap_or_default();
-                seen.borrow_mut()
-                    .push(String::from_utf8_lossy(&chunk[..read]).into_owned());
-                let Answer { status, headers, body } = answer;
-                let _ = stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await;
-            }
-        });
-        (api, requests)
-    }
+    const BOT: Answer = ok(r#"{"login":"digdir-bot","id":42,"name":"Digdir Bot","email":"bot@example.com"}"#);
 
     struct Fixture {
         _directory: TempDir,

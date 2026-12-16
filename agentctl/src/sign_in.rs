@@ -133,7 +133,7 @@ impl Shown {
 
 /// Whether a link the sign-in printed, as a terminal `hyperlinked` one or not, is one of its own
 /// sign-in pages.
-type OpensLink = fn(&reqwest::Url, bool) -> bool;
+pub type OpensLink = fn(&reqwest::Url, bool) -> bool;
 
 /// Reads a finished sign-in's credential from its terminal output and its artifact.
 type ReadCredential = fn(&[u8], Option<&[u8]>) -> Result<Zeroizing<String>, Error>;
@@ -174,45 +174,51 @@ impl SandboxSignIn {
     }
 
     /// The sign-in pages that the sign-in's terminal `output` links to, for the host to open in a
-    /// browser.
-    ///
-    /// Only the pages the sign-in names as its own count, so a program cannot send the person's
-    /// browser to another site. What a page is asked for, in its query, is the program's.
-    ///
-    /// Call it again as output arrives: it returns every link so far, so the caller remembers
-    /// which it has opened, and leaves out a link until the output shows where it ends.
+    /// browser, as [`links`] finds them among those the sign-in names as its own.
     #[must_use]
     pub fn links(&self, output: &[u8]) -> Vec<reqwest::Url> {
-        let (text, hyperlinks) = terminal_text(output);
-        let mut candidates = Vec::<&str>::new();
-        for (start, _) in text.windows(8).enumerate().filter(|(_, window)| *window == b"https://") {
-            let rest = &text[start..];
-            let Some(end) = rest.iter().position(|&byte| !url_byte(byte)) else {
-                continue;
-            };
-            let link = std::str::from_utf8(&rest[..end])
-                .unwrap_or_default()
-                .trim_end_matches(['.', ',', ':', ';', '!', '?']);
-            if !candidates.contains(&link) {
-                candidates.push(link);
-            }
-        }
-        // A terminal wraps a long link over lines, which cuts its text short. Its hyperlink, when the
-        // program prints one, holds all of it, so a link that another one starts with is cut short.
-        candidates
-            .iter()
-            .filter(|link| {
-                !candidates
-                    .iter()
-                    .any(|other| other.len() > link.len() && other.starts_with(**link))
-            })
-            .filter_map(|link| {
-                let url = reqwest::Url::parse(link).ok()?;
-                let hyperlinked = hyperlinks.contains(&link.as_bytes());
-                (self.opens)(&url, hyperlinked).then_some(url)
-            })
-            .collect()
+        links(output, self.opens)
     }
+}
+
+/// The sign-in pages that a sign-in's terminal `output` links to, for the host to open in a browser.
+///
+/// Only the pages `opens` names as the sign-in's own count, so a sign-in cannot send the person's browser to another
+/// site. What a page is asked for, in its query, is the sign-in's.
+///
+/// Call it again as output arrives: it returns every link so far, so the caller remembers which it has opened, and
+/// leaves out a link until the output shows where it ends.
+#[must_use]
+pub fn links(output: &[u8], opens: OpensLink) -> Vec<reqwest::Url> {
+    let (text, hyperlinks) = terminal_text(output);
+    let mut candidates = Vec::<&str>::new();
+    for (start, _) in text.windows(8).enumerate().filter(|(_, window)| *window == b"https://") {
+        let rest = &text[start..];
+        let Some(end) = rest.iter().position(|&byte| !url_byte(byte)) else {
+            continue;
+        };
+        let link = std::str::from_utf8(&rest[..end])
+            .unwrap_or_default()
+            .trim_end_matches(['.', ',', ':', ';', '!', '?']);
+        if !candidates.contains(&link) {
+            candidates.push(link);
+        }
+    }
+    // A terminal wraps a long link over lines, which cuts its text short. Its hyperlink, when the
+    // program prints one, holds all of it, so a link that another one starts with is cut short.
+    candidates
+        .iter()
+        .filter(|link| {
+            !candidates
+                .iter()
+                .any(|other| other.len() > link.len() && other.starts_with(**link))
+        })
+        .filter_map(|link| {
+            let url = reqwest::Url::parse(link).ok()?;
+            let hyperlinked = hyperlinks.contains(&link.as_bytes());
+            opens(&url, hyperlinked).then_some(url)
+        })
+        .collect()
 }
 
 /// The text of the artifact a sign-in of `service` leaves its credential in.
