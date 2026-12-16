@@ -35,6 +35,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 ### Fixed
 
+- On macOS, agents created by 0.1.0-preview.13 or earlier start again after an upgrade, instead of `agentctl start` waiting until it times out with `macOS legacy storage requires explicit maintenance recovery`. ([#666](https://github.com/digdir/digdir-agents/pull/666))
 - An agent that waited for a volume shows `Provisioning` and its progress in `agentctl tui` once the volume is there, instead of `Waiting` or `Failed` until the agent is ready. ([#409](https://github.com/digdir/digdir-agents/pull/409))
 - On Windows, the mouse, keys with modifiers such as `Ctrl+←`, function keys, Insert and the keypad reach the program in a terminal you open in an agent, such as with `agentctl attach` or `agentctl exec -it`. The mouse wheel scrolls tmux back, and programs like htop and Midnight Commander take clicks. ([#634](https://github.com/digdir/digdir-agents/issues/634))
 - `agentctl prompt`, and `p` in `agentctl tui`, wait for a session that is still resuming and then deliver the prompt, instead of failing with `its harness is resuming`. ([#518](https://github.com/digdir/digdir-agents/issues/518))

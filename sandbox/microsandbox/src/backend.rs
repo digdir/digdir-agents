@@ -386,10 +386,13 @@ impl MicrosandboxProvider {
                 self.client.ensure_installed().await?;
                 if running {
                     modification = modification.next_start();
+                } else {
+                    self.recover_legacy_storage(&record.runtime_name).await?;
                 }
                 Box::pin(modification.apply()).await.map_err(error::microsandbox)?;
                 if running {
                     stop_runtime(&handle, &record.runtime_name).await?;
+                    self.recover_legacy_storage(&record.runtime_name).await?;
                 }
                 // Recorded once no VM runs without the change, and before the
                 // start, so that a failed start leaves the record matching
@@ -463,6 +466,7 @@ impl MicrosandboxProvider {
             Some(handle) => {
                 converge_next_start(&record, &handle).await?;
                 let step = progress.start_step(START_RUNTIME).await;
+                self.recover_legacy_storage(&record.runtime_name).await?;
                 let running = handle.start_detached().await.map_err(error::microsandbox)?;
                 step.complete().await;
                 running
@@ -498,6 +502,31 @@ impl MicrosandboxProvider {
         self.state.remove_sandbox(&record).await?;
         self.images.remove_unused().await;
         Ok(())
+    }
+
+    /// Moves a stopped VM's disks to the storage layout that Microsandbox 0.7.14 introduced, so
+    /// that the VM can boot and its root disk can grow. VMs created by an earlier Microsandbox
+    /// still have the old layout. Microsandbox moves them itself when the VM boots, except on
+    /// macOS, where it first needs the caller to promise that no older runtime, in any
+    /// Microsandbox home, can still write these disks. It cannot check that itself, because old
+    /// snapshots may have left a VM in another home with a path into them.
+    ///
+    /// This Provider can promise it. It never snapshots or forks a VM, so a VM's disks are written
+    /// only by that VM, and Microsandbox refuses to move them while its process is still alive.
+    /// Disks already in the new layout are left as they are.
+    async fn recover_legacy_storage(&self, runtime_name: &str) -> Result<(), Error> {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let options = microsandbox::sandbox::StorageRecoveryOptions {
+            legacy_writers_stopped: true,
+            ..Default::default()
+        };
+        self.client
+            .scope(Box::pin(microsandbox::Sandbox::recover_storage(runtime_name, options)))
+            .await
+            .map(drop)
+            .map_err(error::microsandbox)
     }
 
     /// Tells Microsandbox whether this runtime must start under host network
