@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 
 /// Control API version, independent of the JSON-RPC envelope.
-pub const PROTOCOL_VERSION: &str = "v7";
+pub const PROTOCOL_VERSION: &str = "v8";
 pub(crate) const JSON_RPC_VERSION: &str = "2.0";
 
 pub(crate) const METHOD_APPLY: &str = "agents.v1.apply";
@@ -30,6 +30,7 @@ pub(crate) const METHOD_AUTH_LOGOUT: &str = "authentication.v1.logout";
 pub(crate) const METHOD_AUTH_LOGINS: &str = "authentication.v1.logins";
 pub(crate) const METHOD_AUTH_SIGN_IN_AGENT: &str = "authentication.v1.signInAgent";
 pub(crate) const METHOD_AUTH_SIGN_IN: &str = "authentication.v1.signIn";
+pub(crate) const METHOD_AUTH_DEVICE_SIGN_IN: &str = "authentication.v1.deviceSignIn";
 pub(crate) const METHOD_ACCOUNT_LOGIN: &str = "accounts.v1.login";
 pub(crate) const METHOD_ACCOUNT_LOGOUT: &str = "accounts.v1.logout";
 pub(crate) const METHOD_ACCOUNT_LIST: &str = "accounts.v1.list";
@@ -369,6 +370,20 @@ pub(crate) struct SignInParams {
     /// The agent the sign-in runs in, which the client ran with [`METHOD_AUTH_SIGN_IN_AGENT`].
     pub agent: String,
     pub keep: crate::sign_in::Keep,
+    pub size: TerminalSizeParams,
+}
+
+/// A sign-in to a GitHub App with its device flow, which agentd runs itself, so it takes no agent.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct DeviceSignInParams {
+    /// The GitHub login to keep the token as.
+    pub login: String,
+    /// The GitHub user the token must act as. Without one, the person confirms whom it acts as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// The app's client ID, such as `Iv23li...`.
+    pub client_id: String,
     pub size: TerminalSizeParams,
 }
 

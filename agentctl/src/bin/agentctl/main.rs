@@ -704,8 +704,9 @@ enum GithubCommand {
     ///
     /// At a terminal it asks how to get the token: signing in through the browser as a GitHub user
     /// made for agents, creating a fine-grained token in GitHub's pre-filled form, or pasting one.
-    /// It shows whom the token acts as and asks before keeping it. Agents whose manifest has
-    /// `accounts: [{type: github, login: NAME}]` use it at once.
+    /// `--app` signs in to a GitHub App of your own instead. It shows whom the token acts as and
+    /// asks before keeping it. Agents whose manifest has `accounts: [{type: github, login: NAME}]`
+    /// use it at once.
     Login {
         /// The name manifests ask for the login by, such as `altinn-studio`.
         name: String,
@@ -717,6 +718,20 @@ enum GithubCommand {
         /// and paste it.
         #[arg(long, group = "way")]
         fine_grained: bool,
+        /// Sign in through the browser to a GitHub App with Device Flow enabled, given its client
+        /// ID. Agents then reach what both the user and the app can. agentd runs the sign-in and
+        /// keeps the token, so it never reaches this machine's terminal.
+        #[arg(long, group = "way", requires = "client_id")]
+        app: bool,
+        /// The GitHub App's client ID, such as `Iv23li...`, from the app's settings. It is not the
+        /// numeric app ID.
+        #[arg(
+            long,
+            value_name = "CLIENT_ID",
+            requires = "app",
+            conflicts_with_all = ["web", "fine_grained", "from_stdin"]
+        )]
+        client_id: Option<String>,
         /// Read a token from standard input instead: fine-grained, classic, a GitHub App user's or a
         /// GitHub CLI login's, such as `gh auth token | agentctl github login NAME --from-stdin`.
         #[arg(long, group = "way")]
@@ -867,17 +882,20 @@ async fn execute(command: Command, home: &ControlPlaneHome, client: &Client) -> 
                 name,
                 web,
                 fine_grained,
+                app,
+                client_id,
                 from_stdin,
                 user,
             } => {
                 let way = [
                     (web, github::Way::Web),
                     (fine_grained, github::Way::FineGrained),
+                    (app, github::Way::App),
                     (from_stdin, github::Way::Stdin),
                 ]
                 .into_iter()
                 .find_map(|(given, way)| given.then_some(way));
-                github::login(client, &name, way, user.as_deref()).await?;
+                github::login(client, &name, way, client_id.as_deref(), user.as_deref()).await?;
             }
             GithubCommand::List => github::list(client).await?,
             GithubCommand::Logout { name } => github::logout(client, &name).await?,
@@ -3250,8 +3268,22 @@ mod tests {
         assert!(matches!(
             parse(&["agentctl", "github", "login", "altinn-studio", "--from-stdin"]),
             Ok(Command::Github {
-                command: GithubCommand::Login { name, from_stdin: true, web: false, fine_grained: false, user: None }
+                command: GithubCommand::Login {
+                    name,
+                    from_stdin: true,
+                    web: false,
+                    fine_grained: false,
+                    app: false,
+                    client_id: None,
+                    user: None
+                }
             }) if name == "altinn-studio"
+        ));
+        assert!(matches!(
+            parse(&["agentctl", "github", "login", "altinn-studio", "--app", "--client-id", "Iv23liFAKE"]),
+            Ok(Command::Github {
+                command: GithubCommand::Login { app: true, client_id: Some(client_id), user: None, .. }
+            }) if client_id == "Iv23liFAKE"
         ));
         assert!(matches!(
             parse(&["agentctl", "github", "login", "altinn-studio", "--web", "--user", "altinn-bot"]),
@@ -3273,6 +3305,27 @@ mod tests {
             &["agentctl", "github", "list", "ghp_FAKE_canary"],
             &["agentctl", "github", "login", "digdir", "--web", "--fine-grained"],
             &["agentctl", "github", "login", "digdir", "--web", "--from-stdin"],
+            &["agentctl", "github", "login", "digdir", "--app"],
+            &["agentctl", "github", "login", "digdir", "--client-id", "Iv23liFAKE"],
+            &[
+                "agentctl",
+                "github",
+                "login",
+                "digdir",
+                "--web",
+                "--client-id",
+                "Iv23liFAKE",
+            ],
+            &[
+                "agentctl",
+                "github",
+                "login",
+                "digdir",
+                "--app",
+                "--web",
+                "--client-id",
+                "Iv23liFAKE",
+            ],
         ] {
             assert!(parse(arguments).is_err(), "{arguments:?}");
         }

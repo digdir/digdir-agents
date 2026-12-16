@@ -60,7 +60,7 @@ pub fn sandbox_sign_in(confirm_as: Option<&str>) -> SandboxSignIn {
             "{}/{TOKEN_FILE}",
             crate::sandbox::platform::HOME
         ))),
-        |url, _hyperlinked| is_sign_in_link(url),
+        |url, _hyperlinked| is_device_page(url),
         |_output, artifact| artifact_text("GitHub", artifact),
     )
 }
@@ -76,7 +76,8 @@ fn additional_scopes() -> String {
 }
 
 /// Whether `url` is the page where a GitHub device sign-in takes its one-time code.
-fn is_sign_in_link(url: &reqwest::Url) -> bool {
+#[must_use]
+pub fn is_device_page(url: &reqwest::Url) -> bool {
     url.host_str() == Some("github.com") && url.path() == "/login/device"
 }
 
@@ -106,14 +107,14 @@ mod tests {
     #[test]
     fn only_the_device_page_on_github_opens() {
         let link = |text: &str| reqwest::Url::parse(text).expect("url");
-        assert!(is_sign_in_link(&link("https://github.com/login/device")));
+        assert!(is_device_page(&link("https://github.com/login/device")));
         for other in [
             "https://github.com/login/device/extra",
             "https://github.com/settings/tokens",
             "https://github.com.example.org/login/device",
             "https://gist.github.com/login/device",
         ] {
-            assert!(!is_sign_in_link(&link(other)), "{other}");
+            assert!(!is_device_page(&link(other)), "{other}");
         }
     }
 

@@ -6,8 +6,9 @@ use std::fmt::Write as _;
 use agent::{
     Agent, Error,
     accounts::{self, AccountType},
+    client::Issued,
     control_api::Client,
-    github::{Account, Login},
+    github::{Account, Login, TokenKind},
     names,
 };
 use time::OffsetDateTime;
@@ -22,6 +23,8 @@ pub(crate) enum Way {
     Web,
     /// Creating a fine-grained token in GitHub's pre-filled form and pasting it.
     FineGrained,
+    /// Signing in through the browser to a GitHub App, with its device flow, which agentd runs.
+    App,
     /// Pasting a token the person has.
     Paste,
     /// Reading a token from standard input.
@@ -46,7 +49,8 @@ const PICKED: [(Way, &str); 3] = [
 ];
 
 /// Has agentd keep a GitHub login as `name`, with the token had the `way` given, or at a terminal
-/// the way the person picks. A token of another GitHub user than `user` is refused. A person at a
+/// the way the person picks. [`Way::App`] signs in to the app with the client ID `client_id`. A
+/// token of another GitHub user than `user` is refused. A person at a
 /// terminal sees whom the token acts as and confirms before it is kept, unless `user` is given.
 ///
 /// # Errors
@@ -54,7 +58,13 @@ const PICKED: [(Way, &str); 3] = [
 /// Returns an error when the name or user is invalid, there is no terminal for a way that needs
 /// one, no token is had, GitHub rejects it or it belongs to another user, the person declines, or
 /// agentd cannot keep it.
-pub(crate) async fn login(client: &Client, name: &str, way: Option<Way>, user: Option<&str>) -> CommandResult<()> {
+pub(crate) async fn login(
+    client: &Client,
+    name: &str,
+    way: Option<Way>,
+    client_id: Option<&str>,
+    user: Option<&str>,
+) -> CommandResult<()> {
     let name = token_name(name)?;
     let user = user.map(user_login).transpose()?;
     let way = match way {
@@ -72,7 +82,14 @@ pub(crate) async fn login(client: &Client, name: &str, way: Option<Way>, user: O
     };
     let token = match way {
         Way::Stdin => crate::read_token_from_stdin()?,
-        Way::Web => return sign_in(client, &name, user.as_deref()).await,
+        Way::Web => return sign_in(client, &name, None, user.as_deref()).await,
+        Way::App => {
+            let client_id = client_id
+                .map(str::trim)
+                .filter(|client_id| !client_id.is_empty())
+                .ok_or_else(|| Error::Invalid("--app needs the app's client ID in --client-id".into()))?;
+            return sign_in(client, &name, Some(client_id), user.as_deref()).await;
+        }
         Way::FineGrained => {
             let owner = ask_owner()?;
             paste_from_form(&owner, &name).await?
@@ -92,7 +109,6 @@ pub(crate) async fn keep(client: &Client, name: &str, token: &str, way: Way, use
         _ = tokio::signal::ctrl_c() => return Err(Error::Invalid("cancelled".into()).into()),
     };
     let acts_as = &checked.account.identity.login;
-    let now = OffsetDateTime::now_utc();
     if let Some(user) = user
         && !acts_as.eq_ignore_ascii_case(user)
     {
@@ -100,7 +116,7 @@ pub(crate) async fn keep(client: &Client, name: &str, token: &str, way: Way, use
             "the token acts as {acts_as}, not {user}, so it was not kept"
         )));
     }
-    eprint!("{}", summary(&checked, &warnings(&checked, now), now));
+    eprint!("{}", checked.summary(OffsetDateTime::now_utc()));
     if user.is_none()
         && way != Way::Stdin
         && !prompt::confirm_lines(&[&format!("Keep it as the login {name}, for agents to act as {acts_as}?")])?
@@ -113,19 +129,30 @@ pub(crate) async fn keep(client: &Client, name: &str, token: &str, way: Way, use
     Ok(())
 }
 
-/// What becomes of a browser sign-in's token that was not kept: it is stored nowhere, but works
-/// on GitHub until it is revoked. Unless GitHub surely `issued` one, it says that one may exist.
-fn unkept_sign_in(issued: bool) -> String {
-    let page = agent::github::SIGN_IN_REVOKE_PAGE;
-    let what = if issued {
-        "The token from the browser sign-in is stored nowhere, but works on GitHub"
-    } else {
-        "GitHub may have issued a token for the browser sign-in. It is stored nowhere, but would work on GitHub"
+/// What became of a browser sign-in's token that was not kept, unless GitHub surely `issued` none:
+/// it is stored nowhere, but works on GitHub until it is revoked. Unless GitHub surely issued one,
+/// it says that one may exist. A sign-in to an `app` is revoked with the app's authorization, the
+/// GitHub CLI's otherwise.
+fn unkept_sign_in(issued: Issued, app: bool) -> Option<String> {
+    let what = match issued {
+        Issued::No => return None,
+        Issued::Yes => "The token from the browser sign-in is stored nowhere, but works on GitHub",
+        Issued::Maybe => {
+            "GitHub may have issued a token for the browser sign-in. It is stored nowhere, but would work on GitHub"
+        }
     };
-    format!(
-        "{what} until the account that approved it revokes the GitHub CLI at {page}, which also signs out that \
-         account's other `gh` logins"
-    )
+    let revoke = if app {
+        format!(
+            "revokes the app at {}, which also revokes that account's other tokens from the app",
+            TokenKind::AppUser.revoke_page()
+        )
+    } else {
+        format!(
+            "revokes the GitHub CLI at {}, which also signs out that account's other `gh` logins",
+            agent::github::SIGN_IN_REVOKE_PAGE
+        )
+    };
+    Some(format!("{what} until the account that approved it {revoke}"))
 }
 
 /// The way the person picks at the terminal to get the token for `name`.
@@ -150,10 +177,11 @@ fn user_login(value: &str) -> Result<String, Error> {
     }
 }
 
-/// Signs in through the browser with the GitHub CLI in a short-lived agent, as `user` when given,
-/// and has agentd keep the token as the login `name`. Without a `user`, the person confirms in the
-/// sign-in whom the token acts as.
-async fn sign_in(client: &Client, name: &str, user: Option<&str>) -> CommandResult<()> {
+/// Signs in through the browser, as `user` when given, and has agentd keep the token as the login
+/// `name`. Without a `user`, the person confirms in the sign-in whom the token acts as. With an
+/// `app`'s client ID, agentd signs in to that app with its device flow. Without one, the GitHub
+/// CLI signs in in a short-lived agent.
+async fn sign_in(client: &Client, name: &str, app: Option<&str>, user: Option<&str>) -> CommandResult<()> {
     let who = user.map_or_else(
         || "the GitHub user agents should act as, such as a bot".to_owned(),
         str::to_owned,
@@ -162,14 +190,22 @@ async fn sign_in(client: &Client, name: &str, user: Option<&str>) -> CommandResu
         "\nApprove the sign-in as {who}. GitHub approves it as whoever the browser is signed in as, \
          so if that is you, sign out first or open the link in a private window.\n"
     );
-    let keep = agent::sign_in::Keep::Github {
-        login: name.to_owned(),
-        user: user.map(str::to_owned),
+    let signed_in = if let Some(client_id) = app {
+        crate::sandbox_sign_in::device_sign_in(client, name, user, client_id).await?
+    } else {
+        let keep = agent::sign_in::Keep::Github {
+            login: name.to_owned(),
+            user: user.map(str::to_owned),
+        };
+        crate::sandbox_sign_in::sign_in(client, "GitHub", keep).await?
     };
-    match crate::sandbox_sign_in::sign_in(client, "GitHub", keep).await? {
+    match signed_in {
         Ok(agent::sign_in::Kept::Account(accounts::Login::Github(login))) => {
-            let now = OffsetDateTime::now_utc();
-            eprint!("{}", summary(&login, &warnings(&login, now), now));
+            // A sign-in to an app showed the token's details before asking to keep it. Others, and one given a
+            // `user`, which asks nothing, have not shown them yet.
+            if app.is_none() || user.is_some() {
+                eprint!("{}", login.summary(OffsetDateTime::now_utc()));
+            }
             println!("{}", stored_line(&login));
             println!("{}", manifest_line(&login.account.name));
             Ok(())
@@ -178,12 +214,13 @@ async fn sign_in(client: &Client, name: &str, user: Option<&str>) -> CommandResu
             "agentd kept something other than a GitHub login; is agentctl the same build as agentd?".into(),
         )
         .into()),
-        // `gh` may have signed in, and then GitHub issued a token that nobody holds.
-        Err(failure) => Err(CommandError::Message(format!(
-            "{}. {}",
-            failure.error,
-            unkept_sign_in(failure.signed_in)
-        ))),
+        // GitHub may have issued a token that nobody holds.
+        Err(failure) => Err(CommandError::Message(
+            match unkept_sign_in(failure.issued, app.is_some()) {
+                Some(unkept) => format!("{}. {unkept}", failure.error),
+                None => failure.error.to_string(),
+            },
+        )),
     }
 }
 
@@ -318,46 +355,6 @@ fn token_name(value: &str) -> Result<String, Error> {
     }
 }
 
-/// What to warn of about a token: that it expires within [`agent::github::EXPIRY_WARNING`],
-/// reaches every repository of its account, or lacks recommended scopes.
-fn warnings(login: &Login, now: OffsetDateTime) -> Vec<String> {
-    let account = &login.account;
-    let mut warnings = Vec::new();
-    if let Some(expires_at) = account
-        .expires_at
-        .filter(|expires_at| *expires_at <= now + agent::github::EXPIRY_WARNING)
-    {
-        warnings.push(format!("the token expires on {}, within a week", expires_at.date()));
-    }
-    warnings.extend(account.kind.reach_warning(&account.identity.login));
-    if !login.missing_scopes.is_empty() {
-        warnings.push(format!(
-            "the token lacks {}, so some `gh` and Git commands will fail",
-            login.missing_scopes.join(", ")
-        ));
-    }
-    warnings
-}
-
-/// What GitHub said about a token: its name, whom it acts as, its kind and expiry, then `warnings`.
-fn summary(login: &Login, warnings: &[String], now: OffsetDateTime) -> String {
-    let account = &login.account;
-    let identity = &account.identity;
-    let mut text = format!(
-        "\n  Login:    {}\n  Acts as:  {} ({} <{}>)\n  Kind:     {}\n  Expires:  {}\n",
-        account.name,
-        identity.login,
-        identity.name,
-        identity.email,
-        account.kind.label(),
-        expiry(account, now)
-    );
-    for warning in warnings {
-        let _ = writeln!(text, "  Warning:  {warning}");
-    }
-    text
-}
-
 fn table(accounts: &[Account], now: OffsetDateTime) -> String {
     if accounts.is_empty() {
         return "No GitHub logins are kept. Keep one with `agentctl github login NAME`.\n".into();
@@ -369,7 +366,7 @@ fn table(accounts: &[Account], now: OffsetDateTime) -> String {
                 account.name.clone(),
                 account.identity.login.clone(),
                 account.kind.label().to_owned(),
-                expiry(account, now),
+                account.expiry(now),
             ]
         })
         .collect();
@@ -391,15 +388,6 @@ fn table(accounts: &[Account], now: OffsetDateTime) -> String {
     text
 }
 
-/// The token's expiry date, marked when it has passed; GitHub states none for tokens without one.
-fn expiry(account: &Account, now: OffsetDateTime) -> String {
-    match account.expires_at {
-        None => "none stated".into(),
-        Some(expires_at) if account.expired(now) => format!("{} (expired)", expires_at.date()),
-        Some(expires_at) => expires_at.date().to_string(),
-    }
-}
-
 fn forgotten(account: &Account) -> String {
     format!(
         "Forgot the GitHub login {name}; agents asking for it lose GitHub access at once, and nothing else.\n\
@@ -412,7 +400,7 @@ fn forgotten(account: &Account) -> String {
 
 #[cfg(test)]
 mod tests {
-    use agent::github::{Identity, TokenKind};
+    use agent::github::Identity;
 
     use super::*;
 
@@ -434,66 +422,23 @@ mod tests {
         }
     }
 
-    fn checked(name: &str, kind: TokenKind, expires_at: Option<OffsetDateTime>, missing: &[&str]) -> Login {
-        Login {
-            account: token(name, kind, expires_at),
-            missing_scopes: missing.iter().map(|scope| (*scope).to_owned()).collect(),
-        }
-    }
-
-    #[test]
-    fn the_summary_names_the_account_and_lists_the_warnings() {
-        let narrow = checked("digdir", TokenKind::FineGrained, Some(january()), &[]);
-        let before = january() - time::Duration::days(30);
-        assert_eq!(
-            summary(&narrow, &warnings(&narrow, before), before),
-            "\n  Login:    digdir\n  Acts as:  digdir-bot (digdir bot <1+digdir-bot@users.noreply.github.com>)\n  Kind:     fine-grained\n  Expires:  2027-01-13\n"
-        );
-        let broad = checked("digdir", TokenKind::Classic, None, &["workflow"]);
-        let text = summary(&broad, &warnings(&broad, january()), january());
-        assert!(text.contains("  Expires:  none stated\n"), "{text}");
-        assert!(
-            text.ends_with(
-                "  Warning:  this classic token reaches every repository digdir-bot can\n\
-                 \x20 Warning:  the token lacks workflow, so some `gh` and Git commands will fail\n"
-            ),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn each_warning_is_raised_by_its_own_condition() {
-        let fine = checked("digdir", TokenKind::FineGrained, Some(january()), &[]);
-        assert_eq!(
-            warnings(&fine, january() - time::Duration::days(8)),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            warnings(&fine, january() - time::Duration::days(6)),
-            ["the token expires on 2027-01-13, within a week"]
-        );
-
-        let classic = checked("digdir", TokenKind::Classic, None, &["read:org"]);
-        assert_eq!(
-            warnings(&classic, january()),
-            [
-                "this classic token reaches every repository digdir-bot can",
-                "the token lacks read:org, so some `gh` and Git commands will fail",
-            ]
-        );
-    }
-
     #[test]
     fn the_browser_sign_in_is_the_default_and_an_unkept_token_from_it_is_explained() {
         assert_eq!(PICKED[0].0, Way::Web);
-        for issued in [false, true] {
+        let unkept = |issued, app| unkept_sign_in(issued, app).expect("a token may exist");
+        for issued in [Issued::Maybe, Issued::Yes] {
             assert!(
-                unkept_sign_in(issued).contains("https://github.com/settings/applications"),
-                "{issued}"
+                unkept(issued, false).contains("https://github.com/settings/applications"),
+                "{issued:?}"
             );
+            let app = unkept(issued, true);
+            assert!(app.contains("https://github.com/settings/apps/authorizations"), "{app}");
+            assert!(app.contains("other tokens from the app"), "{app}");
         }
-        assert!(unkept_sign_in(false).starts_with("GitHub may have issued a token"));
-        assert!(unkept_sign_in(true).starts_with("The token from the browser sign-in is stored nowhere"));
+        assert!(unkept(Issued::Maybe, false).starts_with("GitHub may have issued a token"));
+        assert!(unkept(Issued::Yes, false).starts_with("The token from the browser sign-in is stored nowhere"));
+        // A device sign-in that GitHub refused, such as with Device Flow turned off, has nothing to revoke.
+        assert_eq!(unkept_sign_in(Issued::No, true), None);
     }
 
     #[test]
@@ -567,7 +512,7 @@ spec:
             text,
             "\
 LOGIN   ACCOUNT     KIND          EXPIRES
-digdir  digdir-bot  fine-grained  2027-01-13 (expired)
+digdir  digdir-bot  fine-grained  2027-01-13 10:00 UTC (expired)
 altinn  altinn-bot  classic       none stated
 "
         );
@@ -589,7 +534,7 @@ altinn  altinn-bot  classic       none stated
     async fn a_token_given_as_the_name_is_refused_without_being_repeated() {
         let client = Client::for_path("/nonexistent/agentctl.sock".into());
         for result in [
-            login(&client, "ghp_FAKE_canary", Some(Way::Stdin), None).await,
+            login(&client, "ghp_FAKE_canary", Some(Way::Stdin), None, None).await,
             logout(&client, "ghp_FAKE_canary").await,
         ] {
             let Err(error) = result else {
@@ -609,8 +554,15 @@ altinn  altinn-bot  classic       none stated
     async fn without_a_terminal_a_login_needs_the_token_on_standard_input() {
         assert!(!prompt::interactive(), "tests run without a terminal");
         let client = Client::for_path("/nonexistent/agentctl.sock".into());
-        for way in [None, Some(Way::Web), Some(Way::FineGrained), Some(Way::Paste)] {
-            let Err(crate::CommandError::Agent(Error::Invalid(message))) = login(&client, "digdir", way, None).await
+        for way in [
+            None,
+            Some(Way::Web),
+            Some(Way::FineGrained),
+            Some(Way::App),
+            Some(Way::Paste),
+        ] {
+            let Err(crate::CommandError::Agent(Error::Invalid(message))) =
+                login(&client, "digdir", way, Some("Iv23liFAKE"), None).await
             else {
                 panic!("refused before reaching agentd");
             };
