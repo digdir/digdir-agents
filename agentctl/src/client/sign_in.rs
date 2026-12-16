@@ -48,8 +48,19 @@ pub trait SignInFrontend {
 #[derive(Debug)]
 pub struct SignInFailure {
     pub error: Box<Error>,
-    /// Whether the program had signed in, so that the service may have issued a credential that nobody holds.
-    pub signed_in: bool,
+    /// Whether the service issued a credential that nobody holds now.
+    pub issued: Issued,
+}
+
+/// Whether a sign-in that kept nothing left a credential that the service issued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Issued {
+    /// It signed in, but agentd kept nothing.
+    Yes,
+    /// It may have signed in before it ended, such as a program that signed in and then failed.
+    Maybe,
+    /// The service issued nothing, or the error already says where to revoke what it may have issued.
+    No,
 }
 
 /// Runs the sign-in for `keep` in a short-lived agent, shown in `frontend`.
@@ -88,41 +99,82 @@ pub async fn sign_in(
     };
     frontend.getting_ready(&name, ready).await?;
 
-    let failed = |error: Error| SignInFailure {
-        error: Box::new(error),
-        signed_in: false,
-    };
     let program = match client.sign_in(&name, keep, frontend.size()).await {
         Ok(program) => program,
-        Err(error) => return Ok(Err(failed(error))),
+        // Refused before its program started, so it signed in to nothing.
+        Err(error) => return Ok(Err(failed(error, Issued::No))),
     };
+    // The program may have signed in before it ended with an error.
+    Ok(relay(program, frontend, |output| sign_in.links(output), Issued::Maybe).await)
+}
+
+/// Signs in to the GitHub App with the client ID `client_id` with its device flow, shown in `frontend`.
+///
+/// agentd runs the flow itself, so no agent gets ready first, and keeps the token as the GitHub login `login`. Without
+/// the `user` it must act as, the person confirms whom it acts as. The outer result says whether the sign-in started,
+/// the inner one what agentd kept.
+///
+/// # Errors
+///
+/// Returns an error when agentd runs as many device sign-ins as it allows.
+pub async fn device_sign_in(
+    client: &Client,
+    login: &str,
+    user: Option<&str>,
+    client_id: &str,
+    frontend: &mut impl SignInFrontend,
+) -> Result<Result<Kept, SignInFailure>, Error> {
+    let program = client.device_sign_in(login, user, client_id, frontend.size()).await?;
+    // agentd ends a device sign-in with `notKept` once it has a token to keep. An error before that says itself where to
+    // revoke a token GitHub may have issued.
+    let links = |output: &[u8]| crate::sign_in::links(output, |url, _hyperlinked| crate::github::is_device_page(url));
+    Ok(relay(program, frontend, links, Issued::No).await)
+}
+
+fn failed(error: Error, issued: Issued) -> SignInFailure {
+    SignInFailure {
+        error: Box::new(error),
+        issued,
+    }
+}
+
+/// Relays a sign-in's `program` to `frontend`, opening the pages `links` finds in what it shows, and says what agentd
+/// kept, or why it kept nothing. `when_ended` says whether a sign-in that agentd says ended without signing in may
+/// have left a credential. One whose relay fails may have, whatever it is.
+async fn relay(
+    program: RemoteProgram,
+    frontend: &mut impl SignInFrontend,
+    links: impl Fn(&[u8]) -> Vec<reqwest::Url>,
+    when_ended: Issued,
+) -> Result<Kept, SignInFailure> {
     // The program may show its credential, and its links are on its last lines.
     let mut shown = Shown::new(LINKS_SHOWN);
     let mut found = BTreeSet::new();
-    let links = |bytes: &[u8]| {
+    let opens = |bytes: &[u8]| {
         shown.push(bytes);
-        sign_in
-            .links(shown.as_bytes())
+        links(shown.as_bytes())
             .into_iter()
             .filter(|link| found.insert(link.to_string()))
             .collect()
     };
-    let ended = match frontend.relay(program, links).await {
+    let ended = match frontend.relay(program, opens).await {
         Ok(ended) => ended,
-        Err(error) => return Ok(Err(failed(error))),
+        Err(error) => return Err(failed(error, Issued::Maybe)),
     };
-    Ok(match ended {
+    match ended {
         Ended::SignedIn(kept) => Ok(kept),
-        Ended::NotKept(reason) => Err(SignInFailure {
-            error: Box::new(Error::Invalid(reason)),
-            signed_in: true,
-        }),
-        Ended::Exited(code) => Err(failed(Error::Invalid(format!(
-            "the sign-in ended without signing in (exit code {code})"
-        )))),
-        Ended::Detached => Err(failed(Error::Invalid("the sign-in ended without signing in".into()))),
-        Ended::Error(message) => Err(failed(Error::Invalid(format!(
-            "the sign-in ended without signing in: {message}"
-        )))),
-    })
+        Ended::NotKept(reason) => Err(failed(Error::Invalid(reason), Issued::Yes)),
+        Ended::Exited(code) => Err(failed(
+            Error::Invalid(format!("the sign-in ended without signing in (exit code {code})")),
+            when_ended,
+        )),
+        Ended::Detached => Err(failed(
+            Error::Invalid("the sign-in ended without signing in".into()),
+            when_ended,
+        )),
+        Ended::Error(message) => Err(failed(
+            Error::Invalid(format!("the sign-in ended without signing in: {message}")),
+            when_ended,
+        )),
+    }
 }

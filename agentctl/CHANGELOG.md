@@ -15,6 +15,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 ### Added
 
+- `agentctl github login NAME --app --client-id CLIENT_ID` signs in through the browser to a GitHub App of your own that has Device Flow turned on, so agents reach only what both the user and the app can. ([#626](https://github.com/digdir/digdir-agents/issues/626))
 - `agentctl github login` takes a GitHub App's user access token (`ghu_`), such as one from the app's device flow. agentctl doesn't refresh it, so log in again once it expires. ([#591](https://github.com/digdir/digdir-agents/pull/591))
 - `agentctl tui` shows how much host disk each agent's root filesystem takes out of its capacity in the agent's status panel, such as `Disk: 12Gi/100Gi`, and the free space on the host's disk in the status line, in yellow while it is low. ([#228](https://github.com/digdir/digdir-agents/issues/228))
 - `agentctl apply` warns when the agents' root disks can together grow past the free space on the filesystem holding them: each one's `rootFilesystem.capacity`, less what the host has already allocated to it, added up over every agent. The agent is applied either way. ([#228](https://github.com/digdir/digdir-agents/issues/228))
@@ -25,6 +26,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 ### Changed
 
 - The `STATUS` column of `agentctl get agents` shows the agent's phase, such as `Ready` or `Unresponsive`, instead of a reason such as `SandboxReady`, and `READY` says `True` only in the `Ready` phase. A script that matches the reasons finds them in the conditions of `-o json`. ([#405](https://github.com/digdir/digdir-agents/issues/405))
+- `agentctl github login` and `agentctl github list` show a token's expiry with its time in UTC once it is within a day, and warn in hours, so a GitHub App's 8-hour token no longer reads as expiring "within a week". ([#626](https://github.com/digdir/digdir-agents/issues/626))
 - The Agent sandbox section at the top of an agent's instructions names `agentctl port-forward`, so an agent that starts a server for you, such as a preview, tells you how to open it from your machine. ([#630](https://github.com/digdir/digdir-agents/pull/630))
 - `agentctl attach`, and attaching to a session in `agentctl tui`, attach again on their own when agentd stops and comes back, instead of ending. agentd now runs every terminal you open in an agent and relays it, so it ends when agentd does. So `agentctl self update` refuses to stop agentd while `agentctl exec -it` or a sign-in is open, as it already did while a session was attached.
 - `agentctl exec -it` and the shell in `agentctl tui` pass `Ctrl-]` to the program like any other key, instead of leaving it. Leave the shell with `exit`.
