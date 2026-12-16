@@ -53,6 +53,10 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 - `agentctl` with a home whose path is too long for agentd's socket, such as one deep in a temporary folder, says so and how long the socket path may be, instead of only `automatic startup exited with exit status: 1`. ([#579](https://github.com/digdir/digdir-agents/issues/579))
 - An agent started after `vnc` was removed from its `access` no longer keeps the VNC server listening inside it, as an agent on an image without Podman did at times. ([#563](https://github.com/digdir/digdir-agents/issues/563))
 
+### Security
+
+- `agentctl` and `agentd` are built without rsa 0.9 and with curve25519-dalek 5.1. They were not affected by the advisories that a scanner reports for the `Cargo.lock` of 0.1.0-preview.15 and earlier: they never compiled rsa, and curve25519-dalek 4.1.3 has the bug only in a backend that a stable compiler doesn't build. So these need no urgent upgrade ([GHSA-c38w-74pg-36hr](https://github.com/advisories/GHSA-c38w-74pg-36hr), [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620), [#663](https://github.com/digdir/digdir-agents/pull/663)).
+
 ## [0.1.0-preview.15] - 2026-11-18
 
 ### Added
