@@ -7,7 +7,7 @@ use crate::Error;
 
 use super::{Connector, Server, client::Connection};
 
-const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+pub(super) const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_mins(1);
 type ConnectionFuture = futures_util::future::LocalBoxFuture<'static, ()>;
 
@@ -32,11 +32,28 @@ impl PathConnector {
     }
 }
 
+/// How much a connection's socket holds each way. A stream's bytes cross it in pieces of at most this, and agentd
+/// passes each piece it reads on to the sandbox as one message, so macOS's default of 8 KiB costs it four times the
+/// messages of a read of 32 KiB, and halved the throughput towards a guest.
+#[cfg(unix)]
+const SOCKET_BUFFER: usize = 256 * 1024;
+
+/// Gives `stream` buffers of [`SOCKET_BUFFER`], or leaves it as it is where the system refuses.
+#[cfg(unix)]
+fn enlarge_buffers(stream: &tokio::net::UnixStream) {
+    let sized = rustix::net::sockopt::set_socket_send_buffer_size(stream, SOCKET_BUFFER)
+        .and_then(|()| rustix::net::sockopt::set_socket_recv_buffer_size(stream, SOCKET_BUFFER));
+    if let Err(error) = sized {
+        tracing::debug!(%error, "could not enlarge a Control API connection's buffers");
+    }
+}
+
 #[cfg(unix)]
 impl Connector for PathConnector {
     fn connect(&self) -> LocalFuture<'_, Result<Box<dyn Connection>, Error>> {
         Box::pin(async move {
             let stream = tokio::net::UnixStream::connect(&self.path).await?;
+            enlarge_buffers(&stream);
             Ok(Box::new(stream) as Box<dyn Connection>)
         })
     }
@@ -46,11 +63,63 @@ impl Connector for PathConnector {
 impl Connector for PathConnector {
     fn connect(&self) -> LocalFuture<'_, Result<Box<dyn Connection>, Error>> {
         Box::pin(async move {
-            use tokio_util::compat::FuturesAsyncReadCompatExt as _;
-
-            let stream = win_uds::net::AsyncStream::connect(&self.path).await?.compat();
+            let stream = WindowsStream::new(win_uds::net::AsyncStream::connect(&self.path).await?);
             Ok(Box::new(stream) as Box<dyn Connection>)
         })
+    }
+}
+
+/// A connection over a Windows Unix socket, whose shutdown ends what this side sends, as it does on Unix.
+///
+/// The stream it wraps only flushes when shut down. The other side would then never learn that this one has finished
+/// sending, so a guest's server that answers once its client has sent everything would wait forever, and a connection
+/// both sides have closed would stay open in `agentd`.
+#[cfg(target_os = "windows")]
+struct WindowsStream(tokio_util::compat::Compat<win_uds::net::AsyncStream>);
+
+#[cfg(target_os = "windows")]
+impl WindowsStream {
+    fn new(stream: win_uds::net::AsyncStream) -> Self {
+        use tokio_util::compat::FuturesAsyncReadCompatExt as _;
+
+        Self(stream.compat())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl tokio::io::AsyncRead for WindowsStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(context, buffer)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl tokio::io::AsyncWrite for WindowsStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::ready!(std::pin::Pin::new(&mut self.0).poll_flush(context))?;
+        std::task::Poll::Ready(self.0.get_ref().get_ref().shutdown(std::net::Shutdown::Write))
     }
 }
 
@@ -80,6 +149,7 @@ pub(crate) async fn serve(server: Rc<Server>, path: &std::path::Path) -> Result<
         tokio::select! {
             accepted = listener.accept(), if connections.len() < MAX_CONCURRENT_CONNECTIONS => {
                 let (stream, _) = accepted?;
+                enlarge_buffers(&stream);
                 let connection_server = server.clone();
                 connections.push(async move {
                     if let Err(error) = connection_server.serve_connection(stream).await {
@@ -97,8 +167,6 @@ pub(crate) async fn serve(server: Rc<Server>, path: &std::path::Path) -> Result<
 
 #[cfg(target_os = "windows")]
 pub(crate) async fn serve(server: Rc<Server>, path: &std::path::Path) -> Result<(), Error> {
-    use tokio_util::compat::FuturesAsyncReadCompatExt as _;
-
     let parent = path
         .parent()
         .ok_or_else(|| Error::Invalid("local API socket has no parent directory".into()))?;
@@ -141,7 +209,7 @@ pub(crate) async fn serve(server: Rc<Server>, path: &std::path::Path) -> Result<
                 let (stream, _) = accepted?;
                 let connection_server = server.clone();
                 connections.push(async move {
-                    if let Err(error) = connection_server.serve_connection(stream.compat()).await {
+                    if let Err(error) = connection_server.serve_connection(WindowsStream::new(stream)).await {
                         connection_server.report(&error);
                     }
                 }.boxed_local());

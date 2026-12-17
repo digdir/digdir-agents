@@ -1,19 +1,19 @@
-//! Client-owned connections into agent sandboxes.
+//! Client-owned connections to ports in agents' guests, each made through agentd with [`Client::dial`].
 //!
-//! Port forwards follow the k9s model: they live in the client process, accept
-//! connections on a local listener, and dial the guest through the sandbox
-//! agent relay. They end when the process exits or the forward is stopped.
-//! [`relay_guest_port`] is the single-connection form behind
-//! `agentctl ssh-proxy`: one fresh dial, relayed over an arbitrary byte
-//! stream pair such as the process's standard input and output.
+//! Port forwards follow the k9s model: they live in the client process, accept connections on a local listener, and
+//! have agentd connect each one to the guest. They end when the process exits or the forward is stopped.
+//! [`relay_guest_port`] is the single-connection form behind `agentctl ssh-proxy`, relayed over a pair of byte streams
+//! such as the process's standard input and output.
 
-use std::{cell::RefCell, net::IpAddr, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, net::IpAddr, rc::Rc};
 
 use tokio::net::TcpListener;
 
-use crate::Error;
-
-use super::{Assignment, GuestDialer};
+use crate::{
+    Error,
+    control_api::{Client, DialTarget},
+    sandbox::Assignment,
+};
 
 /// One requested local-to-guest port mapping.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +68,7 @@ fn parse_port(text: &str) -> Result<u16, String> {
 /// One running forward with its local listener task.
 pub struct PortForward {
     spec: ForwardSpec,
+    agent: String,
     assignment: Assignment,
     local: std::net::SocketAddr,
     task: tokio::task::JoinHandle<()>,
@@ -75,26 +76,36 @@ pub struct PortForward {
 }
 
 impl PortForward {
-    /// Binds the local listener and serves connections until stopped.
+    /// Binds the local listener and has agentd connect each connection it accepts to the guest of the agent `agent`,
+    /// until stopped. `assignment` is the sandbox the agent had when the forward started. Connections reach only that
+    /// sandbox, so an agent made again under the same name gets none, and [`Self::assignment`] returns it, so a client
+    /// can stop such a forward.
     ///
     /// # Errors
     ///
     /// Returns an error when the local address cannot be bound.
-    pub async fn start(home: PathBuf, assignment: Assignment, spec: ForwardSpec) -> Result<Self, Error> {
+    pub async fn start(
+        client: Client,
+        agent: String,
+        assignment: Assignment,
+        spec: ForwardSpec,
+    ) -> Result<Self, Error> {
         let listener = TcpListener::bind((spec.address, spec.local_port))
             .await
             .map_err(Error::from)?;
         let local = listener.local_addr().map_err(Error::from)?;
         let status = Rc::new(RefCell::new(None));
         let task = tokio::task::spawn_local(accept_loop(
-            home,
-            assignment.clone(),
+            client,
+            agent.clone(),
+            assignment.id().cloned(),
             spec.guest_port,
             listener,
             Rc::clone(&status),
         ));
         Ok(Self {
             spec,
+            agent,
             assignment,
             local,
             task,
@@ -108,7 +119,13 @@ impl PortForward {
         &self.spec
     }
 
-    /// Returns the sandbox assignment the forward dials.
+    /// Returns the agent the forward connects to.
+    #[must_use]
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    /// Returns the sandbox the agent had when the forward started.
     #[must_use]
     pub const fn assignment(&self) -> &Assignment {
         &self.assignment
@@ -144,69 +161,59 @@ impl Drop for PortForward {
     }
 }
 
+/// Connects each connection `listener` accepts to `guest_port` in the agent `agent`'s guest, while the agent runs in
+/// `sandbox`, the one it ran in when the forward started. Another agent of the same name is another guest.
 async fn accept_loop(
-    home: PathBuf,
-    assignment: Assignment,
+    client: Client,
+    agent: String,
+    sandbox: Option<::sandbox::SandboxId>,
     guest_port: u16,
     listener: TcpListener,
     status: Rc<RefCell<Option<String>>>,
 ) {
-    // The dialer multiplexes streams over one agent connection; it is replaced
-    // when a connect fails, which re-reaches a sandbox whose runtime restarted.
-    let mut dialer: Option<Rc<GuestDialer>> = None;
-    // Relays live in the accept task's JoinSet, so aborting the accept task
-    // drops the set and aborts every in-flight connection with it.
+    let client = Rc::new(client);
+    // Relays live in the accept task's JoinSet, so aborting the accept task drops the set and aborts every in-flight
+    // connection with it.
     let mut relays = tokio::task::JoinSet::new();
     loop {
         while relays.try_join_next().is_some() {}
-        let stream = match listener.accept().await {
+        let mut stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(error) => {
                 *status.borrow_mut() = Some(format!("accept failed: {error}"));
                 return;
             }
         };
-        if dialer.is_none() {
-            match super::guest_tcp_dialer(&home, &assignment).await {
-                Ok(connected) => dialer = Some(Rc::new(connected)),
-                Err(error) => {
-                    *status.borrow_mut() = Some(error.to_string());
-                    continue;
-                }
-            }
-        }
-        let Some(connected) = &dialer else { continue };
-        match connected.connect("127.0.0.1", guest_port).await {
-            Ok(guest) => {
+        let client = Rc::clone(&client);
+        let agent = agent.clone();
+        let sandbox = sandbox.clone();
+        let status = Rc::clone(&status);
+        // Connecting waits for agentd and the guest, which must not hold up the next connection.
+        relays.spawn_local(async move {
+            let relayed = async {
+                let mut guest = client
+                    .dial(&agent, DialTarget::Tcp { port: guest_port }, sandbox.as_ref())
+                    .await?;
                 *status.borrow_mut() = None;
-                let status = Rc::clone(&status);
-                relays.spawn_local(async move {
-                    if let Err(error) = guest.relay(stream).await {
-                        *status.borrow_mut() = Some(error.to_string());
-                    }
-                });
-            }
-            Err(error) => {
+                tokio::io::copy_bidirectional(&mut stream, &mut guest).await?;
+                Ok::<(), Error>(())
+            };
+            if let Err(error) = relayed.await {
                 *status.borrow_mut() = Some(error.to_string());
-                dialer = None;
             }
-        }
+        });
     }
 }
 
-/// Dials one guest loopback port and relays it over `reader` and `writer`
-/// until both directions close.
-///
-/// Every call dials fresh through the recorded sandbox provider, so a
-/// connection made after a sandbox runtime restart needs no recovery logic.
+/// Has agentd connect to `guest_port` in the guest of the agent `agent`, and relays the connection over `reader` and
+/// `writer` until both ways have ended, passing on the end of each as it comes.
 ///
 /// # Errors
 ///
-/// Returns an error when the sandbox cannot be reached, the guest refuses the
-/// connection, or the relay fails.
+/// Returns an error when the agent cannot be reached, the guest refuses the connection, or the relay fails.
 pub async fn relay_guest_port<R, W>(
-    home: &std::path::Path,
-    assignment: &Assignment,
+    client: &Client,
+    agent: &str,
     guest_port: u16,
     reader: R,
     writer: W,
@@ -215,9 +222,9 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let dialer = super::guest_tcp_dialer(home, assignment).await?;
-    let guest = dialer.connect("127.0.0.1", guest_port).await?;
-    guest.relay_io(reader, writer).await
+    let mut guest = client.dial(agent, DialTarget::Tcp { port: guest_port }, None).await?;
+    tokio::io::copy_bidirectional(&mut tokio::io::join(reader, writer), &mut guest).await?;
+    Ok(())
 }
 
 #[cfg(test)]

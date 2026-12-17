@@ -148,6 +148,15 @@ impl Fixture {
         Self::carrying([builder("one"), sign_in().into_internal()])
     }
 
+    /// A fixture carrying internal sign-in definitions named as agentd's own, beside the builder.
+    pub(crate) fn with_internal_sign_ins(names: &[&str]) -> Self {
+        Self::carrying(std::iter::once(builder("one")).chain(names.iter().map(|name| {
+            Definition::new(*name, files(name, BASE_IMAGE, "sign in", "home", false))
+                .expect("sign-in definition")
+                .into_internal()
+        })))
+    }
+
     fn carrying(definitions: impl IntoIterator<Item = Definition>) -> Self {
         let store = Rc::new(memory::InMemoryAgentStore::new());
         let home = TempDirectory::new("bundled-home");

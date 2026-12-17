@@ -112,27 +112,36 @@ pub(crate) fn describe_agent_lines(agent: &Agent) -> Vec<String> {
     };
 
     let secrets = secret_sources(agent);
+    let agent_id = agent
+        .metadata
+        .agent_id
+        .as_ref()
+        .map_or_else(|| "-".into(), ToString::to_string);
 
     let mut lines = vec![
         format!("Name:       {}", agent.metadata.name),
+        format!("Agent ID:   {agent_id}"),
         format!("Generation: {}", agent.metadata.generation),
         format!("Run state:  {:?}", agent.spec.run_state()),
-        format!("Source:     {source}"),
+    ];
+    if agent.status.is_ephemeral() {
+        lines.push("Lifetime:   until its client is gone".to_owned());
+    }
+    lines.push(format!("Source:     {source}"));
+    lines.extend(
+        agent
+            .status
+            .bindings
+            .iter()
+            .map(|(target, source)| format!("Mounted:    {} at {}", source.display(), target.as_str())),
+    );
+    lines.extend([
         format!("Secrets:    {secrets}"),
         format!("Harnesses:  {}", format_harnesses(&agent.spec)),
         format!("Access:     {}", format_access(&agent.spec)),
         format!("Provider:   {provider}"),
         format!("Sandbox:    {sandbox}"),
-    ];
-    for (offset, (target, source)) in agent.status.bindings.iter().enumerate() {
-        lines.insert(
-            4 + offset,
-            format!("Mounted:    {} at {}", source.display(), target.as_str()),
-        );
-    }
-    if agent.status.is_ephemeral() {
-        lines.insert(3, "Lifetime:   until its client is gone".to_owned());
-    }
+    ]);
     if let Some(failure) = agent.status.failure {
         lines.push(format!("Failure:    {}", failure_kind(failure)));
     }
@@ -181,13 +190,14 @@ pub(crate) fn agents_table(agents: &[Agent], wide: bool) -> Vec<String> {
     let rows = agents
         .iter()
         .map(|agent| {
-            let ready = agent.status.ready_condition();
-            let ready_value = ready.map_or("Unknown", |condition| condition_status(condition.status));
-            let status = if agent.metadata.deletion_timestamp.is_some() {
-                "Terminating"
+            // READY follows the phase, so it cannot say True beside a STATUS such as Terminating.
+            let phase = agent.phase();
+            let ready_value = if phase == agent::AgentPhase::Ready {
+                "True"
             } else {
-                ready.map_or("Pending", |condition| condition.reason.as_str())
+                "False"
             };
+            let status = phase.as_str();
             let provider = agent
                 .status
                 .sandbox
@@ -802,6 +812,78 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(written, [".", "./agents/desktop", "./agents/desktop/agent.nested.yaml"]);
+    }
+
+    #[test]
+    fn get_agents_says_ready_only_in_the_ready_phase() {
+        let mut agent: Agent =
+            serde_yaml_ng::from_str(include_str!("../../../tests/fixtures/agent.yaml")).expect("fixture manifest");
+        agent.status.observed_generation = agent.metadata.generation;
+        agent.status.conditions = vec![agent::Condition {
+            kind: agent::Condition::READY.into(),
+            status: agent::ConditionStatus::True,
+            reason: "SandboxReady".into(),
+            message: String::new(),
+            last_transition_time: None,
+        }];
+        let mut terminating = agent.clone();
+        terminating.metadata.deletion_timestamp = Some(time::OffsetDateTime::now_utc());
+        // A newer agentd knows better than this build's reading of the conditions.
+        let mut unknown = agent.clone();
+        unknown.status.phase = Some(agent::AgentPhase::Unknown);
+
+        let lines = agents_table(&[agent, terminating, unknown], false);
+        let columns = |line: &String| line.split_whitespace().take(3).map(str::to_owned).collect::<Vec<_>>();
+
+        assert_eq!(columns(&lines[1]), ["minimal", "True", "Ready"], "{lines:#?}");
+        assert_eq!(columns(&lines[2]), ["minimal", "False", "Terminating"], "{lines:#?}");
+        assert_eq!(columns(&lines[3]), ["minimal", "False", "Unknown"], "{lines:#?}");
+    }
+
+    #[test]
+    fn describe_shows_the_lifetime_after_the_run_state_and_the_mounts_after_the_source() {
+        let mut agent: Agent =
+            serde_yaml_ng::from_str(include_str!("../../../tests/fixtures/agent.yaml")).expect("fixture manifest");
+        agent.status.lifetime = Some(agent::Lifetime::Ephemeral);
+        agent.status.bindings = ["/work/a", "/work/b"]
+            .map(|target| (sandbox::SandboxPath::new(target), "/host".into()))
+            .into();
+
+        let lines = describe_agent_lines(&agent);
+        let fields = lines
+            .iter()
+            .filter_map(|line| line.split_once(':').map(|(field, _)| field))
+            .take(8)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            fields,
+            [
+                "Name",
+                "Agent ID",
+                "Generation",
+                "Run state",
+                "Lifetime",
+                "Source",
+                "Mounted",
+                "Mounted"
+            ],
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn describe_shows_the_agent_id() {
+        let mut agent: Agent =
+            serde_yaml_ng::from_str(include_str!("../../../tests/fixtures/agent.yaml")).expect("fixture manifest");
+        agent.metadata.agent_id = Some("38f41de4-6ff7-4679-ae46-678bc61e4dcb".parse().expect("Agent ID"));
+
+        let lines = describe_agent_lines(&agent);
+
+        assert!(
+            lines.contains(&"Agent ID:   38f41de4-6ff7-4679-ae46-678bc61e4dcb".to_owned()),
+            "{lines:#?}"
+        );
     }
 
     /// Pasted, every command `vnc-info` suggests reaches the agent's own home, not the default.

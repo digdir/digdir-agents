@@ -66,7 +66,6 @@ svg { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; color: #1e2b
 .edge-green { fill: none; stroke: #2e9467; stroke-width: 1.8; }
 .edge-amber { fill: none; stroke: #c48a0a; stroke-width: 1.8; }
 .edge-muted { fill: none; stroke: #93a4b8; stroke-width: 1.4; stroke-dasharray: 5 4; }
-.dashed { stroke-dasharray: 6 4; }
 .blocked { fill: none; stroke: #e0474c; stroke-width: 1.8; stroke-dasharray: 2 4; }
 
 /* Step badges for sequences */
@@ -270,12 +269,7 @@ svg { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; color: #1e2b
 <path class="edge" d="M330,244 H441" marker-end="url(#arrow)"/>
 <text class="code-sm" x="342" y="232">JSON-RPC</text>
 <text class="s-sm" x="342" y="262">agentd.sock</text>
-
-<path class="edge-blue dashed" d="M110,285 V631" marker-end="url(#arrow-blue)"/>
-<rect class="label-bg" x="120" y="418" width="200" height="56" rx="4"/>
-<text class="code-sm" x="126" y="434">attach · exec · ssh · vnc</text>
-<text class="s-sm" x="126" y="452">terminals and port forwards</text>
-<text class="s-sm" x="126" y="468">go straight to msb</text>
+<text class="s-sm" x="342" y="278">and streams</text>
 
 <path class="edge" d="M545,283 V311" marker-end="url(#arrow)"/>
 <path class="edge" d="M645,244 H661" marker-end="url(#arrow)"/>
@@ -315,11 +309,9 @@ svg { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; color: #1e2b
   <text class="legend" x="325" y="0">host process</text>
   <path class="edge" d="M430,-4 H462" marker-end="url(#arrow)"/>
   <text class="legend" x="472" y="0">control</text>
-  <path class="edge-blue dashed" d="M540,-4 H572" marker-end="url(#arrow-blue)"/>
-  <text class="legend" x="582" y="0">client data path</text>
-  <path class="edge-green" d="M700,-4 H732" marker-end="url(#arrow-green)"/>
-  <text class="legend" x="742" y="0">mediated egress</text>
-  <path class="edge-coral" d="M865,-4 H897" marker-end="url(#arrow-coral)"/>
-  <text class="legend" x="907" y="0">policy decision</text>
+  <path class="edge-green" d="M540,-4 H572" marker-end="url(#arrow-green)"/>
+  <text class="legend" x="582" y="0">mediated egress</text>
+  <path class="edge-coral" d="M705,-4 H737" marker-end="url(#arrow-coral)"/>
+  <text class="legend" x="747" y="0">policy decision</text>
 </g>
 </svg>

@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod authorization;
 pub mod bundled;
+pub mod client;
 pub mod control_api;
 pub mod control_plane;
 mod controller;
@@ -13,9 +14,11 @@ pub mod definitions;
 mod dockerfile;
 pub mod environment;
 pub mod exposed;
+pub mod forward;
 pub mod github;
 pub mod harness;
 mod host_pattern;
+pub mod launch;
 pub mod local;
 pub mod manifest;
 pub mod names;
@@ -38,10 +41,11 @@ pub use control_plane::AgentId;
 pub use controller::{FailureKind, Recheck, ReconcileFailure};
 pub use harness::{Effort, Harness, HarnessAuthMode, HarnessSpec, Model, ModelSelection};
 pub use manifest::{
-    API_VERSION, AccessSpec, AccountSpec, Agent, AgentVariant, AgentVariantName, Condition, ConditionStatus,
-    EnvironmentSpec, HomeSpec, InstructionsSpec, KIND, Lifetime, Metadata, MountSpec, MountedVolume, NestedSandboxes,
-    NetworkAllow, NetworkMode, NetworkSpec, Origin, PlatformManifestSpec, Provenance, ResolvedManifest,
-    ResourcesManifestSpec, RunState, SandboxManifestSpec, SecretSpec, SkillSpec, Spec, Status, VARIANT_KIND,
+    API_VERSION, AccessSpec, AccountSpec, Agent, AgentPhase, AgentVariant, AgentVariantName, Condition,
+    ConditionStatus, EnvironmentSpec, HomeSpec, InstructionsSpec, KIND, Lifetime, Metadata, MountSpec, MountedVolume,
+    NestedSandboxes, NetworkAllow, NetworkMode, NetworkSpec, Origin, PlatformManifestSpec, Provenance,
+    ResolvedManifest, ResourcesManifestSpec, RunState, SandboxManifestSpec, SecretSpec, SkillSpec, Spec, Status,
+    VARIANT_KIND,
 };
 pub use reference::DefinitionReference;
 
