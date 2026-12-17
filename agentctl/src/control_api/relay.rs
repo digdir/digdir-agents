@@ -111,7 +111,36 @@ impl Program {
     }
 }
 
+/// What a program `agentd` runs itself, rather than in a sandbox, does next.
+pub enum OwnEvent {
+    /// What its terminal shows.
+    Output(Bytes),
+    /// Its stream ends for this reason.
+    Ended(Ended),
+}
+
 impl Program {
+    /// A program `agentd` runs itself, in a terminal: `control` takes the client's input and size, `events` are what
+    /// it shows and how its stream ends, and `process` stops it. Once `process` has asked it to stop, it still ends with
+    /// [`OwnEvent::Ended`].
+    #[must_use]
+    pub fn own(
+        control: Rc<dyn TerminalControl>,
+        events: std::pin::Pin<Box<dyn futures_util::Stream<Item = OwnEvent>>>,
+        process: Box<dyn ProgramProcess>,
+    ) -> Self {
+        Self {
+            io: ProgramIo::Terminal(control),
+            events: Box::pin(events.map(|event| {
+                Ok(match event {
+                    OwnEvent::Output(bytes) => ProgramEvent::Output(bytes),
+                    OwnEvent::Ended(ended) => ProgramEvent::Ended(ended),
+                })
+            })),
+            process,
+        }
+    }
+
     /// This program, but once it exits with 0, its stream ends with what `finish` makes of what it showed, as `shown`
     /// keeps it, instead of with its exit. A sign-in ends that way, with what agentd kept, as the client may not hold
     /// its credential.

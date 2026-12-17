@@ -45,6 +45,11 @@ reaches only the repositories you select in GitHub's form. Either way, sign in t
 private window, and agentctl shows whom the token acts as before keeping it. `--web` and `--fine-grained` skip the
 question, and `--from-stdin` takes a token instead.
 
+To have agents reach only what both the user and a GitHub App of your own can, sign in to the app with
+`--app --client-id CLIENT_ID`, the client ID from the app's settings. Turn on "Enable Device Flow" there first. agentd
+runs the sign-in and keeps the token, which GitHub expires after 8 hours unless the app turns that off. agentctl doesn't
+refresh it yet, so log in again once it expires.
+
 Store a secret that agents use, such as an API key, under a name with the hosts its value may reach, and ask for it
 by that name in the manifests that use it:
 

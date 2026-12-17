@@ -21,8 +21,27 @@ pub(crate) async fn sign_in(client: &Client, service: &str, keep: Keep) -> Comma
         service,
         // Where a browser here would not reach the person, such as over SSH, they open the link.
         blocked: crate::launch::launch_blocked(|name| std::env::var_os(name)),
+        announced: false,
     };
     Ok(agent::client::sign_in(client, keep, &mut frontend).await?)
+}
+
+/// Signs in to the GitHub App with the client ID `client_id` with its device flow, which agentd runs, with the person
+/// at this terminal and GitHub's device page opening in this machine's browser. The results are those of
+/// [`agent::client::device_sign_in`].
+pub(crate) async fn device_sign_in(
+    client: &Client,
+    login: &str,
+    user: Option<&str>,
+    client_id: &str,
+) -> CommandResult<Result<Kept, SignInFailure>> {
+    let mut frontend = ThisTerminal {
+        client,
+        service: "GitHub",
+        blocked: crate::launch::launch_blocked(|name| std::env::var_os(name)),
+        announced: false,
+    };
+    Ok(agent::client::device_sign_in(client, login, user, client_id, &mut frontend).await?)
 }
 
 /// This process's terminal, as a frontend for a sign-in.
@@ -31,6 +50,26 @@ struct ThisTerminal<'a> {
     service: &'a str,
     /// Why a browser here would not reach the person, if it would not.
     blocked: Option<String>,
+    /// Whether the person has been told where the sign-in page opens.
+    announced: bool,
+}
+
+impl ThisTerminal<'_> {
+    /// Says where the sign-in page opens: in this machine's browser, or, where that would not reach the person, in a
+    /// browser they open the link in. It ends its line as a terminal in raw mode needs.
+    fn announce(&mut self) {
+        let mut stdout = std::io::stdout();
+        match &self.blocked {
+            None => write!(stdout, "Its sign-in page opens in your browser.\r\n"),
+            Some(reason) => write!(
+                stdout,
+                "No browser here would reach you: {reason}. Open the link it shows in a browser.\r\n"
+            ),
+        }
+        .ok();
+        stdout.flush().ok();
+        self.announced = true;
+    }
 }
 
 impl SignInFrontend for ThisTerminal<'_> {
@@ -48,10 +87,7 @@ impl SignInFrontend for ThisTerminal<'_> {
         wait.until(self.client, agent, ready).await?;
         wait.ready();
         drop(wait);
-        match &self.blocked {
-            None => println!("Its sign-in page opens in your browser."),
-            Some(reason) => println!("No browser here would reach you: {reason}. Open the link it shows in a browser."),
-        }
+        self.announce();
         Ok(())
     }
 
@@ -64,9 +100,12 @@ impl SignInFrontend for ThisTerminal<'_> {
         program: RemoteProgram,
         mut links: impl FnMut(&[u8]) -> Vec<reqwest::Url>,
     ) -> Result<Ended, Error> {
-        let open_links = self.blocked.is_none();
         crate::terminal::relay(program, async |bytes: &[u8]| {
-            if open_links {
+            // A sign-in without an agent to get ready shows something only once the service has taken it.
+            if !self.announced {
+                self.announce();
+            }
+            if self.blocked.is_none() {
                 for link in links(bytes) {
                     open(&link).await;
                 }
