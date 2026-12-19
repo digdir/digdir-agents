@@ -2,6 +2,7 @@
 
 use std::{fmt::Write as _, io::Read as _};
 
+use base64::Engine as _;
 use sandbox::secret_store::SecretReference;
 
 use crate::{
@@ -304,13 +305,23 @@ pub(super) fn launch_linux(request: &LaunchRequest<'_>) -> ProcessLaunch {
             request.working_directory
         );
     }
-    // Codex takes the model as `-m`; effort has no flag of its own and travels as the
-    // `model_reasoning_effort` config override. Validated selections need no TOML escaping.
     if let Some(model) = &request.model_selection.model {
         let _infallible = write!(configuration, " -m {}", shell_single_quoted(model.as_str()));
     }
+    // Codex deprecated -c for effort. A profile overlays the builder's config.toml for this
+    // launch. Encode the opaque effort as a valid profile name and publish the file atomically
+    // so simultaneous launches can share it without ever reading a partial profile.
+    let mut setup = String::new();
     if let Some(effort) = &request.model_selection.effort {
-        let _infallible = write!(configuration, " -c 'model_reasoning_effort=\"{}\"'", effort.as_str());
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(effort.as_str());
+        let profile = format!("agentctl-effort-{encoded}");
+        setup = format!(
+            r#"tmp=$(mktemp "$CODEX_HOME/.agentctl-XXXXXX") &&
+               printf '%s\n' 'model_reasoning_effort = "{effort}"' > "$tmp" &&
+               mv -fT "$tmp" "$CODEX_HOME/{profile}.config.toml" || exit 1;
+            "#
+        );
+        let _infallible = write!(configuration, " --profile {profile}");
     }
     let base = format!("codex {flags} {configuration}");
     // A fresh conversation may start on a positional prompt; `--` keeps a prompt
@@ -330,7 +341,7 @@ pub(super) fn launch_linux(request: &LaunchRequest<'_>) -> ProcessLaunch {
         None => fresh,
     };
     ProcessLaunch {
-        command,
+        command: format!("{setup}{command}"),
         environment: vec![
             ("CODEX_HOME".into(), config),
             (
@@ -543,6 +554,7 @@ mod launch_tests {
         let arguments = launched(&home_with_rollout(None), &test_launch_request(None, None));
 
         assert!(!arguments.contains(&"-m".to_owned()), "{arguments:?}");
+        assert!(!arguments.contains(&"--profile".to_owned()), "{arguments:?}");
         assert!(
             !arguments
                 .iter()
@@ -562,16 +574,34 @@ mod launch_tests {
         };
         let rollout = format!("rollout-2026-10-09T00-00-00-{NATIVE}.jsonl");
 
-        let resumed = launched(&home_with_rollout(Some(&rollout)), &selected);
-        let fresh = launched(&home_with_rollout(None), &selected);
-        for arguments in [&resumed, &fresh] {
-            assert!(has_pair(arguments, "-m", "gpt-5.4-codex"), "{arguments:?}");
-            assert!(
-                has_pair(arguments, "-c", "model_reasoning_effort=\"high\""),
-                "{arguments:?}"
+        let defaults = "model_reasoning_effort = \"low\"\n";
+        for (rollout, resume) in [(None, false), (Some(rollout.as_str()), true)] {
+            let home = home_with_rollout(rollout);
+            let config = home.path().join(".codex");
+            std::fs::write(config.join("config.toml"), defaults).expect("builder config");
+            let arguments = launched(&home, &selected);
+            assert!(has_pair(&arguments, "-m", "gpt-5.4-codex"), "{arguments:?}");
+            let profile = arguments
+                .windows(2)
+                .find(|pair| pair[0] == "--profile")
+                .expect("profile");
+            let path = config.join(format!("{}.config.toml", profile[1]));
+            assert_eq!(
+                std::fs::read_to_string(path).expect("effort profile").trim(),
+                "model_reasoning_effort = \"high\""
             );
+            assert_eq!(
+                std::fs::read_to_string(config.join("config.toml")).expect("builder config"),
+                defaults
+            );
+            if resume {
+                assert_eq!(arguments.last().map(String::as_str), Some(NATIVE));
+            } else {
+                assert!(
+                    arguments.ends_with(&["--".to_owned(), "go".to_owned()]),
+                    "{arguments:?}"
+                );
+            }
         }
-        assert_eq!(resumed.last().map(String::as_str), Some(NATIVE));
-        assert!(fresh.ends_with(&["--".to_owned(), "go".to_owned()]), "{fresh:?}");
     }
 }
