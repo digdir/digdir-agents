@@ -13,6 +13,10 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 ## [Unreleased]
 
+### Changed
+
+- New `agentctl` base images include Claude Code 2.1.353, Codex CLI 0.179.0 and Pi 1.10.0. Existing agents keep their current image.
+
 ## [0.1.0-preview.16] - 2026-12-19
 
 ### Added
