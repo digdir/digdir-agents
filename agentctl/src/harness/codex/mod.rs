@@ -316,9 +316,11 @@ pub(super) fn launch_linux(request: &LaunchRequest<'_>) -> ProcessLaunch {
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(effort.as_str());
         let profile = format!("agentctl-effort-{encoded}");
         setup = format!(
-            r#"tmp=$(mktemp "$CODEX_HOME/.agentctl-XXXXXX") &&
+            r#"profile_path="$CODEX_HOME/{profile}.config.toml"
+               [ ! -d "$profile_path" ] &&
+               tmp=$(mktemp "$CODEX_HOME/.agentctl-XXXXXX") &&
                printf '%s\n' 'model_reasoning_effort = "{effort}"' > "$tmp" &&
-               mv -fT "$tmp" "$CODEX_HOME/{profile}.config.toml" || exit 1;
+               mv -f "$tmp" "$profile_path" || exit 1;
             "#
         );
         let _infallible = write!(configuration, " --profile {profile}");
