@@ -445,6 +445,26 @@ mod tests {
     }
 
     #[test]
+    fn compaction_neither_adds_a_turn_nor_replays_the_retained_history() {
+        // Abridged from the turns on either side of /compact, including the retained prompt.
+        let rollout = include_bytes!("../../../tests/fixtures/codex-0.179-compaction.jsonl");
+        let turns = parse(rollout).expect("parse");
+        assert_eq!(
+            turns.iter().map(user_messages).collect::<Vec<_>>(),
+            [
+                vec!["Reply only AGAIN without tools."],
+                vec!["Without tools reply only COMPACTED."]
+            ]
+        );
+        for (turn, answer) in turns.iter().zip(["AGAIN", "COMPACTED"]) {
+            assert!(matches!(
+                turn.messages.last().and_then(|message| message.parts.last()),
+                Some(Part::Text { text }) if text == answer
+            ));
+        }
+    }
+
+    #[test]
     fn text_codex_puts_into_an_operator_message_is_dropped() {
         // Codex 0.167 puts this text in place of an image it can't process
         // (core/src/image_preparation.rs).
