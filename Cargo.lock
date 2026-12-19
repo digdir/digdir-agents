@@ -3222,8 +3222,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -3279,8 +3279,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agent-client"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "bytes",
  "ciborium",
@@ -3299,8 +3299,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-control-client"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "microsandbox-protocol",
  "microsandbox-protocol-client",
@@ -3315,8 +3315,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-db"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "async-trait",
  "libc",
@@ -3333,8 +3333,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-filesystem"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "bincode",
  "crossbeam-channel",
@@ -3354,8 +3354,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-image"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -3387,8 +3387,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "chrono",
  "libc",
@@ -3398,8 +3398,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-migration"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "microsandbox-db",
  "sea-orm-migration",
@@ -3408,8 +3408,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-network"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3451,8 +3451,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "bytes",
  "chrono",
@@ -3468,8 +3468,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol-client"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "microsandbox-protocol",
  "serde",
@@ -3480,8 +3480,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-runtime"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "base64 0.23.1",
  "cap-primitives",
@@ -3513,8 +3513,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "chrono",
  "hex",
@@ -3530,8 +3530,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types-macros"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3540,8 +3540,8 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-utils"
-version = "0.7.14-digdir.4"
-source = "git+https://github.com/digdir/microsandbox.git?rev=3c08f414403b6991f2374eefb439470a3fff61de#3c08f414403b6991f2374eefb439470a3fff61de"
+version = "0.7.14-digdir.5"
+source = "git+https://github.com/digdir/microsandbox.git?rev=d600f42ff29ae034ab7d375a21d3b9b828c40878#d600f42ff29ae034ab7d375a21d3b9b828c40878"
 dependencies = [
  "dirs",
  "libc",
@@ -3727,7 +3727,7 @@ dependencies = [
  "libc",
  "libloading",
  "log",
- "lru 0.19.2",
+ "lru 0.18.5",
  "msb-imago",
  "msb-vm-memory",
  "msb_krun_arch",

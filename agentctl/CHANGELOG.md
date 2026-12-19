@@ -35,6 +35,8 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 ### Fixed
 
+- An agent starts after the host reboots even when another process has taken the pid of its last VM, instead of failing with `previous runtime pid ... is still alive`, or on Windows with `Access is denied. (os error 5)`. ([#365](https://github.com/digdir/digdir-agents/issues/365))
+- Starting and restarting agents no longer fail at times with `microsandbox install operation in progress until ...; retry after it completes` while nothing is being installed. ([digdir/microsandbox#21](https://github.com/digdir/microsandbox/pull/21))
 - An agent that waited for a volume shows `Provisioning` and its progress in `agentctl tui` once the volume is there, instead of `Waiting` or `Failed` until the agent is ready. ([#409](https://github.com/digdir/digdir-agents/pull/409))
 - On Windows, the mouse, keys with modifiers such as `Ctrl+←`, function keys, Insert and the keypad reach the program in a terminal you open in an agent, such as with `agentctl attach` or `agentctl exec -it`. The mouse wheel scrolls tmux back, and programs like htop and Midnight Commander take clicks. ([#634](https://github.com/digdir/digdir-agents/issues/634))
 - `agentctl prompt`, and `p` in `agentctl tui`, wait for a session that is still resuming and then deliver the prompt, instead of failing with `its harness is resuming`. ([#518](https://github.com/digdir/digdir-agents/issues/518))
