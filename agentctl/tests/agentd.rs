@@ -24,7 +24,8 @@ impl Drop for Daemon {
 /// others. A strict umask, such as the one `install.sh` runs `agentctl self update` under, must not take that away.
 #[test]
 fn agentd_shares_readable_folders_under_a_strict_umask() {
-    let temporary = TempDirectory::new("agentd-umask");
+    // A short label, so that the socket path under macOS's temporary folder stays within what agentd accepts.
+    let temporary = TempDirectory::new("umask");
     let home = temporary.path().join("home");
     let daemon = Daemon(
         Command::new("/bin/sh")
