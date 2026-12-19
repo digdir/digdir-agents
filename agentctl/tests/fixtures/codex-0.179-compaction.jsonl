@@ -1,0 +1,12 @@
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply only AGAIN without tools."}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"],"content_item_metadata":[{"provenance":{"type":"user"}}]}}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"AGAIN","annotations":[],"logprobs":[]}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["unknown"]},"phase":"final_answer","status":"completed"}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"AGAIN"}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply only AGAIN without tools."}]}],"window_number":1}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ContextCompaction"}}}
+{"type":"event_msg","payload":{"type":"task_complete"}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Without tools reply only COMPACTED."}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"],"content_item_metadata":[{"provenance":{"type":"user"}}]}}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"COMPACTED","annotations":[],"logprobs":[]}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["unknown"]},"phase":"final_answer","status":"completed"}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"COMPACTED"}}
