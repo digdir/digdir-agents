@@ -42,7 +42,7 @@ resume_update() {
 
 if [ "${install_mode}" = managed ] && [ -f "${journal}" ] && ! grep -q '^  "phase": "complete"$' "${journal}"; then
   resume_update
-  echo "Installed agentctl and agentd to ${bin_directory}"
+  echo "Installed agentctl to ${bin_directory}"
   exit 0
 fi
 
@@ -93,6 +93,9 @@ release_starts() {
   (
     "${target}/agentctl" --version || exit 1
     "${target}/agentd" --version || exit 1
+    if [ -e "${target}/agent-gui" ]; then
+      "${target}/agent-gui" --version || exit 1
+    fi
   ) >/dev/null 2>&1
 }
 install_release=false
@@ -113,19 +116,85 @@ if [ "${install_release}" = true ]; then
     curl -fsSL "${base}/${archive}" -o "${temporary}/${archive}"
     curl -fsSL "${base}/${archive}.sha256" -o "${temporary}/${archive}.sha256"
   fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${temporary}" && sha256sum -c "${archive}.sha256")
-  else
-    (cd "${temporary}" && shasum -a 256 -c "${archive}.sha256")
-  fi
+  verify() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "${temporary}" && sha256sum -c "$1.sha256")
+    else
+      (cd "${temporary}" && shasum -a 256 -c "$1.sha256")
+    fi
+  }
+  verify "${archive}"
   mkdir "${source_release}"
   tar -xzf "${temporary}/${archive}" -C "${source_release}"
   chmod 0755 "${source_release}/agentctl" "${source_release}/agentd"
   if [ "${install_mode}" = standalone ]; then
+    # A GUI keeps running from the program it started as, holds the home and refuses the new agentd, so nothing
+    # changes while one runs. It holds gui.lock in the home while it does. This shell keeps the lock until it exits, so
+    # no GUI starts from the old program meanwhile. An installed GUI that has not run yet makes the home when it starts,
+    # so the home is made for the lock then.
+    if [ -d "${agent_home}" ] || [ -e "${bin_directory}/agent-gui" ]; then
+      mkdir -p "${agent_home}"
+      exec 9>>"${agent_home}/gui.lock"
+      if command -v flock >/dev/null 2>&1; then
+        flock -n 9 && locked=0 || locked=$?
+      elif command -v perl >/dev/null 2>&1; then
+        # macOS has no flock command. The lock belongs to the file this shell has open, so it outlives perl.
+        perl -MFcntl=:flock -e 'open(my $f, ">>&=", 9) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' &&
+          locked=0 || locked=$?
+      else
+        echo "Install flock or perl, which tell whether agent-gui is running, then install again" >&2
+        exit 1
+      fi
+      case "${locked}" in
+        0) ;;
+        1)
+          echo "agent-gui is running for ${agent_home}. Quit it from its icon in the menu bar or the tray, then install again" >&2
+          exit 1
+          ;;
+        *)
+          echo "Could not tell whether agent-gui is running for ${agent_home}" >&2
+          exit 1
+          ;;
+      esac
+    fi
+    binaries="agentctl agentd"
+    # The GUI's archive is beside the release's, named agent-gui- in place of agent-, and a release from before the
+    # GUI has none. A managed install gets the GUI from the release's own updater instead.
+    gui_archive="agent-gui-${archive#agent-}"
+    if [ -n "${local_archive}" ]; then
+      gui_source="$(dirname "${local_archive}")/${gui_archive}"
+      if [ -f "${gui_source}" ]; then
+        cp "${gui_source}" "${gui_source}.sha256" "${temporary}/"
+      fi
+    else
+      # Only a release without the GUI answers 404. Any other failure stops the install before it changes anything.
+      status="$(curl -sSL -o "${temporary}/${gui_archive}" -w '%{http_code}' "${base}/${gui_archive}")" || {
+        echo "Could not download ${gui_archive}" >&2
+        exit 1
+      }
+      case "${status}" in
+        200) curl -fsSL "${base}/${gui_archive}.sha256" -o "${temporary}/${gui_archive}.sha256" ;;
+        404) rm -f "${temporary}/${gui_archive}" ;;
+        *)
+          echo "Could not download ${gui_archive}: HTTP ${status}" >&2
+          exit 1
+          ;;
+      esac
+    fi
+    if [ -f "${temporary}/${gui_archive}" ]; then
+      verify "${gui_archive}"
+      tar -xzf "${temporary}/${gui_archive}" -C "${source_release}" agent-gui
+      chmod 0755 "${source_release}/agent-gui"
+      binaries="${binaries} agent-gui"
+    else
+      # A GUI that a newer release left would run against this release's agentd.
+      rm -f "${bin_directory}/agent-gui"
+    fi
     mkdir -p "${bin_directory}"
-    install -m 0755 "${source_release}/agentctl" "${bin_directory}/agentctl"
-    install -m 0755 "${source_release}/agentd" "${bin_directory}/agentd"
-    echo "Installed standalone agentctl and agentd to ${bin_directory}"
+    for binary in ${binaries}; do
+      install -m 0755 "${source_release}/${binary}" "${bin_directory}/${binary}"
+    done
+    echo "Installed standalone ${binaries} to ${bin_directory}"
     exit 0
   fi
   "${source_release}/agentctl" --home "${agent_home}" self __publish-release \
@@ -150,4 +219,4 @@ if [ -n "${previous}" ]; then
   set -- "$@" --previous-release "${previous}"
 fi
 "${target}/agentctl" "$@"
-echo "Installed agentctl and agentd to ${bin_directory}"
+echo "Installed agentctl to ${bin_directory}"

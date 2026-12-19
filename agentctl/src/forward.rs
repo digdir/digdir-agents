@@ -149,6 +149,21 @@ impl PortForward {
         self.task.is_finished()
     }
 
+    /// Whether the forward dials the sandbox the agent named `agent` has now, among `agents`. An agent whose sandbox
+    /// is not materialized yet keeps what it has.
+    #[must_use]
+    pub fn dials_current_sandbox(&self, agents: &[crate::Agent], agent: &str) -> bool {
+        agents.iter().any(|listed| {
+            listed.metadata.name == agent
+                && listed
+                    .status
+                    .sandbox
+                    .as_ref()
+                    .and_then(Assignment::id)
+                    .is_none_or(|id| Some(id) == self.assignment.id())
+        })
+    }
+
     /// Stops the listener and drops in-flight relays.
     pub fn stop(&self) {
         self.task.abort();
