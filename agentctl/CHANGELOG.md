@@ -17,6 +17,10 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 - New `agentctl` base images include Claude Code 2.1.353, Codex CLI 0.179.0 and Pi 1.10.0. Existing agents keep their current image. ([#672](https://github.com/digdir/digdir-agents/pull/672))
 
+### Fixed
+
+- `agentctl prompt --wait` on a Claude Code session ends when the turn is interrupted with Esc or a permission prompt is answered No, instead of waiting until it times out. ([#147](https://github.com/digdir/digdir-agents/issues/147))
+
 ## [0.1.0-preview.16] - 2026-12-19
 
 ### Added
