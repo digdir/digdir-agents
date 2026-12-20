@@ -19,13 +19,13 @@ use tokio::sync::OnceCell;
 
 use crate::{backend::RuntimeBundle, error};
 
-// Published runtime bundle digests for Microsandbox 0.7.14-digdir.4. Update these
+// Published runtime bundle digests for Microsandbox 0.7.14-digdir.5. Update these
 // together with the pinned Microsandbox revisions in the workspace manifest.
-const LINUX_X86_64_RUNTIME_SHA256: &str = "a449211c5014c73ff867cc4968efac9ed5b97fc7011d96ec76f4ddc96021a665";
-const LINUX_AARCH64_RUNTIME_SHA256: &str = "29daedcd12f9607d29b32005ec1516bdf702afe91c606aabfa09fce152e4f91d";
-const MACOS_AARCH64_RUNTIME_SHA256: &str = "24b72095c8445dcda0c56fe34f9d77bb0615626fa401019fd9b4a11ff6d9ab8d";
-const WINDOWS_X86_64_RUNTIME_SHA256: &str = "96f55675587e99298e8444e1df10bb57b09191886cbe1c871ba7c897f20726f8";
-const WINDOWS_AARCH64_RUNTIME_SHA256: &str = "8130c7a2d177adccd40cf5e1aaf28d353ed9167556b41ac78ec7f770314a68a2";
+const LINUX_X86_64_RUNTIME_SHA256: &str = "57c82f5ce41dac0506f2d743f5fc60a9eb930aa1347b027aa0641893693361ea";
+const LINUX_AARCH64_RUNTIME_SHA256: &str = "8ee7942f8e71e433e61d717df577905bdcc328dde5f044f13a172e773430c976";
+const MACOS_AARCH64_RUNTIME_SHA256: &str = "0a2165d2ad30ec6e005e2306ca0677d108c9c67389e6f5fd423fedaa3282212a";
+const WINDOWS_X86_64_RUNTIME_SHA256: &str = "f0b271e395d0a13308c2109552846f56e0ff0621fbda1a55962581cf91858988";
+const WINDOWS_AARCH64_RUNTIME_SHA256: &str = "1fc4eda1173fdecc1fa3100920430c51cc0d6254b8abc3311439b192bc4e0627";
 
 /// Keeps Microsandbox's thread-safe ownership model at the SDK boundary.
 #[derive(Clone)]
