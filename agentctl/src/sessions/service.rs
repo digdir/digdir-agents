@@ -9,7 +9,7 @@ use crate::{Error, control_plane, control_plane::WaitPolicy};
 
 use super::{
     AgentSandboxes, ConversationMark, LifecycleState, NewSession, Session, SessionId, SessionName, SessionRequest,
-    SessionRuntime, SharedStore, State, Turn, Wakeup,
+    SessionRuntime, SharedStore, State, Turn, TurnSignals, Wakeup,
 };
 
 /// Ceiling for completion waiting after prompt submission.
@@ -21,6 +21,8 @@ const ACTIVITY_POLL: Duration = Duration::from_millis(250);
 /// Reads what the conversation gained while a caller waits for completion, for a turn ending the
 /// harness does not report.
 const CONVERSATION_POLL: Duration = Duration::from_secs(1);
+/// How many failed reads of the conversation end a wait whose completion has settled.
+const CONVERSATION_READS: u32 = 2;
 
 /// Maximum time to wait for a newly launched harness to accept input.
 const INPUT_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -149,9 +151,11 @@ impl Service {
     /// waits for it to advance with identical waiting activity in two consecutive
     /// polls, 250 ms apart. Work observed during settling requires another
     /// completion. This is a timing heuristic, not identification of an answer
-    /// to this prompt. A turn the operator interrupted, or that ended on an error,
-    /// which some harnesses do not report, also ends the wait once what the
-    /// conversation gained since delivery shows it, within about a second.
+    /// to this prompt. What the conversation gained since delivery adds what some
+    /// harnesses do not report: a turn the operator interrupted, or that ended on
+    /// an error, ends the wait, and a completion settled while input waits to start
+    /// a turn of its own does not. It is read about once a second, and once more as
+    /// a completion settles.
     /// Read the conversation separately with [`Self::turns`].
     ///
     /// In both modes delivery waits for input readiness. The runtime may establish
@@ -187,7 +191,7 @@ impl Service {
         // Without a mark the wait still follows the harness's reports.
         let mark = if wait {
             self.runtime
-                .mark_conversation(&session, &sandbox)
+                .mark_conversation(&session, &sandbox, prompt)
                 .await
                 .unwrap_or_else(|error| {
                     tracing::debug!(%error, session = %id, "could not mark the conversation to follow");
@@ -219,6 +223,8 @@ impl Service {
     ) -> Result<(), Error> {
         let mut settling = None;
         let mut follow_at = tokio::time::Instant::now() + CONVERSATION_POLL;
+        // Reads of the conversation that failed since the completion settled.
+        let mut unread = 0;
         loop {
             let current = self.store.get_session(id).await?;
             let activity = &current.status.reported.activity;
@@ -246,19 +252,42 @@ impl Service {
                     activity.phase == super::Phase::WaitingForInput
                 }
             };
+            let now = tokio::time::Instant::now();
             if activity.turns > completed_before && waiting {
-                if settling.as_ref() == Some(activity) {
-                    return Ok(());
+                if settling.as_ref() != Some(activity) {
+                    settling = Some(activity.clone());
+                    // Read again as soon as the completion has settled.
+                    follow_at = now;
+                } else if now >= follow_at {
+                    // A harness can report input it queued behind the running turn as submitted at
+                    // once, so the completion may be the running turn's. The conversation shows
+                    // whether the input's own turn follows, and then when it ends.
+                    follow_at = now + CONVERSATION_POLL;
+                    match self.follow(&current, sandbox, &mut mark).await {
+                        Some(signals) if !signals.pending => return Ok(()),
+                        Some(_) => unread = 0,
+                        // A read that failed, such as an exec into the sandbox, says nothing of
+                        // queued input. It is tried once more before the report decides alone.
+                        None => {
+                            unread += 1;
+                            if unread >= CONVERSATION_READS {
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
-                settling = Some(activity.clone());
             } else {
                 // A new turn can already be running when the previous completion
                 // is observed. Its permission waits must not satisfy this wait.
                 completed_before = completed_before.max(activity.turns);
                 settling = None;
-                if tokio::time::Instant::now() >= follow_at {
-                    follow_at = tokio::time::Instant::now() + CONVERSATION_POLL;
-                    if self.ended_unreported(&current, sandbox, &mut mark).await {
+                unread = 0;
+                if now >= follow_at {
+                    follow_at = now + CONVERSATION_POLL;
+                    // A turn that ended unreported, but that queued input follows, is not the end of
+                    // the prompt's.
+                    let signals = self.follow(&current, sandbox, &mut mark).await.unwrap_or_default();
+                    if (signals.interrupted || signals.failed) && !signals.pending {
                         return Ok(());
                     }
                 }
@@ -267,16 +296,21 @@ impl Service {
         }
     }
 
-    /// Whether the conversation shows that the turn was interrupted or failed, which the harness may
-    /// not report. A conversation that cannot be read leaves the wait to the harness's reports.
-    async fn ended_unreported(&self, session: &Session, sandbox: &SandboxHandle, mark: &mut ConversationMark) -> bool {
-        match self.runtime.follow_conversation(session, sandbox, mark).await {
-            Ok(signals) => signals.interrupted || signals.failed,
-            Err(error) => {
+    /// What the conversation shows about turns the harness may not report, or nothing when it
+    /// cannot be read.
+    async fn follow(
+        &self,
+        session: &Session,
+        sandbox: &SandboxHandle,
+        mark: &mut ConversationMark,
+    ) -> Option<TurnSignals> {
+        self.runtime
+            .follow_conversation(session, sandbox, mark)
+            .await
+            .inspect_err(|error| {
                 tracing::debug!(%error, session = %session.id, "could not follow the conversation");
-                false
-            }
-        }
+            })
+            .ok()
     }
 
     /// Waits for a report or runtime-observed input readiness. A harness may

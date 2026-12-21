@@ -154,6 +154,7 @@ impl TurnTracker {
         TurnSignals {
             interrupted: false,
             failed: self.failed,
+            pending: false,
         }
     }
 }
@@ -761,7 +762,8 @@ mod tests {
             signals(FAILED_FIXTURE),
             TurnSignals {
                 interrupted: false,
-                failed: true
+                failed: true,
+                pending: false
             }
         );
     }

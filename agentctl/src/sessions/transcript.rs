@@ -83,8 +83,14 @@ pub struct QuestionOption {
 /// What a session's conversation shows about its turns that the harness does not report.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TurnSignals {
-    /// A turn ended because the operator interrupted it or refused a tool call.
+    /// The latest turn that ended was ended by the operator, who interrupted it or refused a tool
+    /// call.
     pub interrupted: bool,
     /// A turn ended on an error, such as the model's.
     pub failed: bool,
+    /// Input sent with or before the prompt being waited for has not been answered yet: it waits
+    /// behind the running turn to start a turn of its own, or has started one that has not ended.
+    /// Input queued after that prompt has its turn is not counted, and neither is input left in
+    /// the queue when the prompt is absorbed into the running turn.
+    pub pending: bool,
 }
