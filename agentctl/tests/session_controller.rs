@@ -4165,3 +4165,26 @@ const fn ended() -> agent::sessions::Evidence {
         outcome: agent::sessions::Outcome::Completed,
     }
 }
+
+/// Red team, a test the design promised and the suite lacks: the prompt's turn ends and a turn
+/// that follows it at once blocks on the operator. The wait ends, since the session waits for
+/// input; without `blocked` in the wait's condition it waits for the follow-up turn instead. This
+/// passes on the change and fails with `|| activity.blocked.is_some()` removed from
+/// `wait_for_completion`.
+#[tokio::test(flavor = "local")]
+async fn red_team_the_wait_ends_on_a_turn_end_with_a_blocked_follow_up_turn() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start(&directory, "9a9a9a9a-9a9a-4a9a-8a9a-9a9a9a9a9a9a").await;
+    harness.runtime.fail_transcript.set(true);
+    let mut waiting = harness.prompt("go");
+    harness.await_delivery(&mut waiting).await;
+    for event in [working(), ended(), working(), blocked()] {
+        harness.report(event).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the prompt's turn ended")
+        .expect("task")
+        .expect("prompt");
+    harness.finish();
+}
