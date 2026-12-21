@@ -408,7 +408,7 @@ pub(super) fn record_launch(
         .map_err(|error| Error::Database(format!("invalid launch time: {error}")))?;
     let activity = serde_json::from_str::<Activity>(&activity)?.applied(
         &Evidence::Launched {
-            prompted: prompt.is_some(),
+            prompted: prompt.as_deref().is_some_and(|prompt| !prompt.trim().is_empty()),
         },
         launched,
     );

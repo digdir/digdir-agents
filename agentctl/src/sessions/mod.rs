@@ -239,10 +239,12 @@ impl Status {
     /// A running harness's state from its activity. A harness blocked on the operator waits for
     /// input whatever it was doing.
     const fn running_state(reported: &Reported) -> State {
+        if reported.activity.blocked.is_some() {
+            return State::WaitingForInput;
+        }
         match reported.activity.phase {
             Phase::Unknown | Phase::Launching => State::Starting,
             Phase::Ready => State::WaitingForInput,
-            Phase::Working if reported.activity.blocked.is_some() => State::WaitingForInput,
             Phase::Working => State::Working,
         }
     }
@@ -254,7 +256,7 @@ impl Status {
     ) -> (State, Option<time::OffsetDateTime>) {
         let activity = &reported.activity;
         match (state, &activity.blocked) {
-            (State::WaitingForInput, Some(blocker)) if matches!(activity.phase, Phase::Working) => {
+            (State::WaitingForInput, Some(blocker)) if !matches!(activity.phase, Phase::Ready) => {
                 (state, Some(blocker.since))
             }
             (State::Working | State::WaitingForInput, _) => (state, activity.phase_since),
@@ -940,14 +942,10 @@ mod tests {
         );
     }
 
-    /// Red team: a harness blocked on the operator before its first turn started, such as a
-    /// prompted launch whose single-attempt `UserPromptSubmit` report was lost and whose first tool
-    /// call then asked for permission, or a Pi extension dialog before the launch prompt's run,
-    /// waits for the operator. `running_state` says so "whatever it was doing", but a Launching
-    /// phase reads Starting, so the TUI does not show it as needing anyone and an upgrade waits on
-    /// it as "(starting)".
+    /// A harness blocked on the operator before its first turn was reported, such as when the
+    /// report of a launch prompt's turn was lost, waits for input.
     #[test]
-    fn red_team_a_blocked_launch_waits_for_input() {
+    fn a_blocked_launch_waits_for_input() {
         let reported = Reported {
             harness_session_id: Some("native".into()),
             harness_transcript_path: None,

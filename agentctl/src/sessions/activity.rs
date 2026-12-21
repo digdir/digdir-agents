@@ -5,7 +5,11 @@
 //! [`Activity::applied`] is the only place the activity changes.
 
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
+
+/// How long a prompt handed over at launch has to start its turn. A harness can drop it, such as
+/// for a sign-in screen, and after this readiness counts as it does for a launch without one.
+const LAUNCH_PROMPT_WINDOW: Duration = Duration::seconds(30);
 
 /// What the harness is doing.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -173,8 +177,10 @@ impl Activity {
     #[must_use]
     pub fn applied(mut self, evidence: &Evidence, at: OffsetDateTime) -> Self {
         // Readiness found after the first input arrived must not undo its turn, and a prompt the
-        // launch handed over is input that has arrived.
-        let awaits_input = matches!(self.phase, Phase::Unknown | Phase::Launching) && !self.launch_prompt;
+        // launch handed over is input that has arrived, while its turn can still start.
+        let prompt_pending =
+            self.launch_prompt && self.phase_since.is_none_or(|since| at - since < LAUNCH_PROMPT_WINDOW);
+        let awaits_input = matches!(self.phase, Phase::Unknown | Phase::Launching) && !prompt_pending;
         if matches!(evidence, Evidence::InputReady) && !awaits_input {
             return self;
         }
@@ -196,7 +202,10 @@ impl Activity {
                     self.phase = Phase::Launching;
                 }
             }
-            Evidence::InputReady => self.phase = Phase::Ready,
+            Evidence::InputReady => {
+                self.phase = Phase::Ready;
+                self.launch_prompt = false;
+            }
             // A harness waiting for input is not blocked, even when it never said that the
             // operator refused or dismissed what blocked it.
             Evidence::Waiting => {
@@ -349,6 +358,15 @@ mod tests {
             Phase::Launching,
             "a row from before launches were recorded"
         );
+    }
+
+    #[test]
+    fn a_prompt_handed_over_at_launch_has_a_window_to_start_its_turn() {
+        let launched = Activity::default().applied(&Evidence::Launched { prompted: true }, at(0));
+        let early = launched.clone().applied(&Evidence::InputReady, at(29));
+        assert_eq!(early, launched, "the prompt's turn can still start");
+        let late = launched.applied(&Evidence::InputReady, at(30));
+        assert_eq!((late.phase, late.launch_prompt), (Phase::Ready, false));
     }
 
     #[test]

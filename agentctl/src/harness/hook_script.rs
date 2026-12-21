@@ -186,7 +186,8 @@ function field(value, limit, cut) {
   if (!cut) return undefined;
   let text = value.slice(0, limit);
   while (Buffer.byteLength(text) > limit) text = text.slice(0, -1);
-  return text;
+  // A cut between the two halves of a character would leave half of it, which no JSON reader takes.
+  return /[\uD800-\uDBFF]$/.test(text) ? text.slice(0, -1) : text;
 }
 "#;
 

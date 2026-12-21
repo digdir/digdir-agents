@@ -352,7 +352,7 @@ impl Reconciler {
             return self.wait_for_resumed_input(session, sandbox).await;
         }
         let activity = &session.status.reported.activity;
-        if matches!(activity.phase, Phase::Launching | Phase::Unknown) && !activity.launch_prompt {
+        if matches!(activity.phase, Phase::Launching | Phase::Unknown) {
             self.record_input_ready(session.id, sandbox).await?;
         }
         Ok(())
@@ -402,10 +402,7 @@ impl Reconciler {
     async fn recheck(&self, id: SessionId) -> Result<Recheck, Error> {
         let session = self.sessions.get_session(id).await?;
         let activity = &session.status.reported.activity;
-        if session.status.lifecycle.state != LifecycleState::Running
-            || activity.phase != Phase::Launching
-            || activity.launch_prompt
-        {
+        if session.status.lifecycle.state != LifecycleState::Running || activity.phase != Phase::Launching {
             return Ok(Recheck::Periodically);
         }
         let age = activity

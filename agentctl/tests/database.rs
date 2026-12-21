@@ -1925,13 +1925,10 @@ fn archiving_a_session_is_recorded_once_and_survives_reopening() {
     });
 }
 
-/// Red team: a session created with an empty prompt (`--prompt ""`, an empty `--file`, or an empty
-/// `initialPrompt` over the Control API) hands its harness no input, so no turn will start. Its
-/// launch must take input once the harness does; otherwise it reads Starting until someone types
-/// into it, the reconciler never probes it, and once it names its conversation it holds every
-/// upgrade back as "(starting)".
+/// A session created with an empty prompt hands its harness no input, so its launch takes input
+/// as soon as the harness does.
 #[test]
-fn red_team_an_empty_prompt_does_not_make_a_prompted_launch() {
+fn an_empty_prompt_does_not_make_a_prompted_launch() {
     use agent::sessions::{Evidence, LaunchRecord, Phase};
     let directory = TempDir::new().expect("temporary directory");
     let database = persistence::Database::open(&directory.path().join("agent.db")).expect("database");

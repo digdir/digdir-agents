@@ -284,11 +284,10 @@ mod tests {
         );
     }
 
-    /// An error cut to its byte limit must still be text agentd can read: a cut inside a
-    /// character that needs two UTF-16 units leaves half of it, which JSON writes as a lone
-    /// surrogate escape that `serde_json` refuses, so the whole turn-end report is a 400.
+    /// An error cut to its byte limit is still text agentd can read, also when the cut falls
+    /// inside a character that takes two UTF-16 units.
     #[tokio::test]
-    async fn red_team_an_error_cut_inside_an_emoji_is_still_readable() {
+    async fn an_error_cut_inside_an_emoji_is_still_readable() {
         let script = super::script().expect("script");
         let failed = serde_json::json!({
             "hook_event_name": "StopFailure",

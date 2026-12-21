@@ -232,6 +232,12 @@ async fn session_reports_require_the_current_launch_token() {
             session.id
         )
     };
+    // An earlier script's idle signal says the harness takes input.
+    assert_eq!(request(port, TOKEN_1, &event("waitingForInput")).await, 204);
+    assert_eq!(
+        database.get_session(session.id).await.expect("session").status.state,
+        agent::sessions::State::WaitingForInput
+    );
     assert_eq!(request(port, TOKEN_1, &event("turnStarted")).await, 204);
     assert_eq!(request(port, TOKEN_1, &event("waitingForInput")).await, 204);
     assert_eq!(request(port, TOKEN_1, &event("turnCompleted")).await, 204);

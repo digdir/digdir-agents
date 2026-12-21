@@ -1811,6 +1811,18 @@ async fn a_prompt_without_wait_still_waits_for_the_harness_to_report_in() {
         .expect("start report");
     fire_and_forget.await.expect("task").expect("delivered");
     assert_eq!(runtime.sent.borrow().as_slice(), ["go"]);
+    assert_eq!(
+        database
+            .get_session(session.id)
+            .await
+            .expect("session")
+            .status
+            .reported
+            .activity
+            .phase,
+        agent::sessions::Phase::Ready,
+        "the readiness the prompt waited for was recorded"
+    );
     agent_task.abort();
     session_task.abort();
 }
@@ -3401,6 +3413,36 @@ async fn a_session_launched_with_a_prompt_is_not_ready_before_its_turn() {
     assert_eq!(state().await, agent::sessions::State::WaitingForInput);
 }
 
+/// A turn blocked on the operator does not hold an archive back: nobody is there to answer it.
+#[tokio::test(flavor = "local")]
+async fn archiving_does_not_wait_for_a_turn_blocked_on_the_operator() {
+    const TOKEN: &str = "aeaeaeae-aeae-4eae-8eae-aeaeaeaeaeae";
+    let directory = TempDir::new().expect("temporary directory");
+    let (database, sandboxes, session) = running_session(&directory, TOKEN, true).await;
+    let runtime = Rc::new(FakeRuntime::default());
+    let reconciler = agent::sessions::Reconciler::new(
+        Rc::new(database.clone()),
+        Rc::new(agent::sessions::AgentSandboxes::new(
+            Rc::new(database.clone()),
+            sandboxes,
+        )),
+        runtime.clone(),
+        "http://platform-api".into(),
+    );
+    report(&database, &session, TOKEN, working()).await;
+    report(&database, &session, TOKEN, blocked()).await;
+    database
+        .set_session_archived("worker", &session.name, true)
+        .await
+        .expect("archive");
+    reconciler.reconcile(session.id).await.expect("archive pass");
+    assert!(!runtime.present.get(), "the blocked turn did not hold the archive");
+    assert_eq!(
+        database.get_session(session.id).await.expect("Session").status.state,
+        agent::sessions::State::Archived
+    );
+}
+
 /// Archiving waits for the turn in progress, then stops the harness and keeps
 /// it stopped; unarchiving leaves it stopped until the next attach.
 #[tokio::test(flavor = "local")]
@@ -4166,13 +4208,10 @@ const fn ended() -> agent::sessions::Evidence {
     }
 }
 
-/// Red team, a test the design promised and the suite lacks: the prompt's turn ends and a turn
-/// that follows it at once blocks on the operator. The wait ends, since the session waits for
-/// input; without `blocked` in the wait's condition it waits for the follow-up turn instead. This
-/// passes on the change and fails with `|| activity.blocked.is_some()` removed from
-/// `wait_for_completion`.
+/// The prompt's turn ends and a turn that follows it at once blocks on the operator: the wait
+/// ends, since the session waits for input.
 #[tokio::test(flavor = "local")]
-async fn red_team_the_wait_ends_on_a_turn_end_with_a_blocked_follow_up_turn() {
+async fn the_wait_ends_on_a_turn_end_with_a_blocked_follow_up_turn() {
     let directory = TempDir::new().expect("directory");
     let harness = ServiceHarness::start(&directory, "9a9a9a9a-9a9a-4a9a-8a9a-9a9a9a9a9a9a").await;
     harness.runtime.fail_transcript.set(true);
