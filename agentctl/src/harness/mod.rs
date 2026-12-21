@@ -894,8 +894,6 @@ pub(crate) fn validate_initial_prompt(prompt: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Recognizes an initialized input line before a harness reports its conversation.
-/// The runtime supplies the visible cursor line and pane title.
 /// What a report from `harness`'s hook, or the platform's extension in it, says about the session,
 /// if anything.
 pub(crate) fn evidence(harness: Harness, facts: &HookFacts, conversation: Conversation<'_>) -> Option<Evidence> {
@@ -906,6 +904,8 @@ pub(crate) fn evidence(harness: Harness, facts: &HookFacts, conversation: Conver
     }
 }
 
+/// Recognizes an initialized input line before a harness reports its conversation.
+/// The runtime supplies the visible cursor line and pane title.
 pub(crate) fn input_ready_without_report(harness: Harness, cursor_line: &str, title: &str) -> bool {
     match harness {
         Harness::ClaudeCode | Harness::Pi => false,

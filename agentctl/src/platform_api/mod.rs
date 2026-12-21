@@ -209,7 +209,7 @@ struct SessionReport {
     /// The signal hook scripts sent before they forwarded `hook`. A harness launched before an
     /// upgrade keeps its script until its next launch.
     #[serde(default)]
-    event: Option<sessions::ActivityEvent>,
+    event: Option<ActivityEvent>,
     /// The conversation a harness start names.
     #[serde(default)]
     native_session_id: String,
@@ -319,4 +319,39 @@ async fn respond(stream: &mut TcpStream, status: u16) -> Result<(), Error> {
     stream.write_all(response.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
+}
+
+/// One activity signal in the report shape hook scripts sent before they forwarded their hook's
+/// own fields. A harness launched before an upgrade can keep that script; remove this with that
+/// shape.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ActivityEvent {
+    /// The harness process started (also carries the native session ID).
+    SessionStart,
+    /// The harness is working on a turn.
+    TurnStarted,
+    /// The harness ended a turn.
+    TurnCompleted,
+    /// The harness finished a turn or is blocked on the operator.
+    WaitingForInput,
+}
+
+impl ActivityEvent {
+    /// The evidence the signal carried, read as the activity model before evidence read it.
+    #[must_use]
+    fn evidence(self, conversation: &str, transcript: Option<&str>) -> sessions::Evidence {
+        match self {
+            Self::SessionStart => sessions::Evidence::Started {
+                conversation: conversation.to_owned(),
+                transcript: transcript.map(str::to_owned),
+            },
+            Self::TurnStarted => sessions::Evidence::Working { turn: None },
+            Self::TurnCompleted => sessions::Evidence::TurnEnded {
+                turn: None,
+                outcome: sessions::Outcome::Completed,
+            },
+            Self::WaitingForInput => sessions::Evidence::Waiting,
+        }
+    }
 }

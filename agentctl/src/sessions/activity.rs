@@ -167,44 +167,17 @@ pub enum Evidence {
     Unblocked,
 }
 
-/// One activity signal in the report shape hook scripts sent before they forwarded their hook's
-/// own fields. A harness launched before an upgrade keeps its script until its next launch.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ActivityEvent {
-    /// The harness process started (also carries the native session ID).
-    SessionStart,
-    /// The harness is working on a turn.
-    TurnStarted,
-    /// The harness ended a turn.
-    TurnCompleted,
-    /// The harness finished a turn or is blocked on the operator.
-    WaitingForInput,
-}
-
-impl ActivityEvent {
-    /// The evidence the signal carried, read as the activity model before evidence read it.
-    #[must_use]
-    pub fn evidence(self, conversation: &str, transcript: Option<&str>) -> Evidence {
-        match self {
-            Self::SessionStart => Evidence::Started {
-                conversation: conversation.to_owned(),
-                transcript: transcript.map(str::to_owned),
-            },
-            Self::TurnStarted => Evidence::Working { turn: None },
-            Self::TurnCompleted => Evidence::TurnEnded {
-                turn: None,
-                outcome: Outcome::Completed,
-            },
-            Self::WaitingForInput => Evidence::Waiting,
-        }
-    }
-}
-
 impl Activity {
-    /// The activity after `evidence`, observed at `at`.
+    /// The activity after `evidence`, observed at `at`. Readiness that changes nothing is not
+    /// applied at all, so it moves no version another writer concluded from.
     #[must_use]
     pub fn applied(mut self, evidence: &Evidence, at: OffsetDateTime) -> Self {
+        // Readiness found after the first input arrived must not undo its turn, and a prompt the
+        // launch handed over is input that has arrived.
+        let awaits_input = matches!(self.phase, Phase::Unknown | Phase::Launching) && !self.launch_prompt;
+        if matches!(evidence, Evidence::InputReady) && !awaits_input {
+            return self;
+        }
         let version = self.version.saturating_add(1);
         let previous = self.phase;
         match evidence {
@@ -223,21 +196,14 @@ impl Activity {
                     self.phase = Phase::Launching;
                 }
             }
-            Evidence::InputReady => {
-                // Readiness found after the first input arrived must not undo its turn, and a
-                // prompt the launch handed over is input that has arrived.
-                if matches!(self.phase, Phase::Unknown | Phase::Launching) && !self.launch_prompt {
-                    self.phase = Phase::Ready;
-                }
-            }
-            // A harness blocked on the operator also waits for input, and a report that names no
-            // request, such as a notification of the dialog the harness just asked through, adds
-            // nothing to the blocker already known.
-            Evidence::Waiting | Evidence::Blocked { request: None, .. } if self.blocked.is_some() => {}
+            Evidence::InputReady => self.phase = Phase::Ready,
+            // A harness waiting for input is not blocked, even when it never said that the
+            // operator refused or dismissed what blocked it.
             Evidence::Waiting => {
                 self.phase = Phase::Ready;
                 self.open_turn = None;
                 self.launch_prompt = false;
+                self.blocked = None;
             }
             Evidence::Working { turn } => {
                 if turn.is_some() {
@@ -261,6 +227,9 @@ impl Activity {
                 self.open_turn = None;
                 self.blocked = None;
             }
+            // A report that names no request, such as a notification of the dialog the harness just
+            // asked through, adds nothing to the blocker already known.
+            Evidence::Blocked { request: None, .. } if self.blocked.is_some() => {}
             Evidence::Blocked { kind, request } => {
                 let since = match &self.blocked {
                     Some(blocker) if blocker.kind == *kind => blocker.since,
@@ -277,7 +246,10 @@ impl Activity {
         if self.phase != previous || self.phase_since.is_none() {
             self.phase_since = Some(at);
         }
-        self.last_event_at = Some(at);
+        // Only the harness's own evidence says when it last reported.
+        if !matches!(evidence, Evidence::InputReady) {
+            self.last_event_at = Some(at);
+        }
         self.version = version;
         self
     }
@@ -380,17 +352,29 @@ mod tests {
     }
 
     #[test]
+    fn readiness_found_by_agentd_is_not_a_report() {
+        let launched = apply(Activity::default(), &[Evidence::Launched { prompted: false }]);
+        assert_eq!(launched.last_event_at, None);
+        let ready = launched.clone().applied(&Evidence::InputReady, at(5));
+        assert_eq!((ready.phase, ready.last_event_at), (Phase::Ready, None));
+        assert_eq!(ready.version, launched.version + 1);
+        assert_eq!(ready.phase_since, Some(at(5)));
+    }
+
+    #[test]
     fn late_starts_and_readiness_do_not_move_a_session_back() {
         let working = apply(
             Activity::default(),
             &[Evidence::Launched { prompted: false }, working("a")],
         );
-        for evidence in [started(), Evidence::InputReady] {
-            let after = working.clone().applied(&evidence, at(5));
-            assert_eq!(after.phase, Phase::Working, "after {evidence:?}");
-            assert_eq!(after.open_turn.as_deref(), Some("a"));
-            assert_eq!(after.version, working.version + 1, "it was still applied");
-        }
+        let after = working.clone().applied(&started(), at(5));
+        assert_eq!((after.phase, after.open_turn.as_deref()), (Phase::Working, Some("a")));
+        assert_eq!(after.version, working.version + 1, "it was still applied");
+        assert_eq!(
+            working.clone().applied(&Evidence::InputReady, at(5)),
+            working,
+            "readiness that changes nothing is not applied"
+        );
         let ready = apply(
             Activity::default(),
             &[Evidence::Launched { prompted: false }, Evidence::Waiting],
@@ -531,9 +515,9 @@ mod tests {
         );
         let idle = notified.clone().applied(&Evidence::Waiting, at(5));
         assert_eq!(
-            (idle.phase, &idle.blocked),
-            (Phase::Working, &asked.blocked),
-            "an idle notification while blocked is about the dialog"
+            (idle.phase, idle.blocked),
+            (Phase::Ready, None),
+            "a harness can wait for input after a refusal it did not report"
         );
         let again = notified.applied(&blocked(BlockerKind::Permission, Some("call")), at(5));
         assert_eq!(again.blocked, asked.blocked, "the same request keeps its start");

@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{AgentId, Error, Harness, ModelSelection};
 
 pub use crate::controller::Reconcile;
-pub use activity::{Activity, ActivityEvent, Blocker, BlockerKind, Evidence, Outcome, Phase, TurnEnd};
+pub use activity::{Activity, Blocker, BlockerKind, Evidence, Outcome, Phase, TurnEnd};
 pub use controller::{AgentNotifier, Controller, ErrorHandler, Wakeup};
 pub use reconciler::Reconciler;
 pub use runtime::{ConversationMark, LaunchContext, Observation, SessionRuntime, Tmux};

@@ -976,12 +976,18 @@ fn evidence_applies_at_the_version_it_was_concluded_from() {
             .expect("readiness")
             .into_activity()
             .expect("applied");
-        assert_eq!(applied.phase, Phase::Launching, "the prompt is input that has arrived");
+        assert_eq!(applied, launched, "the prompt is input that has arrived");
+        let applied = database
+            .apply_evidence_at_version(session.id, launched.version, Evidence::Working { turn: None }, at(12))
+            .await
+            .expect("turn")
+            .into_activity()
+            .expect("applied");
         assert_eq!(applied.version, launched.version + 1);
 
         assert_eq!(
             database
-                .apply_evidence_at_version(session.id, launched.version, Evidence::Waiting, at(12))
+                .apply_evidence_at_version(session.id, launched.version, Evidence::Waiting, at(13))
                 .await
                 .expect("stale conclusion"),
             Applied::Conflict

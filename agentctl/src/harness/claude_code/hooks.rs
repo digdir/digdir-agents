@@ -56,6 +56,8 @@ pub(in crate::harness) fn evidence(facts: &HookFacts, conversation: Conversation
                 message: facts.error.clone(),
             },
         },
+        // Claude Code 2.1.353 names the tool call only in `PreToolUse`, so the request is kept
+        // for when a permission request names it too.
         "PermissionRequest" => Evidence::Blocked {
             kind: if facts.tool_name.as_deref() == Some("AskUserQuestion") {
                 BlockerKind::Question
