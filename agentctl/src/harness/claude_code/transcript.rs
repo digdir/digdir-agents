@@ -289,12 +289,19 @@ fn without_tags(text: &str, tag: &str) -> String {
     let (open, close) = (format!("<{tag}"), format!("</{tag}"));
     let mut rest = text;
     let mut kept = String::with_capacity(text.len());
-    while let Some(start) = [rest.find(&open), rest.find(&close)].into_iter().flatten().min() {
-        let Some(end) = rest[start..].find('>') else {
+    // One pass: each `<` is looked at once, so a prompt of many tags costs no more than its length.
+    while let Some(start) = rest.find('<') {
+        let tail = &rest[start..];
+        if !(tail.starts_with(&open) || tail.starts_with(&close)) {
+            kept.push_str(&rest[..=start]);
+            rest = &rest[start + 1..];
+            continue;
+        }
+        let Some(end) = tail.find('>') else {
             break;
         };
         kept.push_str(&rest[..start]);
-        rest = &rest[start + end + 1..];
+        rest = &tail[end + 1..];
     }
     kept.push_str(rest);
     kept
@@ -1074,6 +1081,20 @@ mod tests {
         // Once the essay's own line starts its turn, nothing is pending, so its wait ends with the
         // essay's turn on the fifth line, not with SECOND's.
         assert_eq!(seen, "q--------");
+    }
+
+    #[test]
+    fn without_tags_removes_only_the_named_tags() {
+        assert_eq!(
+            without_tags(
+                "a<pasted_content id=\"1\">b\nc</pasted_content> < d <x>",
+                "pasted_content"
+            ),
+            "ab\nc < d <x>"
+        );
+        assert_eq!(without_tags("x <pasted_content", "pasted_content"), "x <pasted_content");
+        let many = "</pasted_content>".repeat(60_000) + "end";
+        assert_eq!(without_tags(&many, "pasted_content"), "end");
     }
 
     #[test]
