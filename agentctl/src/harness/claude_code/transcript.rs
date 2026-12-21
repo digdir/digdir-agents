@@ -167,11 +167,8 @@ impl TurnTracker {
                     self.taken = Taken::Turn;
                     self.resolved = true;
                 } else if user_text(entry).is_some_and(|text| prompt_key(&text) == self.prompt) {
-                    // The prompt was not queued and started its turn at once, so input queued
-                    // without its text while the prompt's hooks ran is someone else's.
-                    self.queued -= self.untold;
-                    self.untold = 0;
-                    self.resolved = true;
+                    // The prompt was not queued and started its turn at once.
+                    self.prompt_has_passed();
                 }
             } else if matches!(self.taken, Taken::BeforeEnd | Taken::AfterEnd) {
                 // Claude Code took its own input, such as a notification that a background task
@@ -219,8 +216,26 @@ impl TurnTracker {
                     self.taken = if self.idle { Taken::AfterEnd } else { Taken::BeforeEnd };
                 }
             }
+            // The prompt left the queue without a turn of its own, such as when it is absorbed
+            // into the running turn.
+            _ if content
+                .and_then(Value::as_str)
+                .is_some_and(|text| prompt_key(text) == self.prompt) =>
+            {
+                self.prompt_has_passed();
+            }
             _ => self.leave_queue(),
         }
+    }
+
+    /// The prompt started its turn or left the queue. Claude Code takes the queue in order, so
+    /// nothing sent with or before the prompt is left in it, and what is still counted was sent
+    /// after it: input Claude Code wrote above the prompt's line, or without its text while the
+    /// prompt's hooks ran, or its own input with text it is not recognized by.
+    const fn prompt_has_passed(&mut self) {
+        self.queued = 0;
+        self.untold = 0;
+        self.resolved = true;
     }
 
     /// Operator input left the queue without a turn of its own.
