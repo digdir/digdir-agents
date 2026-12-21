@@ -2173,6 +2173,95 @@ async fn a_session_admitted_before_convergence_is_parked_until_its_optional_harn
     );
 }
 
+/// An agent that turns unready, such as when its version probe is slow on a loaded host, keeps
+/// launches back, but a harness that already runs goes on: its session stays Running, so it still
+/// takes prompts. Once the harness is gone, the session is held as before, and so is a resume.
+#[tokio::test(flavor = "local")]
+async fn a_running_harness_stays_running_while_its_agent_is_not_ready() {
+    let directory = TempDir::new().expect("temporary directory");
+    let (database, sandboxes, session) =
+        running_session(&directory, "d6d6d6d6-d6d6-4d6d-8d6d-d6d6d6d6d6d6", true).await;
+    let mut record = database.get(session.agent_id).await.expect("Agent");
+    record.agent.status.conditions = vec![Condition {
+        kind: "Ready".into(),
+        status: ConditionStatus::False,
+        reason: "ConvergenceFailed".into(),
+        message: "pi --version did not finish within 5s".into(),
+        last_transition_time: None,
+    }];
+    database
+        .update_status(record.id, record.agent.metadata.generation, record.agent.status.clone())
+        .await
+        .expect("not ready");
+    let runtime = Rc::new(FakeRuntime::default());
+    let reconciler = Rc::new(agent::sessions::Reconciler::new(
+        Rc::new(database.clone()),
+        Rc::new(agent::sessions::AgentSandboxes::new(
+            Rc::new(database.clone()),
+            sandboxes,
+        )),
+        runtime.clone(),
+        "http://platform-api".into(),
+    ));
+
+    reconciler.reconcile(session.id).await.expect("reconciled");
+    let running = database.get_session(session.id).await.expect("Session");
+    assert_eq!(running.status.lifecycle.state, agent::sessions::LifecycleState::Running);
+    assert_eq!(running.status.lifecycle.failure, None);
+
+    runtime.present.set(false);
+    reconciler.reconcile(session.id).await.expect("held rather than failed");
+    let held = database.get_session(session.id).await.expect("Session");
+    assert_eq!(held.status.lifecycle.state, agent::sessions::LifecycleState::Starting);
+    assert!(
+        held.status
+            .lifecycle
+            .failure
+            .as_deref()
+            .is_some_and(|reason| reason.contains("pi --version")),
+        "the held reason says why the agent is not ready: {:?}",
+        held.status.lifecycle.failure
+    );
+    assert!(
+        runtime.launch_tokens.borrow().is_empty(),
+        "nothing is launched while the agent is not ready"
+    );
+
+    runtime.present.set(true);
+    // A resume waits for the agent, as a launch does, and leaves the harness it resumed alone.
+    database
+        .update_session_lifecycle(session.id, agent::sessions::Lifecycle::resuming(), 1)
+        .await
+        .expect("resuming");
+    assert_eq!(
+        database
+            .get_session(session.id)
+            .await
+            .expect("Session")
+            .status
+            .lifecycle
+            .state,
+        agent::sessions::LifecycleState::Resuming
+    );
+    reconciler.reconcile(session.id).await.expect("held rather than failed");
+    let resuming = database.get_session(session.id).await.expect("Session");
+    assert_eq!(
+        resuming.status.lifecycle.state,
+        agent::sessions::LifecycleState::Resuming
+    );
+    assert!(
+        resuming
+            .status
+            .lifecycle
+            .failure
+            .as_deref()
+            .is_some_and(|reason| reason.contains("pi --version")),
+        "the resume is held for the agent: {:?}",
+        resuming.status.lifecycle.failure
+    );
+    assert!(runtime.present.get(), "the resumed harness is not stopped");
+}
+
 /// A session on a harness the agent's sandbox does not carry is refused, Ready or not.
 ///
 /// A failed convergence pass keeps a valid observation, so the refusal must still apply: the agent
