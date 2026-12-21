@@ -1084,6 +1084,41 @@ mod tests {
     }
 
     #[test]
+    fn input_dropped_without_its_text_is_not_counted_twice() {
+        // Two inputs are queued without their text while hooks run, and one is dropped. Claude Code
+        // then takes two notifications of its own before the prompt. Only one of them can have been
+        // the untold input that is left, so the second must not take the prompt out of the count.
+        let notification = serde_json::json!({"type": "user", "turnOrigin": "task_notification", "message": {"role": "user", "content": "<task-notification>done</task-notification>"}});
+        let end = serde_json::json!({"type": "system", "subtype": "stop_hook_summary"});
+        let dequeue = serde_json::json!({"type": "queue-operation", "operation": "dequeue"});
+        let lines = jsonl(&[
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue"}),
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue"}),
+            serde_json::json!({"type": "queue-operation", "operation": "remove", "reason": "dropped_by_hook"}),
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue", "content": "Reply with exactly SECOND."}),
+            end.clone(),
+            dequeue.clone(),
+            notification.clone(),
+            end.clone(),
+            dequeue.clone(),
+            notification,
+            end.clone(),
+            dequeue,
+            serde_json::json!({"type": "user", "promptSource": "queued", "turnOrigin": "human", "message": {"role": "user", "content": "Reply with exactly SECOND."}}),
+            end,
+        ]);
+        let mut tracker = TurnTracker::new("Reply with exactly SECOND.");
+        let seen = lines
+            .lines()
+            .map(|line| {
+                tracker.push(format!("{line}\n").as_bytes());
+                if tracker.signals().pending { 'q' } else { '-' }
+            })
+            .collect::<String>();
+        assert_eq!(seen, "qqqqqqqqqqqqq-");
+    }
+
+    #[test]
     fn without_tags_removes_only_the_named_tags() {
         assert_eq!(
             without_tags(
