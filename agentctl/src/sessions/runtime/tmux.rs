@@ -613,8 +613,9 @@ fn input_ready_in(activity: &Activity, now: time::OffsetDateTime) -> Option<std:
         return None;
     }
     let last = activity.last_event_at?;
-    // A clock that stepped back puts the event in the future. It is at most fresh, so input waits
-    // at most the grace, not as long as the step.
+    // A clock that stepped back puts the event in the future. It counts as fresh, so `deliver`, which
+    // sleeps once, waits at most the grace rather than the step. A caller that polls still sees it
+    // as fresh until the clock catches up.
     let quiet = (now - last).max(time::Duration::ZERO);
     let grace = time::Duration::try_from(INPUT_READY_GRACE).ok()?;
     if quiet >= grace {
