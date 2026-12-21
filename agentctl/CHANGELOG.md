@@ -21,6 +21,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 - `agentctl prompt --wait` on a Claude Code session ends when the turn is interrupted with Esc or a permission prompt is answered No, instead of waiting until it times out. ([#147](https://github.com/digdir/digdir-agents/issues/147))
 - `agentctl prompt --wait` on a Codex session ends when the turn ends on an error, such as a model the account can't use, instead of waiting until it times out. ([#150](https://github.com/digdir/digdir-agents/issues/150))
+- A session whose harness is running stays running while its agent is not ready for a moment, such as while a version check is slow on a busy host. It no longer reads `Starting` then, and still takes `agentctl prompt` and `agentctl attach`. ([#678](https://github.com/digdir/digdir-agents/pull/678))
 
 ## [0.1.0-preview.16] - 2026-12-19
 

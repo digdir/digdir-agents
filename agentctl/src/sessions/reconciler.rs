@@ -168,10 +168,21 @@ impl Reconciler {
             self.sessions.reset_session_launch_attempts(session.id).await?;
             return Ok(Lifecycle::idle());
         }
-        if let Some(held) = launch_blocked(&agent, session) {
-            return Ok(held);
+        // The hold keeps a harness from being launched. One that may already run is looked at first,
+        // so that an agent which turns unready for a moment, such as when a version probe is slow,
+        // does not take its running sessions out of Running and refuse their prompts.
+        let held = launch_blocked(&agent, session);
+        let may_run = matches!(
+            session.status.lifecycle.state,
+            LifecycleState::Running | LifecycleState::Resuming
+        );
+        if let Some(held) = held.as_ref().filter(|_| !may_run) {
+            return Ok(held.clone());
         }
-        let sandbox = self.sandboxes.open(&agent).await?;
+        let sandbox = match self.sandboxes.open(&agent).await {
+            Ok(sandbox) => sandbox,
+            Err(error) => return held.ok_or(error),
+        };
         let platform = &sandbox.snapshot().image.platform;
         // TODO: Generalize the session runtime when a concrete non-Linux driver establishes its required contract.
         if platform.os != "linux" {
@@ -184,7 +195,11 @@ impl Reconciler {
         let launch = self.sessions.session_launch_state(session.id).await?;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
 
-        if let Observation::Alive { attached, idle_seconds } = self.runtime.observe(session, &sandbox).await? {
+        let observation = match self.runtime.observe(session, &sandbox).await {
+            Ok(observation) => observation,
+            Err(error) => return held.ok_or(error),
+        };
+        if let Observation::Alive { attached, idle_seconds } = observation {
             if !attached
                 && effective_idle_seconds(&session.status.reported.activity, idle_seconds, now) >= IDLE_AFTER_SECONDS
             {
@@ -208,6 +223,9 @@ impl Reconciler {
                 self.wait_for_resumed_input(session, &sandbox, &state.token).await?;
             }
             return Ok(Lifecycle::running());
+        }
+        if let Some(held) = held {
+            return Ok(held);
         }
 
         let mut attempts = 0;
