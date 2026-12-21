@@ -283,4 +283,21 @@ mod tests {
             "an ID that does not fit is left out"
         );
     }
+
+    /// An error cut to its byte limit must still be text agentd can read: a cut inside a
+    /// character that needs two UTF-16 units leaves half of it, which JSON writes as a lone
+    /// surrogate escape that `serde_json` refuses, so the whole turn-end report is a 400.
+    #[tokio::test]
+    async fn red_team_an_error_cut_inside_an_emoji_is_still_readable() {
+        let script = super::script().expect("script");
+        let failed = serde_json::json!({
+            "hook_event_name": "StopFailure",
+            "session_id": "native",
+            "prompt_id": "p1",
+            "error": format!("{}{}", "a".repeat(HookFacts::MAX_ERROR_BYTES - 3), "\u{1F600}".repeat(4)),
+        });
+        let sent = report(&script, &failed).await.expect("a report");
+        let parsed: HookFacts = serde_json::from_value(sent["hook"].clone()).expect("agentd reads it");
+        assert!(parsed.within_limits());
+    }
 }
