@@ -1071,8 +1071,9 @@ mod tests {
                 if tracker.signals().pending { 'q' } else { '-' }
             })
             .collect::<String>();
-        // Nothing of the waited prompt's is pending where the essay's turn ends, on the fifth line.
-        assert_eq!(&seen[4..5], "-", "{seen}");
+        // Once the essay's own line starts its turn, nothing is pending, so its wait ends with the
+        // essay's turn on the fifth line, not with SECOND's.
+        assert_eq!(seen, "q--------");
     }
 
     #[test]
@@ -1098,9 +1099,9 @@ mod tests {
                 if tracker.signals().pending { 'q' } else { '-' }
             })
             .collect::<String>();
-        // The prompt's turn ended on the fourth line, and nothing of the operator's waits after
-        // the notice's turn.
-        assert_eq!(&seen[6..], "-", "{seen}");
+        // The prompt is pending until it is absorbed, and its wait ends with the turn it was
+        // absorbed into, on the fourth line, not with the notice's turn after it.
+        assert_eq!(seen, "qq-----");
     }
 
     #[test]
