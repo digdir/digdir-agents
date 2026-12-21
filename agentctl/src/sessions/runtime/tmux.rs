@@ -449,14 +449,10 @@ impl super::SessionRuntime for Tmux {
         sandbox: &'a SandboxHandle,
     ) -> ::sandbox::LocalFuture<'a, Result<bool, Error>> {
         Box::pin(async move {
-            match session.status.reported.activity.phase {
-                Phase::WaitingForInput => return Ok(true),
-                Phase::Working => {
-                    return Ok(
-                        input_ready_in(&session.status.reported.activity, time::OffsetDateTime::now_utc()).is_none(),
-                    );
-                }
-                Phase::Unknown => {}
+            if let Some(ready) =
+                input_ready_from_reports(&session.status.reported.activity, time::OffsetDateTime::now_utc())
+            {
+                return Ok(ready);
             }
             let output = run_lifecycle_execution(sandbox, ExecutionSpec::command(
                 SandboxPath::new("/bin/sh"),
@@ -605,12 +601,23 @@ async fn deliver(session: &Session, sandbox: &SandboxHandle, prompt: &str) -> Re
     }
 }
 
-/// How much longer to hold input for a harness whose latest hook event is
-/// recent, or `None` when it can take input now: a harness waiting for input
-/// is ready by definition, and one whose last event is older than
-/// [`INPUT_READY_GRACE`] has had its input loop up for at least that long.
+/// Whether the harness can take input, as far as its reports tell, or `None` when it has not
+/// reported in this launch and only its screen can tell.
+fn input_ready_from_reports(activity: &Activity, now: time::OffsetDateTime) -> Option<bool> {
+    match activity.phase {
+        Phase::Ready => Some(true),
+        _ if activity.blocked.is_some() => Some(true),
+        Phase::Working => Some(input_ready_in(activity, now).is_none()),
+        Phase::Unknown | Phase::Launching => activity.last_event_at.map(|_| input_ready_in(activity, now).is_none()),
+    }
+}
+
+/// How much longer to hold input for a harness whose latest report is
+/// recent, or `None` when it can take input now: a harness waiting for input,
+/// or blocked on the operator, is ready by definition, and one whose last report
+/// is older than [`INPUT_READY_GRACE`] has had its input loop up for at least that long.
 fn input_ready_in(activity: &Activity, now: time::OffsetDateTime) -> Option<std::time::Duration> {
-    if activity.phase == Phase::WaitingForInput {
+    if activity.phase == Phase::Ready || activity.blocked.is_some() {
         return None;
     }
     let last = activity.last_event_at?;
@@ -1147,6 +1154,47 @@ mod tests {
         assert_eq!(super::ready_input("invalid\nold prompt\n"), None);
     }
 
+    /// A launching harness that reported is ready after the grace, as a harness takes input soon
+    /// after it starts; one that has not reported is left to its screen, as a harness can report
+    /// nothing before its first prompt.
+    #[test]
+    fn reports_decide_readiness_unless_the_launch_has_not_reported() {
+        let now = time::OffsetDateTime::from_unix_timestamp(10_000).expect("timestamp");
+        let activity = |phase, reported: Option<i64>| Activity {
+            phase,
+            last_event_at: reported.map(|seconds| now - time::Duration::seconds(seconds)),
+            ..Activity::default()
+        };
+        let cases = [
+            (activity(Phase::Ready, None), Some(true)),
+            (activity(Phase::Working, Some(0)), Some(false)),
+            (activity(Phase::Working, Some(3)), Some(true)),
+            (activity(Phase::Launching, Some(0)), Some(false)),
+            (activity(Phase::Launching, Some(3)), Some(true)),
+            (activity(Phase::Unknown, Some(3)), Some(true)),
+            (activity(Phase::Launching, None), None),
+            (activity(Phase::Unknown, None), None),
+            (
+                Activity {
+                    blocked: Some(crate::sessions::Blocker {
+                        kind: crate::sessions::BlockerKind::Question,
+                        request: None,
+                        since: now,
+                    }),
+                    ..activity(Phase::Working, Some(0))
+                },
+                Some(true),
+            ),
+        ];
+        for (activity, expected) in cases {
+            assert_eq!(
+                super::input_ready_from_reports(&activity, now),
+                expected,
+                "{activity:?}"
+            );
+        }
+    }
+
     #[test]
     fn input_waits_out_the_grace_after_a_recent_event_unless_the_harness_is_waiting() {
         let now = time::OffsetDateTime::from_unix_timestamp(10_000).expect("timestamp");
@@ -1166,13 +1214,26 @@ mod tests {
         };
         assert_eq!(input_ready_in(&quiet, now), None);
         let waiting = Activity {
-            phase: Phase::WaitingForInput,
-            ..just_started
+            phase: Phase::Ready,
+            ..just_started.clone()
         };
         assert_eq!(
             input_ready_in(&waiting, now),
             None,
             "a completed turn means the input loop is up"
+        );
+        let blocked = Activity {
+            blocked: Some(crate::sessions::Blocker {
+                kind: crate::sessions::BlockerKind::Permission,
+                request: None,
+                since: now,
+            }),
+            ..just_started
+        };
+        assert_eq!(
+            input_ready_in(&blocked, now),
+            None,
+            "a blocked harness waits for the operator"
         );
         assert_eq!(
             input_ready_in(&Activity::default(), now),

@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{AgentId, Error, Harness, ModelSelection};
 
 pub use crate::controller::Reconcile;
-pub use activity::{Activity, ActivityEvent, Phase};
+pub use activity::{Activity, ActivityEvent, Blocker, BlockerKind, Evidence, Outcome, Phase, TurnEnd};
 pub use controller::{AgentNotifier, Controller, ErrorHandler, Wakeup};
 pub use reconciler::Reconciler;
 pub use runtime::{ConversationMark, LaunchContext, Observation, SessionRuntime, Tmux};
@@ -236,17 +236,13 @@ impl Status {
         }
     }
 
-    /// A running harness's state from its reports. A start report always
-    /// folds to `Working`, so an `Unknown` phase means the current launch has
-    /// not reported yet, even when an earlier launch left a native ID behind
-    /// for resumption.
+    /// A running harness's state from its activity. A harness blocked on the operator waits for
+    /// input whatever it was doing.
     const fn running_state(reported: &Reported) -> State {
-        if reported.harness_session_id.is_none() {
-            return State::Starting;
-        }
         match reported.activity.phase {
-            Phase::Unknown => State::Starting,
-            Phase::WaitingForInput => State::WaitingForInput,
+            Phase::Unknown | Phase::Launching => State::Starting,
+            Phase::Ready => State::WaitingForInput,
+            Phase::Working if reported.activity.blocked.is_some() => State::WaitingForInput,
             Phase::Working => State::Working,
         }
     }
@@ -256,9 +252,13 @@ impl Status {
         reported: &Reported,
         lifecycle_since: Option<time::OffsetDateTime>,
     ) -> (State, Option<time::OffsetDateTime>) {
-        match state {
-            State::Working | State::WaitingForInput => (state, reported.activity.phase_since),
-            State::Starting | State::Idle | State::Archiving | State::Archived | State::Failed => {
+        let activity = &reported.activity;
+        match (state, &activity.blocked) {
+            (State::WaitingForInput, Some(blocker)) if matches!(activity.phase, Phase::Working) => {
+                (state, Some(blocker.since))
+            }
+            (State::Working | State::WaitingForInput, _) => (state, activity.phase_since),
+            (State::Starting | State::Idle | State::Archiving | State::Archived | State::Failed, _) => {
                 (state, lifecycle_since)
             }
         }
@@ -643,8 +643,8 @@ pub trait SessionStore: SessionReports {
     /// Durably records a new harness launch and consumes its initial prompt atomically.
     /// Returns the consumed prompt for this attempt. It is never restored, even
     /// if launch fails; recovery can therefore start an empty conversation.
-    /// The previous launch's activity is reset so the session reads as
-    /// [`State::Starting`] until this launch reports; the native ID and
+    /// The launch is applied to the activity as [`Evidence::Launched`], so the session reads as
+    /// [`State::Starting`] until the harness can take input; the native ID and
     /// transcript location survive because a resumed conversation keeps them.
     fn record_session_launch(
         &self,
@@ -657,6 +657,54 @@ pub trait SessionStore: SessionReports {
 
     /// Resets the consecutive-launch counter after a sustained healthy observation.
     fn reset_session_launch_attempts(&self, id: SessionId) -> ::sandbox::LocalFuture<'_, Result<(), Error>>;
+
+    /// Applies what agentd concluded from the session's activity at `version`, only while it is
+    /// still at that version.
+    fn apply_evidence_at_version(
+        &self,
+        id: SessionId,
+        version: u64,
+        evidence: Evidence,
+        at: OffsetDateTime,
+    ) -> ::sandbox::LocalFuture<'_, Result<Applied, Error>>;
+}
+
+/// Who vouches for a piece of evidence, and so whether it still applies when it arrives.
+#[derive(Clone, Debug)]
+pub enum Guard {
+    /// A report from one launch of the harness: it applies while that launch is current, once
+    /// per event ID.
+    Launch {
+        /// The launch's bearer token.
+        token: LaunchToken,
+        /// The report's own ID, the same across its retries.
+        event_id: uuid::Uuid,
+    },
+    /// A conclusion agentd drew from the activity at this version: it applies only while nothing
+    /// else has been applied since.
+    Version(u64),
+}
+
+/// What became of a piece of evidence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Applied {
+    /// It was applied, giving this activity.
+    Applied(Activity),
+    /// The same report was applied before.
+    Duplicate,
+    /// Other evidence was applied since the version it was concluded from.
+    Conflict,
+}
+
+impl Applied {
+    /// The activity the evidence gave, when it was applied.
+    #[must_use]
+    pub fn into_activity(self) -> Option<Activity> {
+        match self {
+            Self::Applied(activity) => Some(activity),
+            Self::Duplicate | Self::Conflict => None,
+        }
+    }
 }
 
 /// What a running harness reports about itself, recorded for its exact launch.
@@ -666,36 +714,34 @@ pub trait SessionStore: SessionReports {
 /// reports travel (today, harness hooks posting to the Platform API) is a
 /// transport detail below this trait.
 pub trait SessionReports {
-    /// Atomically records start identity, transcript location and activity for
-    /// this launch. Duplicate event IDs return `None`; stale tokens return `Error::NotFound`.
-    fn record_session_start_for_launch<'a>(
+    /// The harness of the launch `token` identifies, or `Error::NotFound` when it is not the
+    /// session's current launch.
+    fn launch_harness<'a>(
         &'a self,
         id: SessionId,
         token: &'a LaunchToken,
-        event_id: uuid::Uuid,
-        native: &'a str,
-        transcript_path: Option<&'a str>,
-        at: time::OffsetDateTime,
-    ) -> ::sandbox::LocalFuture<'a, Result<Option<crate::sessions::Activity>, Error>>;
+    ) -> ::sandbox::LocalFuture<'a, Result<Harness, Error>>;
 
-    /// Folds one activity event into the session's activity, only when `token`
-    /// still identifies this exact launch, and returns the folded activity.
-    /// A stale token or duplicate event ID is a no-op that returns `None`.
-    fn apply_session_activity_for_launch<'a>(
+    /// Applies what the launch `token` identifies reported. A start also records the conversation's
+    /// ID and transcript location. A stale token returns `Error::NotFound`.
+    fn apply_reported_evidence<'a>(
         &'a self,
         id: SessionId,
         token: &'a LaunchToken,
         event_id: uuid::Uuid,
-        event: ActivityEvent,
+        evidence: Evidence,
         at: OffsetDateTime,
-    ) -> ::sandbox::LocalFuture<'a, Result<Option<Activity>, Error>>;
+    ) -> ::sandbox::LocalFuture<'a, Result<Applied, Error>>;
 }
 
 pub(crate) type SharedStore = std::rc::Rc<dyn SessionStore>;
 
 #[cfg(test)]
 mod tests {
-    use super::{Activity, LaunchToken, Lifecycle, LifecycleState, Phase, Reported, SessionName, State, Status};
+    use super::{
+        Activity, Blocker, BlockerKind, LaunchToken, Lifecycle, LifecycleState, Phase, Reported, SessionName, State,
+        Status,
+    };
 
     #[test]
     fn names_are_validated_when_deserialized_and_launch_tokens_are_redacted() {
@@ -795,7 +841,7 @@ mod tests {
             harness_session_id: Some("native".into()),
             harness_transcript_path: None,
             activity: Activity {
-                phase: Phase::WaitingForInput,
+                phase: Phase::Ready,
                 phase_since: Some(at(10)),
                 ..Activity::default()
             },
@@ -820,18 +866,34 @@ mod tests {
                 ..Activity::default()
             },
         };
+        let blocked = |phase: Phase| {
+            let mut reported = reported(phase);
+            reported.activity.blocked = Some(Blocker {
+                kind: BlockerKind::Permission,
+                request: None,
+                since: time::OffsetDateTime::UNIX_EPOCH,
+            });
+            reported
+        };
+        // A harness can name its conversation only once its first turn has started, so a session
+        // that is ready, or already working, need not have reported one.
+        let unnamed = |phase: Phase| Reported {
+            harness_session_id: None,
+            ..reported(phase)
+        };
         let cases = [
             (Lifecycle::default(), Reported::default(), State::Starting),
             (Lifecycle::resuming(), Reported::default(), State::Starting),
             (Lifecycle::running(), Reported::default(), State::Starting),
+            (Lifecycle::running(), reported(Phase::Launching), State::Starting),
             (Lifecycle::running(), reported(Phase::Working), State::Working),
             (Lifecycle::running(), reported(Phase::Unknown), State::Starting),
-            (
-                Lifecycle::running(),
-                reported(Phase::WaitingForInput),
-                State::WaitingForInput,
-            ),
-            (Lifecycle::idle(), reported(Phase::WaitingForInput), State::Idle),
+            (Lifecycle::running(), reported(Phase::Ready), State::WaitingForInput),
+            (Lifecycle::running(), unnamed(Phase::Ready), State::WaitingForInput),
+            (Lifecycle::running(), unnamed(Phase::Working), State::Working),
+            (Lifecycle::running(), blocked(Phase::Working), State::WaitingForInput),
+            (Lifecycle::running(), blocked(Phase::Ready), State::WaitingForInput),
+            (Lifecycle::idle(), reported(Phase::Ready), State::Idle),
             (Lifecycle::failed("boom"), reported(Phase::Working), State::Failed),
             (
                 Lifecycle::starting("not ready"),
@@ -840,10 +902,41 @@ mod tests {
             ),
         ];
         for (lifecycle, reported, expected) in cases {
-            let status = Status::new(lifecycle.clone(), reported);
-            assert_eq!(status.state, expected, "{lifecycle:?}");
+            let status = Status::new(lifecycle.clone(), reported.clone());
+            assert_eq!(status.state, expected, "{lifecycle:?} {:?}", reported.activity);
             assert_eq!(status.lifecycle, lifecycle);
         }
         assert_eq!(Lifecycle::idle().state, LifecycleState::Idle);
+    }
+
+    #[test]
+    fn a_blocked_turn_waits_for_input_since_it_was_blocked() {
+        let at = |seconds| time::OffsetDateTime::from_unix_timestamp(seconds).expect("timestamp");
+        let mut reported = Reported {
+            harness_session_id: Some("native".into()),
+            harness_transcript_path: None,
+            activity: Activity {
+                phase: Phase::Working,
+                phase_since: Some(at(10)),
+                blocked: Some(Blocker {
+                    kind: BlockerKind::Question,
+                    request: None,
+                    since: at(20),
+                }),
+                ..Activity::default()
+            },
+        };
+        let status = Status::observed(Lifecycle::running(), reported.clone(), Some(at(1)), None);
+        assert_eq!(
+            (status.state, status.state_since),
+            (State::WaitingForInput, Some(at(20)))
+        );
+        reported.activity.blocked = None;
+        let status = Status::observed(Lifecycle::running(), reported, Some(at(1)), None);
+        assert_eq!(
+            (status.state, status.state_since),
+            (State::Working, Some(at(10))),
+            "the turn goes on from where it started"
+        );
     }
 }

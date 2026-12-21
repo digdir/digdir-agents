@@ -4,11 +4,11 @@ use std::{rc::Rc, time::Duration};
 
 use ::sandbox::LocalFuture;
 
-use crate::Error;
+use crate::{Error, controller::Recheck};
 
 use super::{
-    Activity, ActivityEvent, AgentSandboxes, LaunchRecord, LaunchToken, Lifecycle, LifecycleState, Phase, Session,
-    SessionId, SessionRuntime, SharedStore, runtime::Observation,
+    Activity, AgentSandboxes, Applied, Evidence, LaunchRecord, LaunchState, LaunchToken, Lifecycle, LifecycleState,
+    Phase, Session, SessionId, SessionRuntime, SharedStore, runtime::Observation,
 };
 
 /// A launch is considered healthy after surviving this long, resetting backoff.
@@ -25,6 +25,12 @@ const IDLE_AFTER_SECONDS: u64 = 30 * 60;
 /// when archiving or upgrading: the harness is stuck, gone, or was never
 /// prompted. A working harness redraws its terminal every second or so.
 const TURN_QUIET_SECONDS: u64 = 60;
+
+/// How long after a launch, and how often, a harness that cannot take input yet is looked at
+/// again. After that it is looked at on periodic passes.
+const LAUNCH_READY_WINDOW: time::Duration = time::Duration::minutes(1);
+const LAUNCH_READY_POLL: Duration = Duration::from_secs(1);
+const LAUNCH_READY_POLL_MAX: Duration = Duration::from_secs(15);
 
 /// Maximum time for a resumed harness to reach its empty input prompt.
 const RESUME_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -119,14 +125,15 @@ impl Reconciler {
         Ok(Lifecycle::archived())
     }
 
-    /// Whether the harness is visibly working on a turn: it reports working, or
-    /// has not reported yet, is still running, and its terminal or transcript
-    /// moved recently. The report alone can be stale, for example after a crash.
+    /// Whether the harness is visibly working on a turn: it is working and not blocked on the
+    /// operator, or cannot take input yet, is still running, and its terminal or transcript
+    /// moved recently. The activity alone can be stale, for example after a crash.
     ///
     /// The harness's own report decides, not the derived state, which reads
     /// Archived once an earlier archive pass has failed.
     async fn mid_turn(&self, session: &Session, sandbox: &::sandbox::SandboxHandle) -> Result<bool, Error> {
-        if !matches!(session.status.reported.activity.phase, Phase::Working | Phase::Unknown) {
+        let activity = &session.status.reported.activity;
+        if !matches!(activity.phase, Phase::Working | Phase::Launching | Phase::Unknown) || activity.blocked.is_some() {
             return Ok(false);
         }
         let Observation::Alive { idle_seconds, .. } = self.runtime.observe(session, sandbox).await? else {
@@ -215,15 +222,8 @@ impl Reconciler {
             {
                 self.sessions.reset_session_launch_attempts(session.id).await?;
             }
-            if session.status.lifecycle.state == LifecycleState::Resuming {
-                let state = launch
-                    .as_ref()
-                    .ok_or_else(|| Error::Session("resumed harness has no launch record".into()))?;
-                if state.sandbox != sandbox_id {
-                    return Err(Error::Session("resumed harness belongs to a replaced sandbox".into()));
-                }
-                self.wait_for_resumed_input(session, &sandbox, &state.token).await?;
-            }
+            self.confirm_input(session, launch.as_ref(), &sandbox_id, &sandbox)
+                .await?;
             return Ok(Lifecycle::running());
         }
         if let Some(held) = held {
@@ -301,40 +301,68 @@ impl Reconciler {
             )
             .await?;
         if resume.is_some() {
-            self.wait_for_resumed_input(session, sandbox, &token).await?;
+            self.wait_for_resumed_input(session, sandbox).await?;
         }
         Ok(Lifecycle::running())
     }
 
-    async fn wait_for_resumed_input(
+    /// Records that the harness can take input once the runtime says so, and returns whether it
+    /// can. Applied only while nothing else was applied since the activity was read.
+    async fn record_input_ready(&self, id: SessionId, sandbox: &::sandbox::SandboxHandle) -> Result<bool, Error> {
+        loop {
+            let current = self.sessions.get_session(id).await?;
+            let activity = &current.status.reported.activity;
+            if activity.phase == Phase::Ready || activity.blocked.is_some() {
+                return Ok(true);
+            }
+            if !self.runtime.input_ready(&current, sandbox).await.unwrap_or(false) {
+                return Ok(false);
+            }
+            match self
+                .sessions
+                .apply_evidence_at_version(
+                    id,
+                    activity.version,
+                    Evidence::InputReady,
+                    time::OffsetDateTime::now_utc(),
+                )
+                .await?
+            {
+                Applied::Applied(_) | Applied::Duplicate => return Ok(true),
+                // Something was reported since; decide again on what it changed.
+                Applied::Conflict => {}
+            }
+        }
+    }
+
+    /// Records whether a live harness takes input: a resumed one must, before it counts as
+    /// running again; a launch that cannot yet is looked at again soon, as `recheck` says.
+    async fn confirm_input(
         &self,
         session: &Session,
+        launch: Option<&LaunchState>,
+        sandbox_id: &str,
         sandbox: &::sandbox::SandboxHandle,
-        token: &LaunchToken,
     ) -> Result<(), Error> {
+        if session.status.lifecycle.state == LifecycleState::Resuming {
+            let state = launch.ok_or_else(|| Error::Session("resumed harness has no launch record".into()))?;
+            if state.sandbox != sandbox_id {
+                return Err(Error::Session("resumed harness belongs to a replaced sandbox".into()));
+            }
+            return self.wait_for_resumed_input(session, sandbox).await;
+        }
+        let activity = &session.status.reported.activity;
+        if matches!(activity.phase, Phase::Launching | Phase::Unknown) && !activity.launch_prompt {
+            self.record_input_ready(session.id, sandbox).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_resumed_input(&self, session: &Session, sandbox: &::sandbox::SandboxHandle) -> Result<(), Error> {
         let waiting = async {
             loop {
-                let current = self.sessions.get_session(session.id).await?;
-                let ready = match current.status.reported.activity.phase {
-                    Phase::WaitingForInput => return Ok(()),
-                    Phase::Unknown | Phase::Working => {
-                        self.runtime.input_ready(&current, sandbox).await.unwrap_or(false)
-                    }
-                };
-                if ready {
-                    let applied = self
-                        .sessions
-                        .apply_session_activity_for_launch(
-                            session.id,
-                            token,
-                            uuid::Uuid::new_v4(),
-                            ActivityEvent::WaitingForInput,
-                            time::OffsetDateTime::now_utc(),
-                        )
-                        .await?;
-                    return applied.map(|_| ()).ok_or_else(|| {
-                        Error::Session("resumed harness launch changed while waiting for input".into())
-                    });
+                if self.record_input_ready(session.id, sandbox).await? {
+                    return Ok(());
                 }
                 tokio::time::sleep(RESUME_READY_POLL).await;
             }
@@ -360,25 +388,45 @@ impl Reconciler {
 }
 
 impl crate::controller::Reconcile<SessionId> for Reconciler {
-    fn reconcile(&self, id: SessionId) -> LocalFuture<'_, Result<crate::controller::Recheck, Error>> {
-        Box::pin(async move {
-            self.reconcile_session(id)
-                .await
-                .map(|()| crate::controller::Recheck::Periodically)
-        })
+    fn reconcile(&self, id: SessionId) -> LocalFuture<'_, Result<Recheck, Error>> {
+        Box::pin(async move { self.reconcile_session(id).await })
     }
 }
 
 impl Reconciler {
+    /// When to look at a session again: soon while a recent launch cannot take input yet, since
+    /// nothing wakes the reconciler when the harness's input loop comes up, and a harness that
+    /// reports nothing before its first prompt would read Starting until the next
+    /// periodic pass. The wait doubles with the launch's age, so a harness that is slow to start
+    /// costs a few passes, not one a second.
+    async fn recheck(&self, id: SessionId) -> Result<Recheck, Error> {
+        let session = self.sessions.get_session(id).await?;
+        let activity = &session.status.reported.activity;
+        if session.status.lifecycle.state != LifecycleState::Running
+            || activity.phase != Phase::Launching
+            || activity.launch_prompt
+        {
+            return Ok(Recheck::Periodically);
+        }
+        let age = activity
+            .phase_since
+            .map_or(time::Duration::ZERO, |since| time::OffsetDateTime::now_utc() - since);
+        if age >= LAUNCH_READY_WINDOW {
+            return Ok(Recheck::Periodically);
+        }
+        let half = Duration::try_from(age / 2).unwrap_or(Duration::ZERO);
+        Ok(Recheck::After(half.clamp(LAUNCH_READY_POLL, LAUNCH_READY_POLL_MAX)))
+    }
+
     /// Converges one session and records its lifecycle.
-    async fn reconcile_session(&self, id: SessionId) -> Result<(), Error> {
+    async fn reconcile_session(&self, id: SessionId) -> Result<Recheck, Error> {
         let session = match self.sessions.get_session(id).await {
             Ok(session) => session,
-            Err(Error::NotFound) => return Ok(()),
+            Err(Error::NotFound) => return Ok(Recheck::Periodically),
             Err(error) => return Err(error),
         };
         if session.is_deleting() {
-            return self.release(&session).await;
+            return self.release(&session).await.map(|()| Recheck::Periodically);
         }
         let converged = if session.is_archived() {
             self.converge_archive(&session).await
@@ -389,7 +437,8 @@ impl Reconciler {
             Ok(lifecycle) => {
                 self.sessions
                     .update_session_lifecycle(session.id, lifecycle, session.activation_generation)
-                    .await
+                    .await?;
+                self.recheck(id).await
             }
             Err(error) => {
                 let current = self.sessions.get_session(session.id).await?;

@@ -121,43 +121,74 @@ impl Server {
         self.accept_report(&token, &report).await
     }
 
-    /// Applies one authenticated session report: it records the native session
-    /// ID and transcript location on start and folds the reported activity event.
+    /// Applies one authenticated session report: it maps what the harness reported to evidence
+    /// and applies it to the session, recording the native session ID and transcript location
+    /// when the harness started.
     ///
     /// The per-launch token rejects reports from earlier harness incarnations.
     /// Sessions in one agent share a Unix identity and are not mutually
-    /// isolated security principals. A stale token on an activity-only report is
-    /// a silent no-op; a stale token on a start report is rejected so the ID is
-    /// never attributed to the wrong launch.
+    /// isolated security principals. A stale token on a start report is rejected,
+    /// so the ID is never attributed to the wrong launch; on any other report it
+    /// is a silent no-op, so the hook does not retry a report it can never land.
     async fn accept_report(&self, token: &sessions::LaunchToken, report: &SessionReport) -> u16 {
         let at = time::OffsetDateTime::now_utc();
-        let applied = if report.event == sessions::ActivityEvent::SessionStart {
-            if report.native_session_id.is_empty() || report.native_session_id.len() > MAX_NATIVE_SESSION_ID_BYTES {
+        let conversation = crate::harness::Conversation {
+            id: &report.native_session_id,
+            transcript: report.transcript_path.as_deref().filter(|path| !path.is_empty()),
+        };
+        // A start names its conversation; a stale launch's start is refused before it is mapped.
+        let stale = if report.native_session_id.is_empty() { 204 } else { 401 };
+        let evidence = match (&report.hook, report.event) {
+            (Some(facts), None) => {
+                if !facts.within_limits() {
+                    return 400;
+                }
+                let harness = match self.sessions.launch_harness(report.session_id, token).await {
+                    Ok(harness) => harness,
+                    Err(Error::NotFound) => return stale,
+                    Err(error) => {
+                        (self.on_error)(&error);
+                        return 500;
+                    }
+                };
+                match crate::harness::evidence(harness, facts, conversation) {
+                    Some(evidence) => evidence,
+                    None => return 204,
+                }
+            }
+            (None, Some(event)) => event.evidence(conversation.id, conversation.transcript),
+            _ => return 400,
+        };
+        if let sessions::Evidence::Started {
+            conversation,
+            transcript,
+        } = &evidence
+        {
+            if conversation.is_empty() || conversation.len() > MAX_NATIVE_SESSION_ID_BYTES {
                 return 400;
             }
             // A transcript is read inside the reporting sandbox and must be an absolute path.
-            let transcript_path = report.transcript_path.as_deref().filter(|path| !path.is_empty());
-            if transcript_path.is_some_and(|path| !path.starts_with('/') || path.len() > MAX_TRANSCRIPT_PATH_BYTES) {
+            if transcript
+                .as_deref()
+                .is_some_and(|path| !path.starts_with('/') || path.len() > MAX_TRANSCRIPT_PATH_BYTES)
+            {
                 return 400;
             }
-            self.sessions
-                .record_session_start_for_launch(
-                    report.session_id,
-                    token,
-                    report.event_id,
-                    &report.native_session_id,
-                    transcript_path,
-                    at,
-                )
-                .await
-        } else {
-            self.sessions
-                .apply_session_activity_for_launch(report.session_id, token, report.event_id, report.event, at)
-                .await
-        };
-        match applied {
+        }
+        let started = matches!(evidence, sessions::Evidence::Started { .. });
+        match self
+            .sessions
+            .apply_reported_evidence(report.session_id, token, report.event_id, evidence, at)
+            .await
+        {
             Ok(_) => 204,
-            Err(Error::NotFound) => 401,
+            Err(Error::NotFound) => {
+                if started {
+                    401
+                } else {
+                    204
+                }
+            }
             Err(error) => {
                 (self.on_error)(&error);
                 500
@@ -166,21 +197,27 @@ impl Server {
     }
 }
 
-/// One per-launch session report from the harness hook.
+/// One per-launch session report from a harness hook or extension.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SessionReport {
     session_id: sessions::SessionId,
     event_id: uuid::Uuid,
-    /// The reported activity signal; `sessionStart` also carries the native ID
-    /// and, when the harness exposes one, its transcript location.
-    event: sessions::ActivityEvent,
+    /// The hook's own fields; agentd maps them to evidence for the session's harness.
+    #[serde(default)]
+    hook: Option<crate::harness::HookFacts>,
+    /// The signal hook scripts sent before they forwarded `hook`. A harness launched before an
+    /// upgrade keeps its script until its next launch.
+    #[serde(default)]
+    event: Option<sessions::ActivityEvent>,
+    /// The conversation a harness start names.
     #[serde(default)]
     native_session_id: String,
     #[serde(default)]
     transcript_path: Option<String>,
+    /// Sent beside `event` only.
     #[serde(default)]
-    #[allow(dead_code, reason = "accepted for diagnostics; not used for authorization")]
+    #[allow(dead_code, reason = "accepted from scripts that send `event`; not used")]
     source: String,
 }
 

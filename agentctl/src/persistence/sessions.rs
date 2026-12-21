@@ -4,10 +4,10 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentId, Error,
+    AgentId, Error, Harness,
     sessions::{
-        Activity, ActivityEvent, LaunchState, LaunchToken, Lifecycle, LifecycleState, NewSession, Reported, Session,
-        SessionId, SessionName, Status,
+        Activity, Applied, Evidence, Guard, LaunchState, LaunchToken, Lifecycle, LifecycleState, NewSession, Reported,
+        Session, SessionId, SessionName, Status,
     },
 };
 
@@ -262,107 +262,128 @@ pub(super) fn update_lifecycle(
     if changed == 1 { Ok(()) } else { Err(Error::NotFound) }
 }
 
-/// Clears every reported column: the previous harness incarnation's
-/// conversation no longer exists, so neither do its ID, transcript or activity.
-pub(super) fn clear_report(connection: &Connection, id: SessionId) -> Result<(), Error> {
-    let changed = connection
-        .execute(
-            "UPDATE sessions SET harness_native_id = NULL, harness_transcript_path = NULL, activity_json = '{}' \
-             WHERE id = ?1",
-            params![id.to_string()],
-        )
-        .map_err(database_error)?;
-    if changed == 1 { Ok(()) } else { Err(Error::NotFound) }
-}
-
-/// Folds one activity event into the session, guarded by the current launch token.
-///
-/// A stale token (an earlier launch, or a deleted agent) matches no row and is a
-/// silent no-op returning `None`, so the harness hook does not retry a report it
-/// can never land.
-pub(super) fn apply_activity_for_launch(
-    connection: &mut Connection,
-    id: SessionId,
-    token: &LaunchToken,
-    event_id: uuid::Uuid,
-    event: ActivityEvent,
-    at: time::OffsetDateTime,
-) -> Result<Option<Activity>, Error> {
-    let (transaction, activity) = match begin_report(connection, id, token, event_id) {
-        Ok(Some(report)) => report,
-        Ok(None) | Err(Error::NotFound) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    commit_report(transaction, id, activity.folded(event, at)).map(Some)
-}
-
-/// Records start metadata and activity as one deduplicated report.
-pub(super) fn record_start_for_launch(
-    connection: &mut Connection,
-    id: SessionId,
-    token: &LaunchToken,
-    event_id: uuid::Uuid,
-    native: &str,
-    transcript_path: Option<&str>,
-    at: time::OffsetDateTime,
-) -> Result<Option<Activity>, Error> {
-    let Some((transaction, activity)) = begin_report(connection, id, token, event_id)? else {
-        return Ok(None);
-    };
+/// Clears every reported column: the previous harness incarnation's conversation no longer
+/// exists, so neither do its ID, transcript or activity. The activity's version goes on.
+pub(super) fn clear_report(connection: &mut Connection, id: SessionId) -> Result<(), Error> {
+    let transaction = connection.transaction().map_err(database_error)?;
+    let activity = current_activity(&transaction, id)?.ok_or(Error::NotFound)?;
     transaction
         .execute(
-            "UPDATE sessions SET harness_native_id = ?1, harness_transcript_path = ?2 WHERE id = ?3",
-            params![native, transcript_path, id.to_string()],
+            "UPDATE sessions SET harness_native_id = NULL, harness_transcript_path = NULL, activity_json = ?1 \
+             WHERE id = ?2",
+            params![serde_json::to_string(&activity.cleared())?, id.to_string()],
         )
         .map_err(database_error)?;
-    commit_report(transaction, id, activity.folded(ActivityEvent::SessionStart, at)).map(Some)
+    transaction.commit().map_err(database_error)
 }
 
-/// Authenticates the launch and claims the event ID inside its write transaction.
-/// Duplicate reports return `None`; stale launches return `Error::NotFound`.
-fn begin_report<'a>(
-    connection: &'a mut Connection,
-    id: SessionId,
-    token: &LaunchToken,
-    event_id: uuid::Uuid,
-) -> Result<Option<(rusqlite::Transaction<'a>, Activity)>, Error> {
-    let transaction = connection.transaction().map_err(database_error)?;
-    let current = transaction
+/// The harness of the session's current launch, when `token` identifies it and its agent is active.
+pub(super) fn launch_harness(connection: &Connection, id: SessionId, token: &LaunchToken) -> Result<Harness, Error> {
+    connection
         .query_row(
-            "SELECT activity_json FROM sessions \
-             WHERE id = ?1 AND launch_token = ?2 \
-             AND EXISTS ( \
-                 SELECT 1 FROM agents \
-                 WHERE agents.id = sessions.agent_id AND agents.active_name IS NOT NULL \
-             )",
+            &format!("SELECT sessions.harness FROM sessions WHERE {CURRENT_LAUNCH}"),
             params![id.to_string(), token.expose()],
             |row| row.get::<_, String>(0),
         )
         .optional()
         .map_err(database_error)?
-        .ok_or(Error::NotFound)?;
-    let inserted = transaction
-        .execute(
-            "INSERT INTO session_activity_reports (session_id, launch_token, event_id) VALUES (?1, ?2, ?3) \
-             ON CONFLICT (session_id, launch_token, event_id) DO NOTHING",
-            params![id.to_string(), token.expose(), event_id.to_string()],
-        )
-        .map_err(database_error)?;
-    if inserted == 0 {
-        return Ok(None);
-    }
-    Ok(Some((transaction, serde_json::from_str(&current)?)))
+        .ok_or(Error::NotFound)?
+        .parse()
+        .map_err(|error| Error::Database(format!("invalid session harness: {error}")))
 }
 
-fn commit_report(transaction: rusqlite::Transaction<'_>, id: SessionId, activity: Activity) -> Result<Activity, Error> {
-    transaction
+/// Rows of the session `?1` whose current launch has token `?2`, of an active agent.
+const CURRENT_LAUNCH: &str = "sessions.id = ?1 AND sessions.launch_token = ?2 \
+    AND EXISTS ( \
+        SELECT 1 FROM agents \
+        WHERE agents.id = sessions.agent_id AND agents.active_name IS NOT NULL \
+    )";
+
+/// Applies one piece of evidence to the session's activity, when `guard` lets it.
+///
+/// A launch's report applies only while its token identifies the current launch of an active
+/// agent, otherwise `Error::NotFound`; its event ID is claimed in the same transaction, so a
+/// repeated report is a [`Applied::Duplicate`]. A version guard applies only while the activity is
+/// still at that version, otherwise [`Applied::Conflict`]. A start also records the conversation's
+/// ID and transcript location.
+pub(super) fn apply_evidence(
+    connection: &mut Connection,
+    id: SessionId,
+    guard: &Guard,
+    evidence: &Evidence,
+    at: time::OffsetDateTime,
+) -> Result<Applied, Error> {
+    let transaction = connection.transaction().map_err(database_error)?;
+    let activity = match guard {
+        Guard::Launch { token, event_id } => {
+            let current = transaction
+                .query_row(
+                    &format!("SELECT sessions.activity_json FROM sessions WHERE {CURRENT_LAUNCH}"),
+                    params![id.to_string(), token.expose()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(database_error)?
+                .ok_or(Error::NotFound)?;
+            let claimed = transaction
+                .execute(
+                    "INSERT INTO session_activity_reports (session_id, launch_token, event_id) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (session_id, launch_token, event_id) DO NOTHING",
+                    params![id.to_string(), token.expose(), event_id.to_string()],
+                )
+                .map_err(database_error)?;
+            if claimed == 0 {
+                return Ok(Applied::Duplicate);
+            }
+            serde_json::from_str::<Activity>(&current)?
+        }
+        Guard::Version(version) => {
+            let activity = current_activity(&transaction, id)?.ok_or(Error::NotFound)?;
+            if activity.version != *version {
+                return Ok(Applied::Conflict);
+            }
+            activity
+        }
+    };
+    if let Evidence::Started {
+        conversation,
+        transcript,
+    } = evidence
+    {
+        transaction
+            .execute(
+                "UPDATE sessions SET harness_native_id = ?1, harness_transcript_path = ?2 WHERE id = ?3",
+                params![conversation, transcript, id.to_string()],
+            )
+            .map_err(database_error)?;
+    }
+    let activity = activity.applied(evidence, at);
+    write_activity(&transaction, id, &activity)?;
+    transaction.commit().map_err(database_error)?;
+    Ok(Applied::Applied(activity))
+}
+
+fn current_activity(connection: &Connection, id: SessionId) -> Result<Option<Activity>, Error> {
+    connection
+        .query_row(
+            "SELECT activity_json FROM sessions WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(database_error)?
+        .map(|json| serde_json::from_str(&json).map_err(Error::from))
+        .transpose()
+}
+
+fn write_activity(connection: &Connection, id: SessionId, activity: &Activity) -> Result<(), Error> {
+    connection
         .execute(
             "UPDATE sessions SET activity_json = ?1 WHERE id = ?2",
-            params![serde_json::to_string(&activity)?, id.to_string()],
+            params![serde_json::to_string(activity)?, id.to_string()],
         )
         .map_err(database_error)?;
-    transaction.commit().map_err(database_error)?;
-    Ok(activity)
+    Ok(())
 }
 
 pub(super) fn record_launch(
@@ -374,20 +395,35 @@ pub(super) fn record_launch(
     attempts: u32,
 ) -> Result<Option<String>, Error> {
     let transaction = connection.transaction().map_err(database_error)?;
-    let prompt: Option<String> = transaction
+    let (prompt, activity): (Option<String>, String) = transaction
         .query_row(
-            "SELECT initial_prompt FROM sessions WHERE id = ?1",
+            "SELECT initial_prompt, activity_json FROM sessions WHERE id = ?1",
             [id.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(database_error)?
         .ok_or(Error::NotFound)?;
+    let launched = time::OffsetDateTime::from_unix_timestamp(launched_at)
+        .map_err(|error| Error::Database(format!("invalid launch time: {error}")))?;
+    let activity = serde_json::from_str::<Activity>(&activity)?.applied(
+        &Evidence::Launched {
+            prompted: prompt.is_some(),
+        },
+        launched,
+    );
     transaction
         .execute(
             "UPDATE sessions SET launch_token = ?1, launch_sandbox = ?2, launched_at = ?3, launch_attempts = ?4, \
-             activity_json = '{}', initial_prompt = NULL WHERE id = ?5",
-            params![token.expose(), sandbox, launched_at, attempts, id.to_string()],
+             activity_json = ?5, initial_prompt = NULL WHERE id = ?6",
+            params![
+                token.expose(),
+                sandbox,
+                launched_at,
+                attempts,
+                serde_json::to_string(&activity)?,
+                id.to_string()
+            ],
         )
         .map_err(database_error)?;
     // Reports from previous launches can no longer authenticate, so their IDs can be discarded.

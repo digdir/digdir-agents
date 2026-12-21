@@ -8,7 +8,7 @@ use crate::Error;
 
 use super::database_error;
 
-pub(crate) const VERSION: u32 = 10;
+pub(crate) const VERSION: u32 = 11;
 
 const PREVIEW_1_SQL: &str = "
     CREATE TABLE agents (
@@ -165,6 +165,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "shared secrets",
         schema: &[SHARED_SECRETS_SQL],
         apply: add_shared_secrets,
+    },
+    Migration {
+        version: 11,
+        name: "session activity model",
+        schema: &[],
+        apply: migrate_session_activity,
     },
 ];
 
@@ -329,6 +335,41 @@ fn add_shared_secrets(transaction: &Transaction<'_>) -> Result<(), Error> {
         return Ok(());
     }
     transaction.execute_batch(SHARED_SECRETS_SQL).map_err(database_error)
+}
+
+/// Renames the activity phase a session waiting for input was stored with. The phase that read
+/// `waitingForInput` also meant blocked on the operator; which one a stored row meant is not
+/// known, so it reads as ready, which shows the same state. Every other field is new and has a
+/// default.
+fn migrate_session_activity(transaction: &Transaction<'_>) -> Result<(), Error> {
+    let rows = {
+        let mut statement = transaction
+            .prepare("SELECT id, activity_json FROM sessions ORDER BY id")
+            .map_err(database_error)?;
+        statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(database_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?
+    };
+    for (id, encoded) in rows {
+        let mut activity: serde_json::Value = serde_json::from_str(&encoded)
+            .map_err(|error| Error::Database(format!("Session {id} has invalid activity during migration: {error}")))?;
+        let Some(phase) = activity.get_mut("phase") else {
+            continue;
+        };
+        if phase != "waitingForInput" {
+            continue;
+        }
+        *phase = serde_json::Value::from("ready");
+        transaction
+            .execute(
+                "UPDATE sessions SET activity_json = ?1 WHERE id = ?2",
+                rusqlite::params![activity.to_string(), id],
+            )
+            .map_err(database_error)?;
+    }
+    Ok(())
 }
 
 /// Keeps each harness's one earlier login as its login named `default`, the one agents use when

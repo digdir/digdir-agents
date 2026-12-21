@@ -1,10 +1,13 @@
-//! The Pi extension that reports activity to the platform.
+//! The Pi extension that reports activity to the platform, and what its reports mean.
 //!
 //! Pi has no hook commands; it loads TypeScript extensions in process. The extension subscribes
 //! to the lifecycle events that carry the same signals the other harnesses' hooks do, and reports
-//! them with the code shared with the hook scripts.
+//! them, by the Pi event's name, with the code shared with the hook scripts.
 
-use crate::harness::hook_script;
+use crate::{
+    harness::hook_script::{self, Conversation, HookFacts},
+    sessions::{BlockerKind, Evidence, Outcome},
+};
 
 const TEMPLATE: &str = include_str!("activity_extension.ts");
 
@@ -17,6 +20,32 @@ pub(super) fn script() -> Result<String, serde_json::Error> {
     Ok(TEMPLATE.replace("__REPORTER__", &hook_script::reporter()?))
 }
 
+/// What a report of the extension says about the session, if anything.
+pub(in crate::harness) fn evidence(facts: &HookFacts, conversation: Conversation<'_>) -> Option<Evidence> {
+    Some(match facts.name.as_str() {
+        "session_start" => conversation.started(),
+        // Sent after the start when no prompt started a run.
+        "input_ready" => Evidence::InputReady,
+        // Sent only for an operator's message.
+        "before_agent_start" => Evidence::Working { turn: None },
+        // Sent only when an operator's run settles.
+        "agent_settled" => Evidence::TurnEnded {
+            turn: None,
+            outcome: if facts.aborted == Some(true) {
+                Outcome::Interrupted
+            } else {
+                Outcome::Completed
+            },
+        },
+        "ui_prompt_start" => Evidence::Blocked {
+            kind: BlockerKind::Question,
+            request: None,
+        },
+        "ui_prompt_end" => Evidence::Unblocked,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -26,6 +55,11 @@ mod tests {
     };
 
     use serde_json::{Value, json};
+
+    use crate::{
+        harness::hook_script::{Conversation, HookFacts},
+        sessions::{BlockerKind, Evidence, Outcome},
+    };
 
     #[test]
     fn the_rendered_extension_has_no_placeholders_left() {
@@ -143,38 +177,60 @@ const ctx = {{ sessionManager: {{ getSessionId: () => "native-1", getSessionFile
         reports.join().expect("reports")
     }
 
-    fn summary(reports: &[Value]) -> Vec<(String, String)> {
+    /// The reports as the Pi event each names, with what it adds.
+    fn summary(reports: &[Value]) -> Vec<String> {
         reports
             .iter()
             .map(|report| {
-                (
-                    report["event"].as_str().expect("event").to_owned(),
-                    report["source"].as_str().unwrap_or_default().to_owned(),
-                )
+                let hook = &report["hook"];
+                let name = hook["name"].as_str().expect("event name");
+                match (hook.get("source"), hook.get("aborted")) {
+                    (Some(source), _) => format!("{name} {}", source.as_str().expect("source")),
+                    (_, Some(aborted)) => format!("{name} aborted={aborted}"),
+                    _ => name.to_owned(),
+                }
             })
             .collect()
     }
 
-    fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
-        values.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect()
+    /// The evidence agentd reads from the reports.
+    fn evidence(reports: &[Value]) -> Vec<Option<Evidence>> {
+        let conversation = Conversation {
+            id: "native-1",
+            transcript: None,
+        };
+        reports
+            .iter()
+            .map(|report| {
+                let facts: HookFacts = serde_json::from_value(report["hook"].clone()).expect("agentd reads the report");
+                super::evidence(&facts, conversation)
+            })
+            .collect()
     }
 
     #[test]
     fn session_start_reports_the_native_conversation_and_its_transcript() {
         let reports = run(r#"await handlers.session_start({ reason: "resume" }, ctx);"#);
 
-        assert_eq!(reports.len(), 2, "{reports:?}");
-        assert_eq!(reports[0]["event"], "sessionStart");
-        assert_eq!(reports[0]["source"], "resume");
+        assert_eq!(summary(&reports), ["session_start resume", "input_ready"]);
         assert_eq!(reports[0]["nativeSessionId"], "native-1");
         assert_eq!(reports[0]["transcriptPath"], "/sessions/native-1.jsonl");
         assert_eq!(reports[0]["sessionId"], "session-1");
-        // Pi waits for input until a prompt starts a run, so a session nobody prompts is not Working.
-        assert_eq!(summary(&reports[1..]), pairs(&[("waitingForInput", "idle")]));
+        // Pi waits for input until a prompt starts a run, so a session nobody prompts is ready.
+        assert_eq!(
+            evidence(&reports),
+            [
+                Some(Evidence::Started {
+                    conversation: "native-1".into(),
+                    transcript: None,
+                }),
+                Some(Evidence::InputReady),
+            ]
+        );
     }
 
     #[test]
-    fn a_first_prompt_runs_after_the_session_reads_as_idle() {
+    fn a_first_prompt_runs_after_the_session_reads_as_ready() {
         let reports = run(r#"
 await handlers.session_start({ reason: "startup" }, ctx);
 await handlers.before_agent_start({ messageType: "user" });
@@ -182,11 +238,7 @@ await handlers.before_agent_start({ messageType: "user" });
 
         assert_eq!(
             summary(&reports),
-            pairs(&[
-                ("sessionStart", "startup"),
-                ("waitingForInput", "idle"),
-                ("turnStarted", "user")
-            ])
+            ["session_start startup", "input_ready", "before_agent_start"]
         );
     }
 
@@ -205,11 +257,7 @@ await Promise.all([blocked, answered]);
 
         assert_eq!(
             summary(&reports),
-            pairs(&[
-                ("turnStarted", "user"),
-                ("waitingForInput", "ui_prompt"),
-                ("turnStarted", "ui_prompt"),
-            ])
+            ["before_agent_start", "ui_prompt_start", "ui_prompt_end"]
         );
     }
 
@@ -223,27 +271,34 @@ await handlers.agent_settled({ aborted: false });
 await handlers.agent_settled({ aborted: false });
 "#);
 
+        assert_eq!(summary(&reports), ["before_agent_start", "agent_settled aborted=false"]);
         assert_eq!(
-            summary(&reports),
-            pairs(&[("turnStarted", "user"), ("turnCompleted", "settled")])
+            evidence(&reports)[1],
+            Some(Evidence::TurnEnded {
+                turn: None,
+                outcome: Outcome::Completed,
+            })
         );
     }
 
     #[test]
-    fn escape_reports_an_aborted_completion() {
+    fn escape_reports_an_interrupted_turn() {
         let reports = run(r#"
 await handlers.before_agent_start({ messageType: "user" });
 await handlers.agent_settled({ aborted: true });
 "#);
 
         assert_eq!(
-            summary(&reports),
-            pairs(&[("turnStarted", "user"), ("turnCompleted", "aborted")])
+            evidence(&reports)[1],
+            Some(Evidence::TurnEnded {
+                turn: None,
+                outcome: Outcome::Interrupted,
+            })
         );
     }
 
     #[test]
-    fn a_dialog_blocks_the_turn_and_resumes_it_only_inside_a_run() {
+    fn a_dialog_blocks_the_session_until_it_is_answered_in_or_out_of_a_run() {
         let reports = run(r#"
 await handlers.ui_prompt_start({});
 await handlers.ui_prompt_end({});
@@ -252,14 +307,19 @@ await handlers.ui_prompt_start({});
 await handlers.ui_prompt_end({});
 "#);
 
+        let blocked = Some(Evidence::Blocked {
+            kind: BlockerKind::Question,
+            request: None,
+        });
         assert_eq!(
-            summary(&reports),
-            pairs(&[
-                ("waitingForInput", "ui_prompt"),
-                ("turnStarted", "user"),
-                ("waitingForInput", "ui_prompt"),
-                ("turnStarted", "ui_prompt"),
-            ])
+            evidence(&reports),
+            [
+                blocked.clone(),
+                Some(Evidence::Unblocked),
+                Some(Evidence::Working { turn: None }),
+                blocked,
+                Some(Evidence::Unblocked),
+            ]
         );
         assert!(
             reports

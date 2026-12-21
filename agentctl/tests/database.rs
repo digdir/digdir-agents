@@ -759,7 +759,7 @@ fn released_preview_1_database_migrates_without_losing_state() {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .expect("schema version"),
-        10
+        11
     );
     assert_migrated_session_selections(&connection, 2, 2);
     assert_eq!(
@@ -911,12 +911,170 @@ fn preview_1_home_opened_by_the_expanded_version_1_build_migrates() {
     });
     drop(database);
 
-    assert_eq!(schema_snapshot(&path).0, 10);
+    assert_eq!(schema_snapshot(&path).0, 11);
     assert_eq!(
         connection_value(&path, EXPANDED_AGENT_ID, "desired_json"),
         expanded_desired,
         "array-valued instructions should not rewrite current desired state"
     );
+}
+
+/// agentd's own conclusions apply only to the activity they were drawn from, a launch that hands
+/// over a prompt is not ready for input, and the version only grows, across a relaunch too.
+#[test]
+fn evidence_applies_at_the_version_it_was_concluded_from() {
+    use agent::sessions::{Applied, Evidence, LaunchRecord, Phase};
+    let directory = TempDir::new().expect("temporary directory");
+    let database = persistence::Database::open(&directory.path().join("agent.db")).expect("database");
+    LocalRuntime::new().expect("local runtime").block_on(async {
+        database
+            .put(ready_record("worker", test_agent_id()), 0)
+            .await
+            .expect("Agent");
+        let session = database
+            .ensure_session(
+                "worker",
+                &SessionName::new("s1").expect("name"),
+                NewSession {
+                    initial_prompt: Some("go".into()),
+                    ..NewSession::for_harness(agent::Harness::ClaudeCode)
+                },
+            )
+            .await
+            .expect("Session");
+        let launch = |token: &str, launched_at| {
+            database.record_session_launch(
+                session.id,
+                LaunchRecord {
+                    token: token.parse().expect("launch token"),
+                    sandbox: "sandbox-1".into(),
+                    launched_at,
+                    attempts: 1,
+                },
+            )
+        };
+        let activity = || async {
+            database
+                .get_session(session.id)
+                .await
+                .expect("Session")
+                .status
+                .reported
+                .activity
+        };
+        let at = |seconds| time::OffsetDateTime::from_unix_timestamp(seconds).expect("timestamp");
+
+        launch("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", 10)
+            .await
+            .expect("launch");
+        let launched = activity().await;
+        assert_eq!(launched.phase, Phase::Launching);
+        assert!(launched.launch_prompt, "the launch handed its prompt over");
+        let applied = database
+            .apply_evidence_at_version(session.id, launched.version, Evidence::InputReady, at(11))
+            .await
+            .expect("readiness")
+            .into_activity()
+            .expect("applied");
+        assert_eq!(applied.phase, Phase::Launching, "the prompt is input that has arrived");
+        assert_eq!(applied.version, launched.version + 1);
+
+        assert_eq!(
+            database
+                .apply_evidence_at_version(session.id, launched.version, Evidence::Waiting, at(12))
+                .await
+                .expect("stale conclusion"),
+            Applied::Conflict
+        );
+        assert_eq!(activity().await, applied, "a stale conclusion changes nothing");
+
+        launch("ffffffff-ffff-4fff-8fff-ffffffffffff", 20)
+            .await
+            .expect("relaunch");
+        let relaunched = activity().await;
+        assert!(!relaunched.launch_prompt, "the prompt was handed over once");
+        assert!(relaunched.version > applied.version);
+        database.clear_session_report(session.id).await.expect("clear");
+        assert!(activity().await.version > relaunched.version);
+        let ready = database
+            .apply_evidence_at_version(
+                session.id,
+                activity().await.version,
+                Evidence::Launched { prompted: false },
+                at(30),
+            )
+            .await
+            .expect("launch")
+            .into_activity()
+            .expect("applied");
+        let ready = database
+            .apply_evidence_at_version(session.id, ready.version, Evidence::InputReady, at(31))
+            .await
+            .expect("readiness")
+            .into_activity()
+            .expect("applied");
+        assert_eq!(ready.phase, Phase::Ready);
+    });
+}
+
+/// A session stored waiting for input before the activity model told turn ends and blocks apart
+/// reads as ready afterwards, which shows the same state; the rest of its activity is kept.
+#[test]
+fn version_10_home_keeps_the_activity_of_its_sessions() {
+    let directory = TempDir::new().expect("temporary directory");
+    let path = directory.path().join("control-plane.db");
+    let session = {
+        let database = persistence::Database::open(&path).expect("database");
+        let session = LocalRuntime::new().expect("local runtime").block_on(async {
+            database
+                .put(ready_record("worker", test_agent_id()), 0)
+                .await
+                .expect("Agent");
+            database
+                .ensure_session(
+                    "worker",
+                    &SessionName::new("s1").expect("name"),
+                    NewSession::for_harness(agent::Harness::ClaudeCode),
+                )
+                .await
+                .expect("Session")
+        });
+        drop(database);
+        session
+    };
+    let connection = rusqlite::Connection::open(&path).expect("database");
+    connection
+        .execute(
+            "UPDATE sessions SET activity_json = ?1 WHERE id = ?2",
+            rusqlite::params![
+                r#"{"phase":"waitingForInput","turns":3,"lastEventAt":"2026-12-01T10:00:00Z","phaseSince":"2026-12-01T09:59:00Z"}"#,
+                session.id.to_string()
+            ],
+        )
+        .expect("version 10 activity");
+    connection.pragma_update(None, "user_version", 10).expect("version 10");
+    drop(connection);
+
+    let database = persistence::Database::open(&path).expect("migrate version 10 database");
+    let activity = LocalRuntime::new().expect("local runtime").block_on(async {
+        database
+            .get_session(session.id)
+            .await
+            .expect("Session")
+            .status
+            .reported
+            .activity
+    });
+    assert_eq!(activity.phase, agent::sessions::Phase::Ready);
+    assert_eq!(activity.turns, 3);
+    assert_eq!(
+        activity.phase_since,
+        Some(
+            time::OffsetDateTime::parse("2026-12-01T09:59:00Z", &time::format_description::well_known::Rfc3339)
+                .expect("time")
+        )
+    );
+    assert_eq!(activity.version, 0);
 }
 
 #[test]
@@ -968,7 +1126,7 @@ fn version_2_home_records_the_model_existing_claude_code_sessions_launched_with(
         assert!(sessions[1].model_selection.is_empty());
     });
     drop(database);
-    assert_eq!(schema_snapshot(&path).0, 10);
+    assert_eq!(schema_snapshot(&path).0, 11);
     assert!(
         directory.path().join("backups").is_dir(),
         "a pending migration is backed up first"
@@ -1009,7 +1167,7 @@ fn expanded_version_1_schema_is_adopted_without_losing_state() {
     drop(database);
 
     let after = schema_snapshot(&path);
-    assert_eq!(after.0, 10);
+    assert_eq!(after.0, 11);
     let unchanged = |snapshot: &[(String, String)]| {
         snapshot
             .iter()
@@ -1387,7 +1545,7 @@ async fn launch_bookkeeping_round_trips_and_resets() {
 
 #[tokio::test(flavor = "local")]
 async fn a_session_records_when_it_entered_its_state() {
-    use agent::sessions::{ActivityEvent, LaunchRecord, State};
+    use agent::sessions::{LaunchRecord, State};
     let directory = TempDir::new().expect("temporary directory");
     let database = persistence::Database::open(&directory.path().join("agent.db")).expect("database");
     database
@@ -1447,28 +1605,28 @@ async fn a_session_records_when_it_entered_its_state() {
         .await
         .expect("launch");
     let at = |seconds| time::OffsetDateTime::from_unix_timestamp(seconds).expect("timestamp");
-    database
-        .record_session_start_for_launch(session.id, &token, uuid::Uuid::new_v4(), "native", None, at(100))
-        .await
-        .expect("start");
-    database
-        .apply_session_activity_for_launch(
-            session.id,
-            &token,
-            uuid::Uuid::new_v4(),
-            ActivityEvent::TurnCompleted,
-            at(110),
-        )
-        .await
-        .expect("turn");
-    database
-        .apply_session_activity_for_launch(
-            session.id,
-            &token,
-            uuid::Uuid::new_v4(),
-            ActivityEvent::WaitingForInput,
-            at(170),
-        )
+    let report = |evidence, seconds| {
+        database.apply_reported_evidence(session.id, &token, uuid::Uuid::new_v4(), evidence, at(seconds))
+    };
+    report(
+        agent::sessions::Evidence::Started {
+            conversation: "native".into(),
+            transcript: None,
+        },
+        100,
+    )
+    .await
+    .expect("start");
+    report(
+        agent::sessions::Evidence::TurnEnded {
+            turn: None,
+            outcome: agent::sessions::Outcome::Completed,
+        },
+        110,
+    )
+    .await
+    .expect("turn");
+    report(agent::sessions::Evidence::Waiting, 170)
         .await
         .expect("idle notification");
     let status = database.get_session(session.id).await.expect("Session").status;
@@ -1482,7 +1640,7 @@ async fn a_session_records_when_it_entered_its_state() {
 
 #[tokio::test(flavor = "local")]
 async fn activity_deduplication_is_durable_and_rolls_back_with_the_fold() {
-    use agent::sessions::{ActivityEvent, LaunchRecord};
+    use agent::sessions::LaunchRecord;
     let directory = TempDir::new().expect("temporary directory");
     let path = directory.path().join("agent.db");
     let database = persistence::Database::open(&path).expect("database");
@@ -1516,26 +1674,54 @@ async fn activity_deduplication_is_durable_and_rolls_back_with_the_fold() {
     let inspect = rusqlite::Connection::open(&path).expect("inspect");
     inspect.execute_batch("CREATE TRIGGER reject_activity BEFORE UPDATE OF activity_json ON sessions BEGIN SELECT RAISE(ABORT, 'injected fold failure'); END;").expect("inject failure");
     database
-        .apply_session_activity_for_launch(session.id, &token, event_id, ActivityEvent::TurnCompleted, at)
+        .apply_reported_evidence(
+            session.id,
+            &token,
+            event_id,
+            agent::sessions::Evidence::TurnEnded {
+                turn: None,
+                outcome: agent::sessions::Outcome::Completed,
+            },
+            at,
+        )
         .await
         .expect_err("fold failure");
     inspect
         .execute_batch("DROP TRIGGER reject_activity;")
         .expect("remove failure");
     let activity = database
-        .apply_session_activity_for_launch(session.id, &token, event_id, ActivityEvent::TurnCompleted, at)
+        .apply_reported_evidence(
+            session.id,
+            &token,
+            event_id,
+            agent::sessions::Evidence::TurnEnded {
+                turn: None,
+                outcome: agent::sessions::Outcome::Completed,
+            },
+            at,
+        )
         .await
         .expect("retry")
+        .into_activity()
         .expect("applied");
     assert_eq!(activity.turns, 1, "rolled-back receipt must not suppress the retry");
     drop(database);
     let reopened = persistence::Database::open(&path).expect("reopen");
     assert_eq!(
         reopened
-            .apply_session_activity_for_launch(session.id, &token, event_id, ActivityEvent::TurnCompleted, at)
+            .apply_reported_evidence(
+                session.id,
+                &token,
+                event_id,
+                agent::sessions::Evidence::TurnEnded {
+                    turn: None,
+                    outcome: agent::sessions::Outcome::Completed
+                },
+                at
+            )
             .await
             .expect("lost response retry"),
-        None
+        agent::sessions::Applied::Duplicate
     );
     assert_eq!(
         reopened
