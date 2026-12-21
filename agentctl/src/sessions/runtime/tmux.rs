@@ -613,7 +613,9 @@ fn input_ready_in(activity: &Activity, now: time::OffsetDateTime) -> Option<std:
         return None;
     }
     let last = activity.last_event_at?;
-    let quiet = now - last;
+    // A clock that stepped back puts the event in the future. It is at most fresh, so input waits
+    // at most the grace, not as long as the step.
+    let quiet = (now - last).max(time::Duration::ZERO);
     let grace = time::Duration::try_from(INPUT_READY_GRACE).ok()?;
     if quiet >= grace {
         None
@@ -821,7 +823,7 @@ mod tests {
         sessions::{Activity, Part, Phase},
     };
 
-    use super::{Observation, complete_lines, input_ready_in, parse_transcript_suffix};
+    use super::{INPUT_READY_GRACE, Observation, complete_lines, input_ready_in, parse_transcript_suffix};
 
     fn named_session() -> crate::sessions::Session {
         crate::sessions::Session {
@@ -1148,6 +1150,16 @@ mod tests {
             input_ready_in(&Activity::default(), now),
             None,
             "nothing reported yet imposes no grace"
+        );
+        let after_a_clock_step = Activity {
+            phase: Phase::Working,
+            last_event_at: Some(now + time::Duration::seconds(60)),
+            ..Activity::default()
+        };
+        assert_eq!(
+            input_ready_in(&after_a_clock_step, now),
+            Some(INPUT_READY_GRACE),
+            "a clock that stepped back holds input for the grace, not for the step"
         );
     }
 
