@@ -939,4 +939,32 @@ mod tests {
             "the turn goes on from where it started"
         );
     }
+
+    /// Red team: a harness blocked on the operator before its first turn started, such as a
+    /// prompted launch whose single-attempt `UserPromptSubmit` report was lost and whose first tool
+    /// call then asked for permission, or a Pi extension dialog before the launch prompt's run,
+    /// waits for the operator. `running_state` says so "whatever it was doing", but a Launching
+    /// phase reads Starting, so the TUI does not show it as needing anyone and an upgrade waits on
+    /// it as "(starting)".
+    #[test]
+    fn red_team_a_blocked_launch_waits_for_input() {
+        let reported = Reported {
+            harness_session_id: Some("native".into()),
+            harness_transcript_path: None,
+            activity: Activity {
+                phase: Phase::Launching,
+                launch_prompt: true,
+                blocked: Some(Blocker {
+                    kind: BlockerKind::Permission,
+                    request: Some("toolu_1".into()),
+                    since: time::OffsetDateTime::UNIX_EPOCH,
+                }),
+                ..Activity::default()
+            },
+        };
+        assert_eq!(
+            Status::new(Lifecycle::running(), reported).state,
+            State::WaitingForInput
+        );
+    }
 }
