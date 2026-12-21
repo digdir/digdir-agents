@@ -1924,3 +1924,63 @@ fn archiving_a_session_is_recorded_once_and_survives_reopening() {
         ));
     });
 }
+
+/// Red team: a session created with an empty prompt (`--prompt ""`, an empty `--file`, or an empty
+/// `initialPrompt` over the Control API) hands its harness no input, so no turn will start. Its
+/// launch must take input once the harness does; otherwise it reads Starting until someone types
+/// into it, the reconciler never probes it, and once it names its conversation it holds every
+/// upgrade back as "(starting)".
+#[test]
+fn red_team_an_empty_prompt_does_not_make_a_prompted_launch() {
+    use agent::sessions::{Evidence, LaunchRecord, Phase};
+    let directory = TempDir::new().expect("temporary directory");
+    let database = persistence::Database::open(&directory.path().join("agent.db")).expect("database");
+    LocalRuntime::new().expect("local runtime").block_on(async {
+        database
+            .put(ready_record("worker", test_agent_id()), 0)
+            .await
+            .expect("Agent");
+        let session = database
+            .ensure_session(
+                "worker",
+                &SessionName::new("s1").expect("name"),
+                NewSession {
+                    initial_prompt: Some(String::new()),
+                    ..NewSession::for_harness(agent::Harness::ClaudeCode)
+                },
+            )
+            .await
+            .expect("Session");
+        database
+            .record_session_launch(
+                session.id,
+                LaunchRecord {
+                    token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee".parse().expect("launch token"),
+                    sandbox: "sandbox-1".into(),
+                    launched_at: 10,
+                    attempts: 1,
+                },
+            )
+            .await
+            .expect("launch");
+        let launched = database
+            .get_session(session.id)
+            .await
+            .expect("Session")
+            .status
+            .reported
+            .activity;
+        let ready = database
+            .apply_evidence_at_version(
+                session.id,
+                launched.version,
+                Evidence::InputReady,
+                time::OffsetDateTime::from_unix_timestamp(11).expect("timestamp"),
+            )
+            .await
+            .expect("readiness")
+            .into_activity()
+            .expect("applied");
+        assert_eq!(ready.phase, Phase::Ready, "launch_prompt: {}", ready.launch_prompt);
+    });
+}
