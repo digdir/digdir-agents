@@ -1421,6 +1421,36 @@ async fn prompt_waits_for_one_more_completion_without_reading_the_transcript() {
     harness.finish();
 }
 
+/// An agent that turns unready for a moment, such as a slow version probe on a loaded host, holds
+/// its sessions at Starting while their harnesses go on. A turn that ends then still ends the wait.
+#[tokio::test(flavor = "local")]
+async fn prompt_wait_ends_with_a_turn_that_ends_while_the_session_reads_starting() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start(&directory, "c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5").await;
+    harness.runtime.fail_transcript.set(true);
+    let mut waiting = harness.prompt("go");
+    harness.await_delivery(&mut waiting).await;
+    harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+    harness
+        .database
+        .update_session_lifecycle(
+            harness.session.id,
+            agent::sessions::Lifecycle::starting("Agent \"worker\" is not ready"),
+            0,
+        )
+        .await
+        .expect("held at starting");
+    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    let held = harness.database.get_session(harness.session.id).await.expect("Session");
+    assert_eq!(held.status.state, agent::sessions::State::Starting);
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("the turn's completion ends the wait")
+        .expect("task")
+        .expect("prompt");
+    harness.finish();
+}
+
 #[tokio::test(flavor = "local")]
 async fn prompt_waits_for_a_turn_that_started_before_delivery_finished() {
     let directory = TempDir::new().expect("directory");
