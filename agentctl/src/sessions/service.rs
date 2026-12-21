@@ -222,6 +222,9 @@ impl Service {
         loop {
             let current = self.store.get_session(id).await?;
             let activity = &current.status.reported.activity;
+            // The harness's own report decides whether the turn ended, not the derived state: a
+            // session whose agent turns unready for a moment reads Starting while its harness goes
+            // on and finishes the turn.
             let waiting = match current.status.state {
                 State::Failed => {
                     return Err(Error::Session(format!(
@@ -239,10 +242,9 @@ impl Service {
                         "Session \"{name}\" was archived while waiting for turn completion"
                     )));
                 }
-                State::WaitingForInput => true,
-                // An archive that has not stopped the harness yet leaves the turn to its own report.
-                State::Archiving => activity.phase == super::Phase::WaitingForInput,
-                State::Starting | State::Working => false,
+                State::Starting | State::Working | State::WaitingForInput | State::Archiving => {
+                    activity.phase == super::Phase::WaitingForInput
+                }
             };
             if activity.turns > completed_before && waiting {
                 if settling.as_ref() == Some(activity) {
