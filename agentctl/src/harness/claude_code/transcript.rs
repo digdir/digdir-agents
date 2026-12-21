@@ -1029,6 +1029,64 @@ mod tests {
     }
 
     #[test]
+    fn input_queued_above_the_prompts_own_typed_line_is_not_followed() {
+        // The shape of `a_prompt_queued_before_the_turn_ahead_of_it_is_written_is_followed`, with
+        // the roles swapped: the waited prompt reaches an idle Claude Code and starts its turn at
+        // once, and a prompt sent just after it, such as a second `prompt --wait` or one sent
+        // without waiting, is queued with its text above the waited prompt's line. That input is
+        // someone else's, and the waited prompt's wait ends with its own turn.
+        let lines = jsonl(&[
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue", "content": "Reply with exactly SECOND."}),
+            serde_json::json!({"type": "user", "promptSource": "typed", "turnOrigin": "human", "message": {"role": "user", "content": "Write a 300-word essay about ocean tides. Use no tools."}}),
+            serde_json::json!({"type": "queue-operation", "operation": "dequeue"}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Ocean tides are the regular rising and falling of sea levels."}]}}),
+            serde_json::json!({"type": "system", "subtype": "stop_hook_summary"}),
+            serde_json::json!({"type": "system", "subtype": "turn_duration"}),
+            serde_json::json!({"type": "user", "promptSource": "queued", "turnOrigin": "human", "message": {"role": "user", "content": "Reply with exactly SECOND."}}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "SECOND"}]}}),
+            serde_json::json!({"type": "system", "subtype": "stop_hook_summary"}),
+        ]);
+        let mut tracker = TurnTracker::new("Write a 300-word essay about ocean tides. Use no tools.");
+        let seen = lines
+            .lines()
+            .map(|line| {
+                tracker.push(format!("{line}\n").as_bytes());
+                if tracker.signals().pending { 'q' } else { '-' }
+            })
+            .collect::<String>();
+        // Nothing of the waited prompt's is pending where the essay's turn ends, on the fifth line.
+        assert_eq!(&seen[4..5], "-", "{seen}");
+    }
+
+    #[test]
+    fn claude_codes_own_input_left_queued_when_the_prompt_is_absorbed_does_not_hold_the_wait() {
+        // Shapes from a Claude Code 2.1.309 transcript: a message from another session and an idle
+        // notice are queued while a tool runs, the message is absorbed into the running turn, and
+        // the notice is taken after the turn into a turn of its own (`turnOrigin` `system`). Here
+        // the waited prompt is absorbed in place of the message.
+        let lines = jsonl(&[
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue", "content": "Also tell me how many lines it printed."}),
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue", "content": "[Cross-session idle notice] \"other session\" is idle."}),
+            serde_json::json!({"type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn", "content": "Also tell me how many lines it printed."}),
+            serde_json::json!({"type": "system", "subtype": "stop_hook_summary"}),
+            serde_json::json!({"type": "queue-operation", "operation": "dequeue"}),
+            serde_json::json!({"type": "user", "turnOrigin": "system", "message": {"role": "user", "content": "[Cross-session idle notice] \"other session\" is idle."}}),
+            serde_json::json!({"type": "system", "subtype": "stop_hook_summary"}),
+        ]);
+        let mut tracker = TurnTracker::new("Also tell me how many lines it printed.");
+        let seen = lines
+            .lines()
+            .map(|line| {
+                tracker.push(format!("{line}\n").as_bytes());
+                if tracker.signals().pending { 'q' } else { '-' }
+            })
+            .collect::<String>();
+        // The prompt's turn ended on the fourth line, and nothing of the operator's waits after
+        // the notice's turn.
+        assert_eq!(&seen[6..], "-", "{seen}");
+    }
+
+    #[test]
     fn a_prompt_queued_while_the_hooks_of_the_turn_ahead_run_is_followed() {
         // Recorded with Claude Code 2.1.321, 3 of 3 runs, in tmux with a UserPromptSubmit hook that
         // takes 3 s: a prompt or a slash command typed at idle, and the waited prompt pasted a
