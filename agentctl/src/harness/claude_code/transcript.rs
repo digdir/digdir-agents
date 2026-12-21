@@ -228,10 +228,12 @@ impl TurnTracker {
         }
     }
 
-    /// The prompt started its turn or left the queue. Claude Code takes the queue in order, so
-    /// nothing sent with or before the prompt is left in it, and what is still counted was sent
-    /// after it: input Claude Code wrote above the prompt's line, or without its text while the
-    /// prompt's hooks ran, or its own input with text it is not recognized by.
+    /// The prompt started its turn or left the queue, and what is still counted is not waited for.
+    /// Claude Code takes the queue in order, so that input was sent after the prompt: input Claude
+    /// Code wrote above the prompt's line, or without its text while the prompt's hooks ran, or its
+    /// own input with text it is not recognized by. The one exception is a prompt absorbed into the
+    /// running turn. Claude Code does not absorb a slash command, which stays queued even when it
+    /// was sent before, and runs in a turn of its own after the turn that answers the prompt.
     const fn prompt_has_passed(&mut self) {
         self.queued = 0;
         self.untold = 0;
