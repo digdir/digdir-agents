@@ -2175,7 +2175,7 @@ async fn a_session_admitted_before_convergence_is_parked_until_its_optional_harn
 
 /// An agent that turns unready, such as when its version probe is slow on a loaded host, keeps
 /// launches back, but a harness that already runs goes on: its session stays Running, so it still
-/// takes prompts. Once the harness is gone, the session is held as before.
+/// takes prompts. Once the harness is gone, the session is held as before, and so is a resume.
 #[tokio::test(flavor = "local")]
 async fn a_running_harness_stays_running_while_its_agent_is_not_ready() {
     let directory = TempDir::new().expect("temporary directory");
@@ -2226,6 +2226,40 @@ async fn a_running_harness_stays_running_while_its_agent_is_not_ready() {
         runtime.launch_tokens.borrow().is_empty(),
         "nothing is launched while the agent is not ready"
     );
+
+    runtime.present.set(true);
+    // A resume waits for the agent, as a launch does, and leaves the harness it resumed alone.
+    database
+        .update_session_lifecycle(session.id, agent::sessions::Lifecycle::resuming(), 1)
+        .await
+        .expect("resuming");
+    assert_eq!(
+        database
+            .get_session(session.id)
+            .await
+            .expect("Session")
+            .status
+            .lifecycle
+            .state,
+        agent::sessions::LifecycleState::Resuming
+    );
+    reconciler.reconcile(session.id).await.expect("held rather than failed");
+    let resuming = database.get_session(session.id).await.expect("Session");
+    assert_eq!(
+        resuming.status.lifecycle.state,
+        agent::sessions::LifecycleState::Resuming
+    );
+    assert!(
+        resuming
+            .status
+            .lifecycle
+            .failure
+            .as_deref()
+            .is_some_and(|reason| reason.contains("pi --version")),
+        "the resume is held for the agent: {:?}",
+        resuming.status.lifecycle.failure
+    );
+    assert!(runtime.present.get(), "the resumed harness is not stopped");
 }
 
 /// A session on a harness the agent's sandbox does not carry is refused, Ready or not.

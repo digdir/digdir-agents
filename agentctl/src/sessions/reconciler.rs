@@ -168,15 +168,14 @@ impl Reconciler {
             self.sessions.reset_session_launch_attempts(session.id).await?;
             return Ok(Lifecycle::idle());
         }
-        // The hold keeps a harness from being launched. One that may already run is looked at first,
-        // so that an agent which turns unready for a moment, such as when a version probe is slow,
-        // does not take its running sessions out of Running and refuse their prompts.
+        // The hold keeps a harness from being launched. A running session is looked at first, so that
+        // an agent which turns unready for a moment, such as when a version probe is slow, does not
+        // take it out of Running and refuse its prompts. A resume waits for the agent, as a launch does.
         let held = launch_blocked(&agent, session);
-        let may_run = matches!(
-            session.status.lifecycle.state,
-            LifecycleState::Running | LifecycleState::Resuming
-        );
-        if let Some(held) = held.as_ref().filter(|_| !may_run) {
+        if let Some(held) = held
+            .as_ref()
+            .filter(|_| session.status.lifecycle.state != LifecycleState::Running)
+        {
             return Ok(held.clone());
         }
         let sandbox = match self.sandboxes.open(&agent).await {
@@ -192,7 +191,10 @@ impl Reconciler {
             )));
         }
         let sandbox_id = sandbox.snapshot().id.to_string();
-        let launch = self.sessions.session_launch_state(session.id).await?;
+        let launch = match self.sessions.session_launch_state(session.id).await {
+            Ok(launch) => launch,
+            Err(error) => return held.ok_or(error),
+        };
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
 
         let observation = match self.runtime.observe(session, &sandbox).await {
