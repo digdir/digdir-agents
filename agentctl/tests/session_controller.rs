@@ -327,6 +327,8 @@ struct FakeRuntime {
     fail_start: Cell<bool>,
     delivery_delay: Cell<Duration>,
     fail_transcript: Cell<bool>,
+    /// How many of the next reads of the conversation fail.
+    failed_reads: Cell<u32>,
     delivered: Notify,
     hold_completion: Cell<bool>,
     release_completion: Notify,
@@ -363,6 +365,7 @@ impl Default for FakeRuntime {
             fail_start: Cell::new(false),
             delivery_delay: Cell::new(Duration::ZERO),
             fail_transcript: Cell::new(false),
+            failed_reads: Cell::new(0),
             delivered: Notify::new(),
             hold_completion: Cell::new(false),
             release_completion: Notify::new(),
@@ -531,7 +534,9 @@ impl agent::sessions::SessionRuntime for FakeRuntime {
         _mark: &'a mut agent::sessions::ConversationMark,
     ) -> LocalFuture<'a, Result<agent::sessions::TurnSignals, Error>> {
         Box::pin(async move {
-            if self.fail_transcript.get() {
+            let failed = self.failed_reads.get();
+            if self.fail_transcript.get() || failed > 0 {
+                self.failed_reads.set(failed.saturating_sub(1));
                 return Err(Error::Session("transcript unavailable".into()));
             }
             Ok(self.conversation_signals.get())
@@ -1548,20 +1553,23 @@ async fn prompt_wait_reads_the_conversation_again_after_a_failed_read() {
         pending: true,
         ..agent::sessions::TurnSignals::default()
     });
-    harness.runtime.fail_transcript.set(true);
+    harness.runtime.failed_reads.set(1);
     harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(700), &mut waiting)
+        tokio::time::timeout(Duration::from_millis(2500), &mut waiting)
             .await
             .is_err(),
-        "a failed read after the running turn ended does not end the wait"
+        "a failed read after the running turn ended does not end the wait, and the next read shows \
+         the queued prompt's turn follows"
     );
-    harness.runtime.fail_transcript.set(false);
+    // A read that succeeds starts the count of failed reads again, so a later failure is tried
+    // again too.
+    harness.runtime.failed_reads.set(1);
     assert!(
-        tokio::time::timeout(Duration::from_millis(1500), &mut waiting)
+        tokio::time::timeout(Duration::from_millis(2500), &mut waiting)
             .await
             .is_err(),
-        "the next read shows the queued prompt's turn follows"
+        "a later failed read is tried again"
     );
     harness
         .runtime
