@@ -128,7 +128,7 @@ impl Server {
     /// The per-launch token rejects reports from earlier harness incarnations.
     /// Sessions in one agent share a Unix identity and are not mutually
     /// isolated security principals. A stale token on a start report is rejected,
-    /// so the ID is never attributed to the wrong launch; on any other report it
+    /// so the ID is never attributed to the wrong launch. On any other report it
     /// is a silent no-op, so the hook does not retry a report it can never land.
     async fn accept_report(&self, token: &sessions::LaunchToken, report: &SessionReport) -> u16 {
         let at = time::OffsetDateTime::now_utc();
@@ -136,7 +136,7 @@ impl Server {
             id: &report.native_session_id,
             transcript: report.transcript_path.as_deref().filter(|path| !path.is_empty()),
         };
-        // A start names its conversation; a stale launch's start is refused before it is mapped.
+        // A start names its conversation, and a stale launch's start is refused before it is mapped.
         let stale = if report.native_session_id.is_empty() { 204 } else { 401 };
         let evidence = match (&report.hook, report.event) {
             (Some(facts), None) => {
@@ -203,11 +203,11 @@ impl Server {
 struct SessionReport {
     session_id: sessions::SessionId,
     event_id: uuid::Uuid,
-    /// The hook's own fields; agentd maps them to evidence for the session's harness.
+    /// The hook's own fields, which agentd maps to evidence for the session's harness.
     #[serde(default)]
     hook: Option<crate::harness::HookFacts>,
-    /// The signal hook scripts sent before they forwarded `hook`. A harness launched before an
-    /// upgrade keeps its script until its next launch.
+    /// The signal hook scripts sent before they forwarded `hook`, still sent by a Pi extension
+    /// loaded before an upgrade.
     #[serde(default)]
     event: Option<ActivityEvent>,
     /// The conversation a harness start names.
@@ -322,8 +322,8 @@ async fn respond(stream: &mut TcpStream, status: u16) -> Result<(), Error> {
 }
 
 /// One activity signal in the report shape hook scripts sent before they forwarded their hook's
-/// own fields. A harness launched before an upgrade can keep that script; remove this with that
-/// shape.
+/// own fields. Pi's extension keeps sending it until its harness is launched again. Remove this
+/// with that shape.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum ActivityEvent {

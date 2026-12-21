@@ -646,7 +646,7 @@ pub trait SessionStore: SessionReports {
     /// Returns the consumed prompt for this attempt. It is never restored, even
     /// if launch fails; recovery can therefore start an empty conversation.
     /// The launch is applied to the activity as [`Evidence::Launched`], so the session reads as
-    /// [`State::Starting`] until the harness can take input; the native ID and
+    /// [`State::Starting`] until the harness can take input. The native ID and
     /// transcript location survive because a resumed conversation keeps them.
     fn record_session_launch(
         &self,

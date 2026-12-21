@@ -1024,7 +1024,7 @@ fn evidence_applies_at_the_version_it_was_concluded_from() {
 }
 
 /// A session stored waiting for input before the activity model told turn ends and blocks apart
-/// reads as ready afterwards, which shows the same state; the rest of its activity is kept.
+/// reads as ready afterwards, which shows the same state. The rest of its activity is kept.
 #[test]
 fn version_10_home_keeps_the_activity_of_its_sessions() {
     let directory = TempDir::new().expect("temporary directory");

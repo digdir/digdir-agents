@@ -2,9 +2,9 @@
 //!
 //! Both supported harnesses run hook commands with a JSON description of the
 //! event on stdin, so one script shape serves both. The script forwards the
-//! hook's own fields as [`HookFacts`]; what they mean is decided in agentd, by
+//! hook's own fields as [`HookFacts`]. What they mean is decided in agentd, by
 //! the adapter's mapping to [`Evidence`]. The adapter also owns which hooks to
-//! register and which reports are worth retrying; this module knows only the
+//! register and which reports are worth retrying. This module knows only the
 //! wire contract with the Platform API.
 
 use serde::Deserialize;
@@ -156,8 +156,8 @@ function post(url, body, timeout) {
   });
 }
 
-// Sends one report. One a caller waits for retries within a strict budget; the payload keeps the
-// same event ID across retries, including a lost response. Other reports use one short
+// Sends one report. One a caller waits for retries within a strict budget, and the payload keeps
+// the same event ID across retries, including a lost response. Other reports use one short
 // best-effort attempt.
 async function report(fields, retry) {
   const url = platformUrl();
@@ -179,7 +179,7 @@ async function report(fields, retry) {
 }
 
 // A string field as the Platform API accepts it: an ID that does not fit is left out rather than
-// cut, since a cut ID names nothing; other text is cut to fit.
+// cut, since a cut ID names nothing. Other text is cut to fit.
 function field(value, limit, cut) {
   if (typeof value !== "string" || value === "") return undefined;
   if (Buffer.byteLength(value) <= limit) return value;
@@ -197,7 +197,7 @@ import http from "node:http";
 import https from "node:https";
 
 __REPORTER__
-// Harness hook event -> whether its report is retried. Rendered from the adapter's table; events
+// Harness hook event -> whether its report is retried. Rendered from the adapter's table. Events
 // not listed are not forwarded.
 const HOOKS = __HOOKS__;
 
@@ -244,7 +244,7 @@ if (typeof name !== "string" || !Object.hasOwn(HOOKS, name)) process.exit(0);
 // A nested Agent's own reports carry an agent_id; never forward those.
 if (input.agent_id) process.exit(0);
 
-// The hook's own fields; agentd decides what they mean.
+// The hook's own fields. agentd decides what they mean.
 const hook = {
   name,
   source: field(input.source, __MAX_FIELD_BYTES__, true),

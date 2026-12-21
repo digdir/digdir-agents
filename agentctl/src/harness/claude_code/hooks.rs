@@ -262,6 +262,34 @@ mod tests {
         let parsed: HookFacts = serde_json::from_value(hook.clone()).expect("agentd reads what the script sends");
         assert!(parsed.within_limits());
 
+        let request = serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "session_id": "native",
+            "tool_name": "AskUserQuestion",
+            "tool_use_id": "toolu_1",
+            "turn_id": "t1",
+        });
+        let sent = report(&script, &request).await.expect("a report");
+        assert_eq!(
+            (
+                &sent["hook"]["toolName"],
+                &sent["hook"]["toolUseId"],
+                &sent["hook"]["turnId"]
+            ),
+            (
+                &serde_json::json!("AskUserQuestion"),
+                &serde_json::json!("toolu_1"),
+                &serde_json::json!("t1")
+            )
+        );
+        let notification = serde_json::json!({
+            "hook_event_name": "Notification",
+            "session_id": "native",
+            "notification_type": "idle_prompt",
+        });
+        let sent = report(&script, &notification).await.expect("a report");
+        assert_eq!(sent["hook"]["notificationType"], "idle_prompt");
+
         let nested = serde_json::json!({ "hook_event_name": "Stop", "agent_id": "a1" });
         assert_eq!(report(&script, &nested).await, None);
         let unregistered = serde_json::json!({ "hook_event_name": "SubagentStop" });

@@ -12,7 +12,7 @@ function send(hook: Record<string, unknown>, retry: boolean, fields: Record<stri
   return reports;
 }
 
-// Reports name the Pi event they come from; agentd decides what each means. Those a caller waits
+// Reports name the Pi event they come from, and agentd decides what each means. Those a caller waits
 // for (start, readiness, a turn's end and a dialog) are retried.
 export default function (pi: any): void {
   // Whether a user turn started and the run has not settled yet. Only then does settling report a

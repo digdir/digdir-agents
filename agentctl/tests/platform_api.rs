@@ -411,8 +411,8 @@ async fn hook_reports_are_mapped_for_the_sessions_harness() {
     assert_eq!(request(port, TOKEN_1, &unknown).await, 400);
     assert_eq!(activity().await.turns, 1);
 
-    // After a relaunch the old token's start is refused, so the script retries it; its other
-    // reports are dropped without an error.
+    // After a relaunch the old token's start is refused, so its conversation is never taken for
+    // the new launch's. Its other reports are dropped without an error.
     launch(TOKEN_2, 1).await.expect("record relaunch");
     let stale_start = body(r#""hook":{"name":"SessionStart","source":"resume"},"nativeSessionId":"native-1""#);
     assert_eq!(request(port, TOKEN_1, &stale_start).await, 401);

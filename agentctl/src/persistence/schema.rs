@@ -338,7 +338,7 @@ fn add_shared_secrets(transaction: &Transaction<'_>) -> Result<(), Error> {
 }
 
 /// Renames the activity phase a session waiting for input was stored with. The phase that read
-/// `waitingForInput` also meant blocked on the operator; which one a stored row meant is not
+/// `waitingForInput` also meant blocked on the operator. Which one a stored row meant is not
 /// known, so it reads as ready, which shows the same state. Every other field is new and has a
 /// default.
 fn migrate_session_activity(transaction: &Transaction<'_>) -> Result<(), Error> {

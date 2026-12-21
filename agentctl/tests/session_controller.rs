@@ -467,8 +467,8 @@ impl agent::sessions::SessionRuntime for FakeRuntime {
         Box::pin(async { Ok(()) })
     }
 
-    /// Ready, as the tmux runtime is, once the launch has reported anything, without its grace;
-    /// before that, as `ready_without_report` says, as a screen would.
+    /// Ready, as the tmux runtime is, once the launch has reported anything, without its grace.
+    /// Before that, as `ready_without_report` says, as a screen would.
     fn input_ready<'a>(
         &'a self,
         session: &'a agent::sessions::Session,
@@ -3368,6 +3368,46 @@ async fn an_unprompted_session_waits_for_input_once_its_harness_takes_it() {
     }
 }
 
+/// Marks the session's launch as one that handed over a prompt, `ago` before now, and returns a
+/// reconciler for it.
+async fn prompted_launch(
+    database: &persistence::Database,
+    sandboxes: Rc<agent::sandbox::Service>,
+    session: &agent::sessions::Session,
+    ago: time::Duration,
+) -> agent::sessions::Reconciler {
+    // The store records a launch as prompted when the session has a prompt to hand over, as the
+    // database tests show. Here the launch is marked so directly.
+    let version = database
+        .get_session(session.id)
+        .await
+        .expect("Session")
+        .status
+        .reported
+        .activity
+        .version;
+    database
+        .apply_evidence_at_version(
+            session.id,
+            version,
+            agent::sessions::Evidence::Launched { prompted: true },
+            time::OffsetDateTime::now_utc() - ago,
+        )
+        .await
+        .expect("prompted launch");
+    let runtime = Rc::new(FakeRuntime::default());
+    runtime.ready_without_report.set(true);
+    agent::sessions::Reconciler::new(
+        Rc::new(database.clone()),
+        Rc::new(agent::sessions::AgentSandboxes::new(
+            Rc::new(database.clone()),
+            sandboxes,
+        )),
+        runtime,
+        "http://platform-api".into(),
+    )
+}
+
 /// A session created with a prompt is not ready for input when its harness first takes it: the
 /// prompt it was launched with is input that has arrived.
 #[tokio::test(flavor = "local")]
@@ -3375,35 +3415,7 @@ async fn a_session_launched_with_a_prompt_is_not_ready_before_its_turn() {
     const TOKEN: &str = "adadadad-adad-4dad-8dad-adadadadadad";
     let directory = TempDir::new().expect("temporary directory");
     let (database, sandboxes, session) = running_session(&directory, TOKEN, false).await;
-    // The store records a launch as prompted when the session has a prompt to hand over; see the
-    // database tests. Here the launch is marked so directly.
-    database
-        .apply_evidence_at_version(
-            session.id,
-            database
-                .get_session(session.id)
-                .await
-                .expect("Session")
-                .status
-                .reported
-                .activity
-                .version,
-            agent::sessions::Evidence::Launched { prompted: true },
-            time::OffsetDateTime::now_utc(),
-        )
-        .await
-        .expect("prompted launch");
-    let runtime = Rc::new(FakeRuntime::default());
-    runtime.ready_without_report.set(true);
-    let reconciler = agent::sessions::Reconciler::new(
-        Rc::new(database.clone()),
-        Rc::new(agent::sessions::AgentSandboxes::new(
-            Rc::new(database.clone()),
-            sandboxes,
-        )),
-        runtime.clone(),
-        "http://platform-api".into(),
-    );
+    let reconciler = prompted_launch(&database, sandboxes, &session, time::Duration::ZERO).await;
     let state = || async { database.get_session(session.id).await.expect("Session").status.state };
     reconciler.reconcile(session.id).await.expect("pass");
     assert_eq!(state().await, agent::sessions::State::Starting);
@@ -3411,6 +3423,21 @@ async fn a_session_launched_with_a_prompt_is_not_ready_before_its_turn() {
     assert_eq!(state().await, agent::sessions::State::Working);
     turn_completed(&database, &session, TOKEN).await;
     assert_eq!(state().await, agent::sessions::State::WaitingForInput);
+}
+
+/// A harness that dropped the prompt it was launched with, such as for a sign-in screen, waits
+/// for input once the prompt's turn had time to start.
+#[tokio::test(flavor = "local")]
+async fn a_launch_prompt_that_starts_no_turn_does_not_hold_the_session() {
+    const TOKEN: &str = "afafafaf-afaf-4faf-8faf-afafafafafaf";
+    let directory = TempDir::new().expect("temporary directory");
+    let (database, sandboxes, session) = running_session(&directory, TOKEN, false).await;
+    let reconciler = prompted_launch(&database, sandboxes, &session, time::Duration::seconds(40)).await;
+    reconciler.reconcile(session.id).await.expect("pass");
+    assert_eq!(
+        database.get_session(session.id).await.expect("Session").status.state,
+        agent::sessions::State::WaitingForInput
+    );
 }
 
 /// A turn blocked on the operator does not hold an archive back: nobody is there to answer it.

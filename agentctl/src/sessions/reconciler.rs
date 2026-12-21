@@ -329,14 +329,14 @@ impl Reconciler {
                 .await?
             {
                 Applied::Applied(_) | Applied::Duplicate => return Ok(true),
-                // Something was reported since; decide again on what it changed.
+                // Something was reported since. Decide again on what it changed.
                 Applied::Conflict => {}
             }
         }
     }
 
     /// Records whether a live harness takes input: a resumed one must, before it counts as
-    /// running again; a launch that cannot yet is looked at again soon, as `recheck` says.
+    /// running again, and a launch that cannot yet is looked at again soon, as `recheck` says.
     async fn confirm_input(
         &self,
         session: &Session,
@@ -397,8 +397,8 @@ impl Reconciler {
     /// When to look at a session again: soon while a recent launch cannot take input yet, since
     /// nothing wakes the reconciler when the harness's input loop comes up, and a harness that
     /// reports nothing before its first prompt would read Starting until the next
-    /// periodic pass. The wait doubles with the launch's age, so a harness that is slow to start
-    /// costs a few passes, not one a second.
+    /// periodic pass. The wait is half the launch's age, so a harness that is slow to start costs
+    /// a few passes, not one a second.
     async fn recheck(&self, id: SessionId) -> Result<Recheck, Error> {
         let session = self.sessions.get_session(id).await?;
         let activity = &session.status.reported.activity;

@@ -1155,7 +1155,7 @@ mod tests {
     }
 
     /// A launching harness that reported is ready after the grace, as a harness takes input soon
-    /// after it starts; one that has not reported is left to its screen, as a harness can report
+    /// after it starts. One that has not reported is left to its screen, as a harness can report
     /// nothing before its first prompt.
     #[test]
     fn reports_decide_readiness_unless_the_launch_has_not_reported() {

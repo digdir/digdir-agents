@@ -302,7 +302,7 @@ const CURRENT_LAUNCH: &str = "sessions.id = ?1 AND sessions.launch_token = ?2 \
 /// Applies one piece of evidence to the session's activity, when `guard` lets it.
 ///
 /// A launch's report applies only while its token identifies the current launch of an active
-/// agent, otherwise `Error::NotFound`; its event ID is claimed in the same transaction, so a
+/// agent, otherwise `Error::NotFound`. Its event ID is claimed in the same transaction, so a
 /// repeated report is a [`Applied::Duplicate`]. A version guard applies only while the activity is
 /// still at that version, otherwise [`Applied::Conflict`]. A start also records the conversation's
 /// ID and transcript location.

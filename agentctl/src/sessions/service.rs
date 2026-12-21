@@ -346,7 +346,7 @@ impl Service {
     /// Records that a starting session can take input, unless something else was applied since it
     /// was read, and returns the session as it is now. Either way the prompt goes ahead.
     async fn record_input_ready(&self, session: Session) -> Result<Session, Error> {
-        // A conflict means the harness reported since the screen was read; the session read back
+        // A conflict means the harness reported since the screen was read. The session read back
         // has what it reported, which the wait decides on as on any other turn.
         self.store
             .apply_evidence_at_version(
