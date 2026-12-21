@@ -1535,6 +1535,46 @@ async fn prompt_wait_ends_when_the_conversation_shows_a_turn_end_nothing_reporte
     }
 }
 
+/// A read of the conversation can fail for a moment, such as when an exec into the sandbox does.
+/// That says nothing of a prompt queued behind the turn that ended, so the read is tried again.
+#[tokio::test(flavor = "local")]
+async fn prompt_wait_reads_the_conversation_again_after_a_failed_read() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start(&directory, "f7f7f7f7-f7f7-4f7f-8f7f-f7f7f7f7f7f7").await;
+    harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+    let mut waiting = harness.prompt("reply with exactly SECOND");
+    harness.await_delivery(&mut waiting).await;
+    harness.runtime.conversation_signals.set(agent::sessions::TurnSignals {
+        pending: true,
+        ..agent::sessions::TurnSignals::default()
+    });
+    harness.runtime.fail_transcript.set(true);
+    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), &mut waiting)
+            .await
+            .is_err(),
+        "a failed read after the running turn ended does not end the wait"
+    );
+    harness.runtime.fail_transcript.set(false);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), &mut waiting)
+            .await
+            .is_err(),
+        "the next read shows the queued prompt's turn follows"
+    );
+    harness
+        .runtime
+        .conversation_signals
+        .set(agent::sessions::TurnSignals::default());
+    tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .expect("the queued prompt's turn ends the wait")
+        .expect("task")
+        .expect("prompt");
+    harness.finish();
+}
+
 #[tokio::test(flavor = "local")]
 async fn prompt_wait_follows_a_prompt_queued_behind_the_running_turn() {
     // Claude Code reports a prompt it queues behind the running turn as submitted at once, and
