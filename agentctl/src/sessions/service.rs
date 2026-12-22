@@ -249,7 +249,7 @@ impl Service {
                     )));
                 }
                 State::Starting | State::Working | State::WaitingForInput | State::Archiving => {
-                    activity.phase == super::Phase::WaitingForInput
+                    activity.phase == super::Phase::Ready || activity.blocked.is_some()
                 }
             };
             let now = tokio::time::Instant::now();
@@ -332,7 +332,7 @@ impl Service {
                     }
                     State::Starting => {
                         if self.runtime.input_ready(&session, sandbox).await? {
-                            return Ok(session);
+                            return self.record_input_ready(session).await;
                         }
                     }
                 }
@@ -341,6 +341,22 @@ impl Service {
         })
         .await
         .map_err(|_| Error::Session(format!("timed out waiting for session \"{name}\" to accept input")))?
+    }
+
+    /// Records that a starting session can take input, unless something else was applied since it
+    /// was read, and returns the session as it is now. Either way the prompt goes ahead.
+    async fn record_input_ready(&self, session: Session) -> Result<Session, Error> {
+        // A conflict means the harness reported since the screen was read. The session read back
+        // has what it reported, which the wait decides on as on any other turn.
+        self.store
+            .apply_evidence_at_version(
+                session.id,
+                session.status.reported.activity.version,
+                super::Evidence::InputReady,
+                time::OffsetDateTime::now_utc(),
+            )
+            .await?;
+        self.store.get_session(session.id).await
     }
 
     /// Reads the session's conversation as ordered turns, optionally the last `last`.

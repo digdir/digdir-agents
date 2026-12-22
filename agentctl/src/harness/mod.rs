@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::{Error, persistence};
+use crate::{Error, persistence, sessions::Evidence};
 
 mod claude_code;
 mod codex;
@@ -17,6 +17,7 @@ const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const MAX_INITIAL_PROMPT_ARGUMENT_BYTES: usize = 64 * 1024;
 const MAX_SELECTION_CHARACTERS: usize = 128;
 
+pub use hook_script::{Conversation, HookFacts};
 pub use login::{LoginName, LoginSet};
 pub use skills::Skill;
 pub(crate) use skills::{
@@ -891,6 +892,16 @@ pub(crate) fn validate_initial_prompt(prompt: &str) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+/// What a report from `harness`'s hook, or the platform's extension in it, says about the session,
+/// if anything.
+pub(crate) fn evidence(harness: Harness, facts: &HookFacts, conversation: Conversation<'_>) -> Option<Evidence> {
+    match harness {
+        Harness::ClaudeCode => claude_code::evidence(facts, conversation),
+        Harness::Codex => codex::evidence(facts, conversation),
+        Harness::Pi => pi::evidence(facts, conversation),
+    }
 }
 
 /// Recognizes an initialized input line before a harness reports its conversation.

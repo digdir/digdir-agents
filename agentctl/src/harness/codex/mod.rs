@@ -15,6 +15,8 @@ use crate::{
 pub(super) mod authentication;
 mod bootstrap;
 mod hooks;
+
+pub(super) use hooks::evidence;
 pub(super) mod transcript;
 
 const PROVIDER: &str = "codex";

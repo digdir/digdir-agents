@@ -1,22 +1,112 @@
-//! Renderer for the harness activity report hook.
+//! Renderer for the harness activity report hook, and the facts it forwards.
 //!
 //! Both supported harnesses run hook commands with a JSON description of the
-//! event on stdin, so one script shape serves both. Everything harness-specific
-//! (which `hook_event_name`s exist, what each one means to the platform, which
-//! notification types matter) is a table the adapter owns and hands to
-//! [`HookScript::render`]; this module knows only the wire contract with the
-//! Platform API.
+//! event on stdin, so one script shape serves both. The script forwards the
+//! hook's own fields as [`HookFacts`]. What they mean is decided in agentd, by
+//! the adapter's mapping to [`Evidence`]. The adapter also owns which hooks to
+//! register and which reports are worth retrying. This module knows only the
+//! wire contract with the Platform API.
 
-use crate::sessions::ActivityEvent;
+use serde::Deserialize;
 
-/// The harness-specific table an activity hook script is rendered from.
+use crate::sessions::Evidence;
+
+/// What a harness hook, or the platform's extension in a harness, said about one event: its own
+/// fields, forwarded as they are.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HookFacts {
+    /// The hook or extension event, such as `Stop`.
+    pub name: String,
+    /// Why the harness started, for a start event.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The kind of a notification.
+    #[serde(default)]
+    pub notification_type: Option<String>,
+    /// Claude Code's ID of the prompt whose turn the event belongs to.
+    #[serde(default)]
+    pub prompt_id: Option<String>,
+    /// Codex's ID of the turn the event belongs to.
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    /// The tool a permission request is for.
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    /// The harness's ID of the tool call a permission request is for.
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
+    /// The error a turn failed on.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Whether the operator interrupted the run that settled.
+    #[serde(default)]
+    pub aborted: Option<bool>,
+}
+
+impl HookFacts {
+    /// Bytes allowed in `name`.
+    pub const MAX_NAME_BYTES: usize = 64;
+    /// Bytes allowed in an ID, a source, a notification type or a tool name.
+    pub const MAX_FIELD_BYTES: usize = 256;
+    /// Bytes allowed in an error. The script cuts a longer one to this.
+    pub const MAX_ERROR_BYTES: usize = 512;
+
+    /// Whether every field fits its limit.
+    #[must_use]
+    pub fn within_limits(&self) -> bool {
+        let fields = [
+            &self.source,
+            &self.notification_type,
+            &self.prompt_id,
+            &self.turn_id,
+            &self.tool_name,
+            &self.tool_use_id,
+        ];
+        !self.name.is_empty()
+            && self.name.len() <= Self::MAX_NAME_BYTES
+            && fields
+                .iter()
+                .all(|field| field.as_ref().is_none_or(|value| value.len() <= Self::MAX_FIELD_BYTES))
+            && self
+                .error
+                .as_ref()
+                .is_none_or(|error| error.len() <= Self::MAX_ERROR_BYTES)
+    }
+}
+
+/// The conversation a start event names, which only the start of a harness carries.
+#[derive(Clone, Copy, Debug)]
+pub struct Conversation<'a> {
+    /// The harness's own ID of the conversation.
+    pub id: &'a str,
+    /// Where the harness writes it, when it says.
+    pub transcript: Option<&'a str>,
+}
+
+impl Conversation<'_> {
+    /// The start of a harness that named this conversation.
+    pub(super) fn started(self) -> Evidence {
+        Evidence::Started {
+            conversation: self.id.to_owned(),
+            transcript: self.transcript.map(str::to_owned),
+        }
+    }
+}
+
+/// One harness hook the adapter registers.
+pub(super) struct Hook<'a> {
+    /// The harness's name of the hook event.
+    pub(super) name: &'a str,
+    /// Whether a lost report would leave a caller waiting, so the script retries it within a
+    /// strict budget. Other reports get one short attempt, so they never slow the harness.
+    pub(super) retry: bool,
+}
+
+/// The hooks an activity hook script is rendered for.
 pub(super) struct HookScript<'a> {
-    /// Harness hook event names and the platform signal each one carries.
-    pub(super) events: &'a [(&'a str, ActivityEvent)],
-    /// `Notification` types that mean the harness is blocked on the operator;
-    /// other notifications carry no signal. Empty when the harness has no
-    /// notification hook.
-    pub(super) waiting_notifications: &'a [&'a str],
+    /// Every hook the adapter registers, which is every hook the script forwards.
+    pub(super) hooks: &'a [Hook<'a>],
 }
 
 /// The report half shared by hook scripts and in-process harness extensions: the
@@ -66,17 +156,16 @@ function post(url, body, timeout) {
   });
 }
 
-// Sends one activity report. Start and terminal reports unblock callers, so they retry within a
-// strict budget; the payload keeps the same event ID across retries, including a lost response.
-// Other activity uses one short best-effort attempt.
-async function report(event, fields) {
+// Sends one report. One a caller waits for retries within a strict budget, and the payload keeps
+// the same event ID across retries, including a lost response. Other reports use one short
+// best-effort attempt.
+async function report(fields, retry) {
   const url = platformUrl();
   if (!url || !token || !sessionId) return;
-  const payload = JSON.stringify({ sessionId, eventId: randomUUID(), event, ...fields });
-  const retryable = ["sessionStart", "turnCompleted", "waitingForInput"].includes(event);
-  const attempts = retryable ? 3 : 1;
-  const budget = retryable ? 1500 : 300;
-  const perAttempt = retryable ? 450 : 250;
+  const payload = JSON.stringify({ sessionId, eventId: randomUUID(), ...fields });
+  const attempts = retry ? 3 : 1;
+  const budget = retry ? 1500 : 300;
+  const perAttempt = retry ? 450 : 250;
   const deadline = Date.now() + budget;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     const remaining = deadline - Date.now();
@@ -88,6 +177,18 @@ async function report(event, fields) {
     }
   }
 }
+
+// A string field as the Platform API accepts it: an ID that does not fit is left out rather than
+// cut, since a cut ID names nothing. Other text is cut to fit.
+function field(value, limit, cut) {
+  if (typeof value !== "string" || value === "") return undefined;
+  if (Buffer.byteLength(value) <= limit) return value;
+  if (!cut) return undefined;
+  let text = value.slice(0, limit);
+  while (Buffer.byteLength(text) > limit) text = text.slice(0, -1);
+  // A cut between the two halves of a character would leave half of it, which no JSON reader takes.
+  return /[\uD800-\uDBFF]$/.test(text) ? text.slice(0, -1) : text;
+}
 "#;
 
 const TEMPLATE: &str = r#"import { randomUUID } from "node:crypto";
@@ -96,10 +197,9 @@ import http from "node:http";
 import https from "node:https";
 
 __REPORTER__
-// Harness hook event -> platform activity signal. Rendered from the adapter's
-// table; events not listed carry no signal and are ignored.
-const EVENTS = __EVENTS__;
-const WAITING_NOTIFICATIONS = __WAITING_NOTIFICATIONS__;
+// Harness hook event -> whether its report is retried. Rendered from the adapter's table. Events
+// not listed are not forwarded.
+const HOOKS = __HOOKS__;
 
 function read(stream) {
   // Codex 0.156 keeps stdin open while waiting for the hook to exit.
@@ -139,28 +239,31 @@ function read(stream) {
 
 const input = await read(process.stdin);
 if (!platformUrl() || !token || !sessionId || input === null) process.exit(0);
-const event = EVENTS[input.hook_event_name];
-if (!event) process.exit(0);
+const name = input.hook_event_name;
+if (typeof name !== "string" || !Object.hasOwn(HOOKS, name)) process.exit(0);
 // A nested Agent's own reports carry an agent_id; never forward those.
 if (input.agent_id) process.exit(0);
-// Only notifications that block on the operator are activity.
-if (
-  input.hook_event_name === "Notification" &&
-  typeof input.notification_type === "string" &&
-  !WAITING_NOTIFICATIONS.includes(input.notification_type)
-) {
-  process.exit(0);
-}
 
-const fields = { source: typeof input.source === "string" ? input.source : "" };
-if (event === "sessionStart") {
+// The hook's own fields. agentd decides what they mean.
+const hook = {
+  name,
+  source: field(input.source, __MAX_FIELD_BYTES__, true),
+  notificationType: field(input.notification_type, __MAX_FIELD_BYTES__, false),
+  promptId: field(input.prompt_id, __MAX_FIELD_BYTES__, false),
+  turnId: field(input.turn_id, __MAX_FIELD_BYTES__, false),
+  toolName: field(input.tool_name, __MAX_FIELD_BYTES__, false),
+  toolUseId: field(input.tool_use_id, __MAX_FIELD_BYTES__, false),
+  error: field(input.error, __MAX_ERROR_BYTES__, true),
+};
+const fields = { hook };
+if (name === "SessionStart") {
   if (typeof input.session_id !== "string" || input.session_id === "") process.exit(0);
   fields.nativeSessionId = input.session_id;
   if (typeof input.transcript_path === "string" && input.transcript_path !== "") {
     fields.transcriptPath = input.transcript_path;
   }
 }
-await report(event, fields);
+await report(fields, HOOKS[name]);
 process.exit(0);
 "#;
 
@@ -183,43 +286,43 @@ pub(super) fn reporter() -> Result<String, serde_json::Error> {
 }
 
 impl HookScript<'_> {
-    /// Renders the hook script with the adapter's tables embedded.
+    /// Renders the hook script with the adapter's table embedded.
     ///
     /// # Errors
     ///
-    /// Returns an error when the tables cannot be encoded as JSON.
+    /// Returns an error when the table cannot be encoded as JSON.
     pub(super) fn render(&self) -> Result<String, serde_json::Error> {
-        let events = self
-            .events
+        let hooks = self
+            .hooks
             .iter()
-            .map(|(name, event)| Ok(((*name).to_owned(), serde_json::to_value(event)?)))
-            .collect::<Result<serde_json::Map<_, _>, serde_json::Error>>()?;
-        let events = serde_json::to_string(&serde_json::Value::Object(events))?;
-        let waiting = serde_json::to_string(self.waiting_notifications)?;
+            .map(|hook| (hook.name.to_owned(), serde_json::Value::Bool(hook.retry)))
+            .collect::<serde_json::Map<_, _>>();
         Ok(TEMPLATE
             .replace("__REPORTER__", &reporter()?)
-            .replace("__EVENTS__", &events)
-            .replace("__WAITING_NOTIFICATIONS__", &waiting))
+            .replace("__HOOKS__", &serde_json::to_string(&serde_json::Value::Object(hooks))?)
+            .replace("__MAX_FIELD_BYTES__", &HookFacts::MAX_FIELD_BYTES.to_string())
+            .replace("__MAX_ERROR_BYTES__", &HookFacts::MAX_ERROR_BYTES.to_string()))
     }
 
-    /// Hook event names the adapter registers: exactly the table's keys.
+    /// Hook event names the adapter registers: exactly the table's names.
     pub(super) fn event_names(&self) -> impl Iterator<Item = &str> {
-        self.events.iter().map(|(name, _)| *name)
+        self.hooks.iter().map(|hook| hook.name)
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::HookScript;
-    use crate::sessions::ActivityEvent;
+    use super::{Hook, HookScript};
 
     #[tokio::test]
     async fn hook_exits_after_complete_json_even_when_stdin_remains_open() {
         use tokio::io::AsyncWriteExt as _;
 
         let script = HookScript {
-            events: &[("SessionStart", ActivityEvent::SessionStart)],
-            waiting_notifications: &[],
+            hooks: &[Hook {
+                name: "SessionStart",
+                retry: true,
+            }],
         }
         .render()
         .expect("script");
@@ -249,8 +352,10 @@ pub(super) mod tests {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let url_file = directory.path().join("platform-api-url");
         let script = HookScript {
-            events: &[("SessionStart", ActivityEvent::SessionStart)],
-            waiting_notifications: &[],
+            hooks: &[Hook {
+                name: "SessionStart",
+                retry: true,
+            }],
         }
         .render()
         .expect("script")

@@ -14,6 +14,8 @@ use crate::{
 
 mod bootstrap;
 mod extension;
+
+pub(super) use extension::evidence;
 pub(super) mod transcript;
 
 /// Where bootstrap installs what the platform adds to Pi, away from `~/.pi/agent/`, which

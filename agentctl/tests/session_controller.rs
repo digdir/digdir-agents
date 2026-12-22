@@ -467,15 +467,21 @@ impl agent::sessions::SessionRuntime for FakeRuntime {
         Box::pin(async { Ok(()) })
     }
 
+    /// Ready, as the tmux runtime is, once the launch has reported anything, without its grace.
+    /// Before that, as `ready_without_report` says, as a screen would.
     fn input_ready<'a>(
         &'a self,
-        _session: &'a agent::sessions::Session,
+        session: &'a agent::sessions::Session,
         _sandbox: &'a SandboxHandle,
     ) -> LocalFuture<'a, Result<bool, Error>> {
         if self.fail_input_ready_once.replace(false) {
             return Box::pin(async { Err(Error::Session("injected readiness failure".into())) });
         }
-        Box::pin(async { Ok(self.ready_without_report.get()) })
+        let activity = &session.status.reported.activity;
+        let reported = activity.phase == agent::sessions::Phase::Ready
+            || activity.blocked.is_some()
+            || activity.last_event_at.is_some();
+        Box::pin(async move { Ok(reported || self.ready_without_report.get()) })
     }
 
     fn prompt<'a>(
@@ -663,12 +669,14 @@ async fn running_session(
     if started {
         let token: agent::sessions::LaunchToken = token.parse().expect("launch token");
         database
-            .record_session_start_for_launch(
+            .apply_reported_evidence(
                 session.id,
                 &token,
                 uuid::Uuid::new_v4(),
-                "native-0",
-                Some("/home/agent/conversation.jsonl"),
+                agent::sessions::Evidence::Started {
+                    conversation: "native-0".into(),
+                    transcript: Some("/home/agent/conversation.jsonl".into()),
+                },
                 time::OffsetDateTime::now_utc() - time::Duration::seconds(5),
             )
             .await
@@ -720,12 +728,14 @@ async fn interrupt_resume_after_start(
     runtime.launch_started.notified().await;
     let token = runtime.launch_tokens.borrow().last().expect("launch token").clone();
     database
-        .record_session_start_for_launch(
+        .apply_reported_evidence(
             session.id,
             &token,
             uuid::Uuid::new_v4(),
-            "native-0",
-            Some("/home/agent/conversation.jsonl"),
+            agent::sessions::Evidence::Started {
+                conversation: "native-0".into(),
+                transcript: Some("/home/agent/conversation.jsonl".into()),
+            },
             time::OffsetDateTime::now_utc() - time::Duration::seconds(5),
         )
         .await
@@ -798,11 +808,11 @@ async fn prompt_waits_for_completion_and_turns_are_read_separately() {
     // Platform API folds it durably for the service to poll.
     let token: agent::sessions::LaunchToken = TOKEN.parse().expect("token");
     database
-        .apply_session_activity_for_launch(
+        .apply_reported_evidence(
             session.id,
             &token,
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::TurnStarted,
+            agent::sessions::Evidence::Working { turn: None },
             time::OffsetDateTime::now_utc(),
         )
         .await
@@ -817,11 +827,14 @@ async fn prompt_waits_for_completion_and_turns_are_read_separately() {
         .messages
         .push(assistant_text("did the thing"));
     database
-        .apply_session_activity_for_launch(
+        .apply_reported_evidence(
             session.id,
             &token,
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::TurnCompleted,
+            agent::sessions::Evidence::TurnEnded {
+                turn: None,
+                outcome: agent::sessions::Outcome::Completed,
+            },
             time::OffsetDateTime::now_utc(),
         )
         .await
@@ -918,23 +931,25 @@ async fn prompt_wait_handles_mid_turn_input_after_a_late_start_report() {
     // The harness starts on its first prompt and is mid-turn when it reports.
     runtime.conversation.borrow_mut().push(user_turn("first prompt"));
     database
-        .record_session_start_for_launch(
+        .apply_reported_evidence(
             session.id,
             &token,
             uuid::Uuid::new_v4(),
-            "native-1",
-            Some("/home/agent/t.jsonl"),
+            agent::sessions::Evidence::Started {
+                conversation: "native-1".into(),
+                transcript: Some("/home/agent/t.jsonl".into()),
+            },
             time::OffsetDateTime::now_utc(),
         )
         .await
         .expect("start report");
     // The event is stamped in the past so the input-readiness grace is over.
     database
-        .apply_session_activity_for_launch(
+        .apply_reported_evidence(
             session.id,
             &token,
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::TurnStarted,
+            agent::sessions::Evidence::Working { turn: None },
             time::OffsetDateTime::now_utc() - time::Duration::seconds(5),
         )
         .await
@@ -965,11 +980,14 @@ async fn prompt_wait_handles_mid_turn_input_after_a_late_start_report() {
         .messages
         .push(assistant_text("went left"));
     database
-        .apply_session_activity_for_launch(
+        .apply_reported_evidence(
             session.id,
             &token,
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::TurnCompleted,
+            agent::sessions::Evidence::TurnEnded {
+                turn: None,
+                outcome: agent::sessions::Outcome::Completed,
+            },
             time::OffsetDateTime::now_utc(),
         )
         .await
@@ -1065,7 +1083,7 @@ impl ServiceHarness {
 
     /// Stops the harness after inactivity, as the session reconciler does, leaving the session Idle.
     async fn stop_idle(&self) {
-        self.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+        self.report(ended()).await;
         let generation = self
             .database
             .activate_session(self.session.id)
@@ -1083,10 +1101,10 @@ impl ServiceHarness {
         self.runtime.present.set(false);
     }
 
-    /// Reports one activity event for the current launch, as the Platform API would.
-    async fn report(&self, event: agent::sessions::ActivityEvent) {
+    /// Reports one piece of evidence for the current launch, as the Platform API would.
+    async fn report(&self, event: agent::sessions::Evidence) {
         self.database
-            .apply_session_activity_for_launch(
+            .apply_reported_evidence(
                 self.session.id,
                 &self.token,
                 uuid::Uuid::new_v4(),
@@ -1095,6 +1113,7 @@ impl ServiceHarness {
             )
             .await
             .expect("fold")
+            .into_activity()
             .expect("current launch");
     }
 
@@ -1151,6 +1170,17 @@ async fn upgrade_preflight_reports_work_and_terminal_attachments() {
             .service
             .upgrade_readiness()
             .await
+            .expect("starting blockers")
+            .blockers,
+        ["session/worker/s1 (starting)"],
+        "a harness that started but cannot take input yet may be resuming its conversation"
+    );
+    harness.report(working()).await;
+    assert_eq!(
+        harness
+            .service
+            .upgrade_readiness()
+            .await
             .expect("working blockers")
             .blockers,
         ["session/worker/s1 (working)"]
@@ -1177,7 +1207,7 @@ async fn upgrade_preflight_reports_work_and_terminal_attachments() {
         .await
         .expect("unarchive");
 
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     assert_eq!(
         harness.service.upgrade_readiness().await.expect("quiescent").blockers,
         Vec::<String>::new()
@@ -1208,23 +1238,24 @@ async fn upgrade_preflight_reports_work_and_terminal_attachments() {
     harness.finish();
 }
 
-/// A session can report Working long after its turn is over, such as a Claude Code session that was never prompted
-/// or a Codex turn that failed without saying so. Such a session holds back an upgrade only while its harness moves.
+/// A session can report Working long after its turn is over, such as a Codex turn that failed without
+/// saying so. Such a session holds back an upgrade only while its harness moves.
 #[tokio::test(flavor = "local")]
 async fn upgrade_preflight_waits_only_for_a_working_session_that_moves() {
     let directory = TempDir::new().expect("directory");
     let harness = ServiceHarness::start(&directory, "12121212-1212-4212-8212-121212121212").await;
     harness
         .database
-        .apply_session_activity_for_launch(
+        .apply_reported_evidence(
             harness.session.id,
             &harness.token,
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::TurnStarted,
+            agent::sessions::Evidence::Working { turn: None },
             time::OffsetDateTime::now_utc() - time::Duration::hours(1),
         )
         .await
         .expect("fold")
+        .into_activity()
         .expect("current launch");
     assert_eq!(
         harness
@@ -1254,15 +1285,16 @@ async fn upgrade_preflight_waits_only_for_a_working_session_that_moves() {
     harness.runtime.idle_seconds.set(3_600);
     harness
         .database
-        .apply_session_activity_for_launch(
+        .apply_reported_evidence(
             harness.session.id,
             &harness.token,
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::TurnStarted,
+            agent::sessions::Evidence::Working { turn: None },
             time::OffsetDateTime::now_utc(),
         )
         .await
         .expect("fold")
+        .into_activity()
         .expect("current launch");
     assert_eq!(
         harness.service.upgrade_readiness().await.expect("reporting").blockers,
@@ -1276,7 +1308,7 @@ async fn upgrade_preflight_waits_only_for_a_working_session_that_moves() {
 async fn daemon_owned_relaunch_marker_is_retryable_and_removed_after_success() {
     let directory = TempDir::new().expect("directory");
     let harness = ServiceHarness::start(&directory, "20202020-2020-4020-8020-202020202020").await;
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     let home = ControlPlaneHome::resolve(Some(directory.path())).expect("home");
     let matched_generation = harness
         .database
@@ -1361,7 +1393,7 @@ async fn daemon_owned_relaunch_marker_is_retryable_and_removed_after_success() {
 async fn upgrade_reactivates_an_idle_session_whose_runtime_is_already_missing() {
     let directory = TempDir::new().expect("directory");
     let harness = ServiceHarness::start(&directory, "30303030-3030-4030-8030-303030303030").await;
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     let matched_generation = harness
         .database
         .activate_session(harness.session.id)
@@ -1404,13 +1436,10 @@ async fn prompt_waits_for_one_more_completion_without_reading_the_transcript() {
     harness.runtime.fail_transcript.set(true);
     // A previous completion does not satisfy this invocation. Neither does a
     // permission wait in the current turn.
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     let mut waiting = harness.prompt("continue");
     harness.await_delivery(&mut waiting).await;
-    for event in [
-        agent::sessions::ActivityEvent::TurnStarted,
-        agent::sessions::ActivityEvent::WaitingForInput,
-    ] {
+    for event in [working(), blocked()] {
         harness.report(event).await;
     }
     assert!(
@@ -1418,7 +1447,7 @@ async fn prompt_waits_for_one_more_completion_without_reading_the_transcript() {
             .await
             .is_err()
     );
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     tokio::time::timeout(Duration::from_secs(2), waiting)
         .await
         .expect("completion reports")
@@ -1436,7 +1465,7 @@ async fn prompt_wait_ends_with_a_turn_that_ends_while_the_session_reads_starting
     harness.runtime.fail_transcript.set(true);
     let mut waiting = harness.prompt("go");
     harness.await_delivery(&mut waiting).await;
-    harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+    harness.report(working()).await;
     harness
         .database
         .update_session_lifecycle(
@@ -1446,7 +1475,7 @@ async fn prompt_wait_ends_with_a_turn_that_ends_while_the_session_reads_starting
         )
         .await
         .expect("held at starting");
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     let held = harness.database.get_session(harness.session.id).await.expect("Session");
     assert_eq!(held.status.state, agent::sessions::State::Starting);
     tokio::time::timeout(Duration::from_secs(2), waiting)
@@ -1463,12 +1492,12 @@ async fn prompt_waits_for_a_turn_that_started_before_delivery_finished() {
     let harness = ServiceHarness::start(&directory, "22222222-2222-4222-8222-222222222222").await;
     harness.runtime.fail_transcript.set(true);
     harness.runtime.hold_completion.set(true);
-    harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+    harness.report(working()).await;
     let mut waiting = harness.prompt("queued input");
     harness.await_delivery(&mut waiting).await;
     // The current turn finishes and queued input starts before delivery returns.
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
-    harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+    harness.report(ended()).await;
+    harness.report(working()).await;
     assert!(!waiting.is_finished(), "delivery must finish first");
     harness.runtime.release_completion.notify_one();
     assert!(
@@ -1476,7 +1505,7 @@ async fn prompt_waits_for_a_turn_that_started_before_delivery_finished() {
             .await
             .is_err()
     );
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     tokio::time::timeout(Duration::from_secs(2), waiting)
         .await
         .expect("completion reports")
@@ -1499,13 +1528,7 @@ async fn prompt_wait_ends_when_the_conversation_shows_a_turn_end_nothing_reporte
         ..Default::default()
     };
     for signals in [interrupted, failed] {
-        for reports in [
-            &[agent::sessions::ActivityEvent::TurnStarted][..],
-            &[
-                agent::sessions::ActivityEvent::TurnStarted,
-                agent::sessions::ActivityEvent::WaitingForInput,
-            ],
-        ] {
+        for reports in [vec![working()], vec![working(), blocked()]] {
             let directory = TempDir::new().expect("directory");
             let harness = ServiceHarness::start(&directory, "33333333-3333-4333-8333-333333333333").await;
             let mut waiting = harness.prompt("run the slow command");
@@ -1520,8 +1543,8 @@ async fn prompt_wait_ends_when_the_conversation_shows_a_turn_end_nothing_reporte
                 ["run the slow command"],
                 "the conversation is followed for the prompt"
             );
-            for event in reports {
-                harness.report(*event).await;
+            for event in &reports {
+                harness.report(event.clone()).await;
             }
             assert!(
                 tokio::time::timeout(Duration::from_millis(1500), &mut waiting)
@@ -1546,7 +1569,7 @@ async fn prompt_wait_ends_when_the_conversation_shows_a_turn_end_nothing_reporte
 async fn prompt_wait_reads_the_conversation_again_after_a_failed_read() {
     let directory = TempDir::new().expect("directory");
     let harness = ServiceHarness::start(&directory, "f7f7f7f7-f7f7-4f7f-8f7f-f7f7f7f7f7f7").await;
-    harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+    harness.report(working()).await;
     let mut waiting = harness.prompt("reply with exactly SECOND");
     harness.await_delivery(&mut waiting).await;
     harness.runtime.conversation_signals.set(agent::sessions::TurnSignals {
@@ -1554,7 +1577,7 @@ async fn prompt_wait_reads_the_conversation_again_after_a_failed_read() {
         ..agent::sessions::TurnSignals::default()
     });
     harness.runtime.failed_reads.set(1);
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(2500), &mut waiting)
             .await
@@ -1590,10 +1613,10 @@ async fn prompt_wait_follows_a_prompt_queued_behind_the_running_turn() {
     for further_completion in [true, false] {
         let directory = TempDir::new().expect("directory");
         let harness = ServiceHarness::start(&directory, "55555555-5555-4555-8555-555555555555").await;
-        harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+        harness.report(working()).await;
         let mut waiting = harness.prompt("reply with exactly SECOND");
         harness.await_delivery(&mut waiting).await;
-        harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+        harness.report(working()).await;
         // The operator interrupts the running turn, which reports nothing, and the queued prompt's
         // turn follows.
         harness.runtime.conversation_signals.set(agent::sessions::TurnSignals {
@@ -1611,7 +1634,7 @@ async fn prompt_wait_follows_a_prompt_queued_behind_the_running_turn() {
             pending: true,
             ..agent::sessions::TurnSignals::default()
         });
-        harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+        harness.report(ended()).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(2500), &mut waiting)
                 .await
@@ -1623,7 +1646,7 @@ async fn prompt_wait_follows_a_prompt_queued_behind_the_running_turn() {
             .conversation_signals
             .set(agent::sessions::TurnSignals::default());
         if further_completion {
-            harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+            harness.report(ended()).await;
         }
         // Without a further report, the conversation shows the end the hook's report arrived
         // before.
@@ -1643,7 +1666,7 @@ async fn prompt_settles_after_completion_and_follows_turns_started_in_the_window
     harness.runtime.fail_transcript.set(true);
     let mut waiting = harness.prompt("steer or queue");
     harness.await_delivery(&mut waiting).await;
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     for _ in 0..2 {
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut waiting)
@@ -1651,21 +1674,21 @@ async fn prompt_settles_after_completion_and_follows_turns_started_in_the_window
                 .is_err(),
             "a completion must settle before returning"
         );
-        harness.report(agent::sessions::ActivityEvent::TurnStarted).await;
+        harness.report(working()).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(300), &mut waiting)
                 .await
                 .is_err(),
             "a turn started during settling must complete"
         );
-        harness.report(agent::sessions::ActivityEvent::WaitingForInput).await;
+        harness.report(agent::sessions::Evidence::Waiting).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(300), &mut waiting)
                 .await
                 .is_err(),
             "a permission wait does not complete the new turn"
         );
-        harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+        harness.report(ended()).await;
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut waiting)
@@ -1710,18 +1733,20 @@ async fn the_first_prompt_can_start_an_unreported_conversation() {
             assert!(!answer.is_finished(), "delivery alone is not turn completion");
             harness
                 .database
-                .record_session_start_for_launch(
+                .apply_reported_evidence(
                     harness.session.id,
                     &harness.token,
                     uuid::Uuid::new_v4(),
-                    "new-conversation",
-                    Some("/new.jsonl"),
+                    agent::sessions::Evidence::Started {
+                        conversation: "new-conversation".into(),
+                        transcript: Some("/new.jsonl".into()),
+                    },
                     time::OffsetDateTime::now_utc(),
                 )
                 .await
                 .expect("start report");
             harness.append_to_last_turn(assistant_text("first answer"));
-            harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+            harness.report(ended()).await;
         }
         (&mut answer).await.expect("task").expect("prompt");
         harness.finish();
@@ -1772,18 +1797,32 @@ async fn a_prompt_without_wait_still_waits_for_the_harness_to_report_in() {
     );
     let token: agent::sessions::LaunchToken = "33333333-3333-4333-8333-333333333333".parse().expect("token");
     database
-        .record_session_start_for_launch(
+        .apply_reported_evidence(
             session.id,
             &token,
             uuid::Uuid::new_v4(),
-            "native-1",
-            None,
+            agent::sessions::Evidence::Started {
+                conversation: "native-1".into(),
+                transcript: None,
+            },
             time::OffsetDateTime::now_utc() - time::Duration::seconds(5),
         )
         .await
         .expect("start report");
     fire_and_forget.await.expect("task").expect("delivered");
     assert_eq!(runtime.sent.borrow().as_slice(), ["go"]);
+    assert_eq!(
+        database
+            .get_session(session.id)
+            .await
+            .expect("session")
+            .status
+            .reported
+            .activity
+            .phase,
+        agent::sessions::Phase::Ready,
+        "the readiness the prompt waited for was recorded"
+    );
     agent_task.abort();
     session_task.abort();
 }
@@ -1914,12 +1953,14 @@ async fn a_fresh_launch_carries_the_first_prompt_and_a_resume_does_not() {
         .await
         .expect("launch bookkeeping");
     database
-        .record_session_start_for_launch(
+        .apply_reported_evidence(
             prompted.id,
             &token,
             uuid::Uuid::new_v4(),
-            "native-1",
-            Some("/home/agent/t.jsonl"),
+            agent::sessions::Evidence::Started {
+                conversation: "native-1".into(),
+                transcript: Some("/home/agent/t.jsonl".into()),
+            },
             time::OffsetDateTime::now_utc(),
         )
         .await
@@ -1957,12 +1998,14 @@ async fn a_resumed_start_report_settles_at_waiting_for_input() {
     runtime.launch_started.notified().await;
     let token = runtime.launch_tokens.borrow().last().expect("launch token").clone();
     database
-        .record_session_start_for_launch(
+        .apply_reported_evidence(
             session.id,
             &token,
             uuid::Uuid::new_v4(),
-            "native-0",
-            Some("/home/agent/conversation.jsonl"),
+            agent::sessions::Evidence::Started {
+                conversation: "native-0".into(),
+                transcript: Some("/home/agent/conversation.jsonl".into()),
+            },
             time::OffsetDateTime::now_utc() - time::Duration::seconds(5),
         )
         .await
@@ -2946,7 +2989,7 @@ async fn prompt_wait_does_not_follow_a_replacement_session_with_the_same_name() 
     let mut waiting = harness.prompt("continue");
     harness.await_delivery(&mut waiting).await;
     // Ensure the waiter will reread on its next activity poll.
-    harness.report(agent::sessions::ActivityEvent::TurnCompleted).await;
+    harness.report(ended()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     harness.database.mark_deleting("worker").await.expect("delete");
     harness
@@ -3261,16 +3304,186 @@ async fn a_delete_that_cannot_stop_the_harness_yet_reports_that_it_is_pending() 
 }
 
 async fn turn_completed(database: &persistence::Database, session: &agent::sessions::Session, token: &str) {
-    database
-        .apply_session_activity_for_launch(
+    report(database, session, token, ended()).await;
+}
+
+/// Applies `evidence` as the launch `token` names reported it.
+async fn report(
+    database: &persistence::Database,
+    session: &agent::sessions::Session,
+    token: &str,
+    evidence: agent::sessions::Evidence,
+) {
+    let applied = database
+        .apply_reported_evidence(
             session.id,
             &token.parse().expect("launch token"),
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::WaitingForInput,
+            evidence,
             time::OffsetDateTime::now_utc(),
         )
         .await
-        .expect("turn completed");
+        .expect("report");
+    assert!(applied.into_activity().is_some(), "the current launch reported");
+}
+
+/// A session nobody has prompted waits for input once its harness takes it, whether the harness
+/// reported its start or reports nothing before its first prompt, and is looked at again soon
+/// until then (#673).
+#[tokio::test(flavor = "local")]
+async fn an_unprompted_session_waits_for_input_once_its_harness_takes_it() {
+    const TOKEN: &str = "abababab-abab-4bab-8bab-abababababab";
+    for started in [false, true] {
+        let directory = TempDir::new().expect("temporary directory");
+        let (database, sandboxes, session) = running_session(&directory, TOKEN, started).await;
+        let runtime = Rc::new(FakeRuntime::default());
+        let reconciler = agent::sessions::Reconciler::new(
+            Rc::new(database.clone()),
+            Rc::new(agent::sessions::AgentSandboxes::new(
+                Rc::new(database.clone()),
+                sandboxes,
+            )),
+            runtime.clone(),
+            "http://platform-api".into(),
+        );
+        let status = || async { database.get_session(session.id).await.expect("Session").status };
+        if !started {
+            let recheck = reconciler.reconcile(session.id).await.expect("pass");
+            assert_eq!(status().await.state, agent::sessions::State::Starting);
+            assert!(
+                matches!(recheck, agent::Recheck::After(delay) if delay <= Duration::from_secs(15)),
+                "a launch that cannot take input yet is looked at again soon, not at the next scan"
+            );
+            runtime.ready_without_report.set(true);
+        }
+        let recheck = reconciler.reconcile(session.id).await.expect("pass");
+        let status = status().await;
+        assert_eq!(
+            status.state,
+            agent::sessions::State::WaitingForInput,
+            "started: {started}"
+        );
+        assert_eq!(status.reported.activity.phase, agent::sessions::Phase::Ready);
+        assert!(matches!(recheck, agent::Recheck::Periodically));
+    }
+}
+
+/// Marks the session's launch as one that handed over a prompt, `ago` before now, and returns a
+/// reconciler for it.
+async fn prompted_launch(
+    database: &persistence::Database,
+    sandboxes: Rc<agent::sandbox::Service>,
+    session: &agent::sessions::Session,
+    ago: time::Duration,
+) -> agent::sessions::Reconciler {
+    // The store records a launch as prompted when the session has a prompt to hand over, as the
+    // database tests show. Here the launch is marked so directly.
+    let version = database
+        .get_session(session.id)
+        .await
+        .expect("Session")
+        .status
+        .reported
+        .activity
+        .version;
+    database
+        .apply_evidence_at_version(
+            session.id,
+            version,
+            agent::sessions::Evidence::Launched { prompted: true },
+            time::OffsetDateTime::now_utc() - ago,
+        )
+        .await
+        .expect("prompted launch");
+    let runtime = Rc::new(FakeRuntime::default());
+    runtime.ready_without_report.set(true);
+    agent::sessions::Reconciler::new(
+        Rc::new(database.clone()),
+        Rc::new(agent::sessions::AgentSandboxes::new(
+            Rc::new(database.clone()),
+            sandboxes,
+        )),
+        runtime,
+        "http://platform-api".into(),
+    )
+}
+
+/// A session created with a prompt is not ready for input when its harness first takes it: the
+/// prompt it was launched with is input that has arrived.
+#[tokio::test(flavor = "local")]
+async fn a_session_launched_with_a_prompt_is_not_ready_before_its_turn() {
+    const TOKEN: &str = "adadadad-adad-4dad-8dad-adadadadadad";
+    let directory = TempDir::new().expect("temporary directory");
+    let (database, sandboxes, session) = running_session(&directory, TOKEN, false).await;
+    let reconciler = prompted_launch(&database, sandboxes, &session, time::Duration::ZERO).await;
+    let state = || async { database.get_session(session.id).await.expect("Session").status.state };
+    reconciler.reconcile(session.id).await.expect("pass");
+    assert_eq!(state().await, agent::sessions::State::Starting);
+    report(&database, &session, TOKEN, working()).await;
+    assert_eq!(state().await, agent::sessions::State::Working);
+    turn_completed(&database, &session, TOKEN).await;
+    assert_eq!(state().await, agent::sessions::State::WaitingForInput);
+}
+
+/// A launch whose prompt has started no turn is looked at again when the prompt's time is up, not
+/// after it, so the session reads Starting no longer than that.
+#[tokio::test(flavor = "local")]
+async fn a_pending_launch_prompt_is_looked_at_again_when_its_time_is_up() {
+    const TOKEN: &str = "a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1";
+    let directory = TempDir::new().expect("temporary directory");
+    let (database, sandboxes, session) = running_session(&directory, TOKEN, false).await;
+    // Half this launch's age is 12 seconds, and its prompt has 5 left.
+    let reconciler = prompted_launch(&database, sandboxes, &session, time::Duration::seconds(25)).await;
+    let recheck = reconciler.reconcile(session.id).await.expect("pass");
+    assert!(
+        matches!(recheck, agent::Recheck::After(delay) if delay <= Duration::from_secs(5)),
+        "{recheck:?}"
+    );
+}
+
+/// A harness that dropped the prompt it was launched with, such as for a sign-in screen, waits
+/// for input once the prompt's turn had time to start.
+#[tokio::test(flavor = "local")]
+async fn a_launch_prompt_that_starts_no_turn_does_not_hold_the_session() {
+    const TOKEN: &str = "afafafaf-afaf-4faf-8faf-afafafafafaf";
+    let directory = TempDir::new().expect("temporary directory");
+    let (database, sandboxes, session) = running_session(&directory, TOKEN, false).await;
+    let reconciler = prompted_launch(&database, sandboxes, &session, time::Duration::seconds(40)).await;
+    reconciler.reconcile(session.id).await.expect("pass");
+    assert_eq!(
+        database.get_session(session.id).await.expect("Session").status.state,
+        agent::sessions::State::WaitingForInput
+    );
+}
+
+/// A turn blocked on the operator does not hold an archive back: nobody is there to answer it.
+#[tokio::test(flavor = "local")]
+async fn archiving_does_not_wait_for_a_turn_blocked_on_the_operator() {
+    const TOKEN: &str = "aeaeaeae-aeae-4eae-8eae-aeaeaeaeaeae";
+    let directory = TempDir::new().expect("temporary directory");
+    let (database, sandboxes, session) = running_session(&directory, TOKEN, true).await;
+    let runtime = Rc::new(FakeRuntime::default());
+    let reconciler = agent::sessions::Reconciler::new(
+        Rc::new(database.clone()),
+        Rc::new(agent::sessions::AgentSandboxes::new(
+            Rc::new(database.clone()),
+            sandboxes,
+        )),
+        runtime.clone(),
+        "http://platform-api".into(),
+    );
+    report(&database, &session, TOKEN, working()).await;
+    report(&database, &session, TOKEN, blocked()).await;
+    database
+        .set_session_archived("worker", &session.name, true)
+        .await
+        .expect("archive");
+    reconciler.reconcile(session.id).await.expect("archive pass");
+    assert!(!runtime.present.get(), "the blocked turn did not hold the archive");
+    assert_eq!(
+        database.get_session(session.id).await.expect("Session").status.state,
+        agent::sessions::State::Archived
+    );
 }
 
 /// Archiving waits for the turn in progress, then stops the harness and keeps
@@ -3293,6 +3506,7 @@ async fn archiving_waits_for_the_turn_and_keeps_the_harness_stopped_until_attach
     let name = SessionName::new("s1").expect("name");
     let state = || async { database.get_session(session.id).await.expect("Session").status.state };
 
+    report(&database, &session, TOKEN, working()).await;
     assert_eq!(state().await, agent::sessions::State::Working);
     database
         .set_session_archived("worker", &name, true)
@@ -3436,11 +3650,11 @@ async fn archiving_does_not_wait_for_a_turn_that_is_not_happening() {
     let state = || async { database.get_session(session.id).await.expect("Session").status.state };
     // Working, as a never-prompted Claude Code session reads after its start report.
     database
-        .apply_session_activity_for_launch(
+        .apply_reported_evidence(
             session.id,
             &TOKEN.parse().expect("launch token"),
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::TurnStarted,
+            agent::sessions::Evidence::Working { turn: None },
             time::OffsetDateTime::now_utc() - time::Duration::hours(1),
         )
         .await
@@ -3594,11 +3808,14 @@ async fn a_prompt_wait_outlasts_an_archive_that_has_not_stopped_the_harness() {
 
     harness
         .database
-        .apply_session_activity_for_launch(
+        .apply_reported_evidence(
             harness.session.id,
             &harness.token,
             uuid::Uuid::new_v4(),
-            agent::sessions::ActivityEvent::TurnCompleted,
+            agent::sessions::Evidence::TurnEnded {
+                turn: None,
+                outcome: agent::sessions::Outcome::Completed,
+            },
             time::OffsetDateTime::now_utc(),
         )
         .await
@@ -4010,5 +4227,46 @@ async fn an_attach_in_a_stopped_agent_is_refused() {
 
     assert!(matches!(&error, Error::Stopped(name) if name == "worker"), "{error:?}");
     assert_eq!(harness.runtime.terminals.borrow().len(), 0);
+    harness.finish();
+}
+
+/// A turn starting without an ID, as a harness that gives none reports it.
+const fn working() -> agent::sessions::Evidence {
+    agent::sessions::Evidence::Working { turn: None }
+}
+
+/// A turn blocked on a permission prompt.
+const fn blocked() -> agent::sessions::Evidence {
+    agent::sessions::Evidence::Blocked {
+        kind: agent::sessions::BlockerKind::Permission,
+        request: None,
+    }
+}
+
+/// A turn completing without an ID.
+const fn ended() -> agent::sessions::Evidence {
+    agent::sessions::Evidence::TurnEnded {
+        turn: None,
+        outcome: agent::sessions::Outcome::Completed,
+    }
+}
+
+/// The prompt's turn ends and a turn that follows it at once blocks on the operator: the wait
+/// ends, since the session waits for input.
+#[tokio::test(flavor = "local")]
+async fn the_wait_ends_on_a_turn_end_with_a_blocked_follow_up_turn() {
+    let directory = TempDir::new().expect("directory");
+    let harness = ServiceHarness::start(&directory, "9a9a9a9a-9a9a-4a9a-8a9a-9a9a9a9a9a9a").await;
+    harness.runtime.fail_transcript.set(true);
+    let mut waiting = harness.prompt("go");
+    harness.await_delivery(&mut waiting).await;
+    for event in [working(), ended(), working(), blocked()] {
+        harness.report(event).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the prompt's turn ended")
+        .expect("task")
+        .expect("prompt");
     harness.finish();
 }

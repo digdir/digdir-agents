@@ -16,9 +16,12 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 ### Changed
 
 - New `agentctl` base images include Claude Code 2.1.353, Codex CLI 0.179.0 and Pi 1.10.0. Existing agents keep their current image. ([#672](https://github.com/digdir/digdir-agents/pull/672))
+- In `agentctl get sessions -o json`, `status.reported.activity.phase` reads `ready` where it read `waitingForInput`, and `launching` while a harness starts. New fields say what a session is blocked on and how its last turn ended, when the harness reports it. ([#675](https://github.com/digdir/digdir-agents/issues/675))
+- A session created with a prompt reads `Starting` until that prompt's turn begins, for up to 30 seconds. ([#675](https://github.com/digdir/digdir-agents/issues/675))
 
 ### Fixed
 
+- A session that has not been prompted yet reads `WaitingForInput`, or "Needs you" in `agentctl tui`, once its harness takes input, instead of `Working` for Claude Code or `Starting` for Codex. ([#673](https://github.com/digdir/digdir-agents/issues/673))
 - `agentctl prompt --wait` on a Claude Code session ends when the turn is interrupted with Esc or a permission prompt is answered No, instead of waiting until it times out. ([#147](https://github.com/digdir/digdir-agents/issues/147))
 - `agentctl prompt --wait` on a Codex session ends when the turn ends on an error, such as a model the account can't use, instead of waiting until it times out. ([#150](https://github.com/digdir/digdir-agents/issues/150))
 - `agentctl prompt --wait` ends when the turn ends while the session reads `Starting` for a moment, such as while its agent's version check is slow on a busy host, instead of waiting until it times out. ([#676](https://github.com/digdir/digdir-agents/pull/676))

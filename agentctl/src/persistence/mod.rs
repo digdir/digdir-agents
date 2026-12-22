@@ -220,43 +220,37 @@ impl Database {
 }
 
 impl crate::sessions::SessionReports for Database {
-    fn record_session_start_for_launch<'a>(
+    fn launch_harness<'a>(
         &'a self,
         id: crate::sessions::SessionId,
         token: &'a crate::sessions::LaunchToken,
-        event_id: uuid::Uuid,
-        native: &'a str,
-        transcript_path: Option<&'a str>,
-        at: time::OffsetDateTime,
-    ) -> sandbox::LocalFuture<'a, Result<Option<crate::sessions::Activity>, Error>> {
+    ) -> sandbox::LocalFuture<'a, Result<crate::Harness, Error>> {
         Box::pin(async move {
-            self.request(|response| Command::RecordSessionStartForLaunch {
+            self.request(|response| Command::GetLaunchHarness {
                 id,
                 token: token.clone(),
-                event_id,
-                at,
-                native: native.into(),
-                transcript_path: transcript_path.map(str::to_owned),
                 response,
             })
             .await
         })
     }
 
-    fn apply_session_activity_for_launch<'a>(
+    fn apply_reported_evidence<'a>(
         &'a self,
         id: crate::sessions::SessionId,
         token: &'a crate::sessions::LaunchToken,
         event_id: uuid::Uuid,
-        event: crate::sessions::ActivityEvent,
+        evidence: crate::sessions::Evidence,
         at: time::OffsetDateTime,
-    ) -> sandbox::LocalFuture<'a, Result<Option<crate::sessions::Activity>, Error>> {
+    ) -> sandbox::LocalFuture<'a, Result<crate::sessions::Applied, Error>> {
         Box::pin(async move {
-            self.request(|response| Command::ApplySessionActivityForLaunch {
+            self.request(|response| Command::ApplySessionEvidence {
                 id,
-                token: token.clone(),
-                event_id,
-                event,
+                guard: crate::sessions::Guard::Launch {
+                    token: token.clone(),
+                    event_id,
+                },
+                evidence,
                 at,
                 response,
             })
@@ -424,6 +418,24 @@ impl crate::sessions::SessionStore for Database {
         Box::pin(async move {
             self.request(|response| Command::ResetSessionLaunchAttempts { id, response })
                 .await
+        })
+    }
+    fn apply_evidence_at_version(
+        &self,
+        id: crate::sessions::SessionId,
+        version: u64,
+        evidence: crate::sessions::Evidence,
+        at: time::OffsetDateTime,
+    ) -> sandbox::LocalFuture<'_, Result<crate::sessions::Applied, Error>> {
+        Box::pin(async move {
+            self.request(|response| Command::ApplySessionEvidence {
+                id,
+                guard: crate::sessions::Guard::Version(version),
+                evidence,
+                at,
+                response,
+            })
+            .await
         })
     }
 }
@@ -813,22 +825,17 @@ enum Command {
         id: crate::sessions::SessionId,
         response: oneshot::Sender<Result<(), Error>>,
     },
-    RecordSessionStartForLaunch {
+    GetLaunchHarness {
         id: crate::sessions::SessionId,
         token: crate::sessions::LaunchToken,
-        event_id: uuid::Uuid,
-        at: time::OffsetDateTime,
-        native: String,
-        transcript_path: Option<String>,
-        response: oneshot::Sender<Result<Option<crate::sessions::Activity>, Error>>,
+        response: oneshot::Sender<Result<crate::Harness, Error>>,
     },
-    ApplySessionActivityForLaunch {
+    ApplySessionEvidence {
         id: crate::sessions::SessionId,
-        token: crate::sessions::LaunchToken,
-        event_id: uuid::Uuid,
-        event: crate::sessions::ActivityEvent,
+        guard: crate::sessions::Guard,
+        evidence: crate::sessions::Evidence,
         at: time::OffsetDateTime,
-        response: oneshot::Sender<Result<Option<crate::sessions::Activity>, Error>>,
+        response: oneshot::Sender<Result<crate::sessions::Applied, Error>>,
     },
     RecordSessionLaunch {
         id: crate::sessions::SessionId,
@@ -866,8 +873,7 @@ impl Command {
             | Self::FinalizeSessionDeletion { .. }
             | Self::SetSessionArchived { .. }
             | Self::ClearSessionReport { .. }
-            | Self::RecordSessionStartForLaunch { .. }
-            | Self::ApplySessionActivityForLaunch { .. }
+            | Self::ApplySessionEvidence { .. }
             | Self::RecordSessionLaunch { .. } => true,
             Self::Get { .. }
             | Self::GetVolume { .. }
@@ -894,6 +900,7 @@ impl Command {
             | Self::ListAllSessions { .. }
             | Self::ListSessions { .. }
             | Self::GetSessionLaunchState { .. }
+            | Self::GetLaunchHarness { .. }
             | Self::ResetSessionLaunchAttempts { .. } => false,
         }
     }
@@ -1191,9 +1198,9 @@ fn execute_session(connection: &mut Connection, command: Command) {
         } => {
             let _ = response.send(sessions::set_archived(connection, &agent, &name, archived));
         }
-        command @ (Command::ClearSessionReport { .. }
-        | Command::RecordSessionStartForLaunch { .. }
-        | Command::ApplySessionActivityForLaunch { .. }) => execute_session_report(connection, command),
+        command @ (Command::ClearSessionReport { .. } | Command::ApplySessionEvidence { .. }) => {
+            execute_session_report(connection, command);
+        }
         Command::RecordSessionLaunch {
             id,
             token,
@@ -1214,6 +1221,9 @@ fn execute_session(connection: &mut Connection, command: Command) {
         Command::GetSessionLaunchState { id, response } => {
             let _ = response.send(sessions::launch_state(connection, id));
         }
+        Command::GetLaunchHarness { id, token, response } => {
+            let _ = response.send(sessions::launch_harness(connection, id, &token));
+        }
         Command::ResetSessionLaunchAttempts { id, response } => {
             let _ = response.send(sessions::reset_launch_attempts(connection, id));
         }
@@ -1228,36 +1238,14 @@ fn execute_session_report(connection: &mut Connection, command: Command) {
         Command::ClearSessionReport { id, response } => {
             let _ = response.send(sessions::clear_report(connection, id));
         }
-        Command::RecordSessionStartForLaunch {
+        Command::ApplySessionEvidence {
             id,
-            token,
-            event_id,
-            at,
-            native,
-            transcript_path,
-            response,
-        } => {
-            let _ = response.send(sessions::record_start_for_launch(
-                connection,
-                id,
-                &token,
-                event_id,
-                &native,
-                transcript_path.as_deref(),
-                at,
-            ));
-        }
-        Command::ApplySessionActivityForLaunch {
-            id,
-            token,
-            event_id,
-            event,
+            guard,
+            evidence,
             at,
             response,
         } => {
-            let _ = response.send(sessions::apply_activity_for_launch(
-                connection, id, &token, event_id, event, at,
-            ));
+            let _ = response.send(sessions::apply_evidence(connection, id, &guard, &evidence, at));
         }
         // Only report commands are routed here by `execute_session`.
         _ => unreachable!("non-report command routed to the session report executor"),

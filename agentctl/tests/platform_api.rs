@@ -170,7 +170,11 @@ async fn session_reports_require_the_current_launch_token() {
         stored.status.reported.harness_transcript_path.as_deref(),
         Some(transcript)
     );
-    assert_eq!(stored.status.reported.activity.phase, agent::sessions::Phase::Working);
+    assert_eq!(
+        stored.status.reported.activity.phase,
+        agent::sessions::Phase::Launching,
+        "a start says the harness is up, not that it works on a turn or can take input"
+    );
 
     // A replay of an older start must not overwrite the newer conversation.
     assert_eq!(request(port, TOKEN_1, &opaque).await, 204);
@@ -228,6 +232,12 @@ async fn session_reports_require_the_current_launch_token() {
             session.id
         )
     };
+    // An earlier script's idle signal says the harness takes input.
+    assert_eq!(request(port, TOKEN_1, &event("waitingForInput")).await, 204);
+    assert_eq!(
+        database.get_session(session.id).await.expect("session").status.state,
+        agent::sessions::State::WaitingForInput
+    );
     assert_eq!(request(port, TOKEN_1, &event("turnStarted")).await, 204);
     assert_eq!(request(port, TOKEN_1, &event("waitingForInput")).await, 204);
     assert_eq!(request(port, TOKEN_1, &event("turnCompleted")).await, 204);
@@ -235,10 +245,7 @@ async fn session_reports_require_the_current_launch_token() {
     assert_eq!(request(port, TOKEN_1, &event("turnCompleted")).await, 204);
     let stored = database.get_session(session.id).await.expect("session");
     assert_eq!(stored.status.reported.activity.turns, 1);
-    assert_eq!(
-        stored.status.reported.activity.phase,
-        agent::sessions::Phase::WaitingForInput
-    );
+    assert_eq!(stored.status.reported.activity.phase, agent::sessions::Phase::Ready);
     assert!(stored.status.reported.activity.last_event_at.is_some());
     // An unknown event is a malformed report.
     assert_eq!(request(port, TOKEN_1, &event("danced")).await, 400);
@@ -277,6 +284,159 @@ async fn session_reports_require_the_current_launch_token() {
         0
     );
     assert_eq!(request(port, TOKEN_2, &report).await, 204);
+
+    // Pi's earlier extension says in the source that the operator interrupted the run.
+    let aborted = format!(
+        r#"{{"eventId":"00000000-0000-4000-8000-0000000000ab","sessionId":"{}","event":"turnCompleted","source":"aborted"}}"#,
+        session.id
+    );
+    assert_eq!(request(port, TOKEN_2, &aborted).await, 204);
+    let activity = database
+        .get_session(session.id)
+        .await
+        .expect("session")
+        .status
+        .reported
+        .activity;
+    assert_eq!(
+        activity.last_turn.map(|turn| turn.outcome),
+        Some(agent::sessions::Outcome::Interrupted)
+    );
+
+    server_task.abort();
+}
+
+/// A hook report carries the hook's own facts, and agentd maps them to evidence for the session's
+/// harness: a start says the harness is up, a turn keeps its ID, and a failure keeps its message.
+#[tokio::test(flavor = "local")]
+#[allow(clippy::too_many_lines)]
+async fn hook_reports_are_mapped_for_the_sessions_harness() {
+    const TOKEN_1: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const TOKEN_2: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    let directory = TempDir::new().expect("temporary directory");
+    let database = persistence::Database::open(&directory.path().join("agent.db")).expect("database");
+    let agent_id = "38f41de4-6ff7-4679-ae46-678bc61e4dcb".parse().expect("Agent ID");
+    database.put(ready_record("worker", agent_id), 0).await.expect("Agent");
+    let session = database
+        .ensure_session(
+            "worker",
+            &SessionName::new("s1").expect("name"),
+            agent::sessions::NewSession::for_harness(agent::Harness::ClaudeCode),
+        )
+        .await
+        .expect("session");
+    let launch = |token: &'static str, launched_at| {
+        database.record_session_launch(
+            session.id,
+            LaunchRecord {
+                token: token.parse().expect("launch token"),
+                sandbox: "sandbox-1".into(),
+                launched_at,
+                attempts: 1,
+            },
+        )
+    };
+    launch(TOKEN_1, 0).await.expect("record launch");
+    let listener = agent::platform_api::bind().await.expect("bind Platform API listener");
+    let port = listener.local_addr().expect("local address").port();
+    let server = Rc::new(agent::platform_api::Server::new(
+        Rc::new(database.clone()),
+        Rc::new(|error| panic!("unexpected Platform API error: {error}")),
+    ));
+    let server_task = tokio::task::spawn_local(server.serve(listener));
+    let counter = std::cell::Cell::new(0_u32);
+    let body = |rest: &str| {
+        counter.set(counter.get() + 1);
+        format!(
+            r#"{{"eventId":"00000000-0000-4000-8000-{:012}","sessionId":"{}",{rest}}}"#,
+            counter.get(),
+            session.id
+        )
+    };
+    let activity = || async {
+        database
+            .get_session(session.id)
+            .await
+            .expect("session")
+            .status
+            .reported
+            .activity
+    };
+
+    let start = body(
+        r#""hook":{"name":"SessionStart","source":"startup"},"nativeSessionId":"native-1","transcriptPath":"/home/agent/t.jsonl""#,
+    );
+    assert_eq!(request(port, TOKEN_1, &start).await, 204);
+    let stored = database.get_session(session.id).await.expect("session");
+    assert_eq!(stored.status.reported.harness_session_id.as_deref(), Some("native-1"));
+    assert_eq!(
+        stored.status.reported.harness_transcript_path.as_deref(),
+        Some("/home/agent/t.jsonl")
+    );
+    assert_eq!(stored.status.reported.activity.phase, agent::sessions::Phase::Launching);
+    // A start that names no conversation is malformed.
+    let unnamed = body(r#""hook":{"name":"SessionStart","source":"startup"}"#);
+    assert_eq!(request(port, TOKEN_1, &unnamed).await, 400);
+
+    let prompt = body(r#""hook":{"name":"UserPromptSubmit","promptId":"prompt-1"}"#);
+    assert_eq!(request(port, TOKEN_1, &prompt).await, 204);
+    let working = activity().await;
+    assert_eq!(working.phase, agent::sessions::Phase::Working);
+    assert_eq!(working.open_turn.as_deref(), Some("prompt-1"));
+    // The same report again is applied once.
+    assert_eq!(request(port, TOKEN_1, &prompt).await, 204);
+    assert_eq!(activity().await.version, working.version);
+
+    let question = body(r#""hook":{"name":"PermissionRequest","toolName":"AskUserQuestion","toolUseId":"toolu_1"}"#);
+    assert_eq!(request(port, TOKEN_1, &question).await, 204);
+    let blocked = activity().await.blocked.expect("blocked");
+    assert_eq!(blocked.kind, agent::sessions::BlockerKind::Question);
+    assert_eq!(blocked.request.as_deref(), Some("toolu_1"));
+    // A hook the mapping does not use changes nothing.
+    let version = activity().await.version;
+    let unused = body(r#""hook":{"name":"PreCompact"}"#);
+    assert_eq!(request(port, TOKEN_1, &unused).await, 204);
+    assert_eq!(activity().await.version, version);
+
+    let failed = body(r#""hook":{"name":"StopFailure","promptId":"prompt-1","error":"rate_limit"}"#);
+    assert_eq!(request(port, TOKEN_1, &failed).await, 204);
+    let ended = activity().await;
+    assert_eq!(ended.phase, agent::sessions::Phase::Ready);
+    assert_eq!(ended.blocked, None);
+    assert_eq!(ended.turns, 1);
+    let last = ended.last_turn.expect("last turn");
+    assert_eq!(last.turn.as_deref(), Some("prompt-1"));
+    assert_eq!(
+        last.outcome,
+        agent::sessions::Outcome::Failed {
+            message: Some("rate_limit".into())
+        }
+    );
+
+    // A report is one shape or the other, within the field limits, and names only known facts.
+    let both = body(r#""hook":{"name":"Stop"},"event":"turnCompleted""#);
+    assert_eq!(request(port, TOKEN_1, &both).await, 400);
+    let neither = body(r#""nativeSessionId":"native-1""#);
+    assert_eq!(request(port, TOKEN_1, &neither).await, 400);
+    let long_name = body(&format!(r#""hook":{{"name":"{}"}}"#, "N".repeat(65)));
+    assert_eq!(request(port, TOKEN_1, &long_name).await, 400);
+    let long_error = body(&format!(
+        r#""hook":{{"name":"StopFailure","error":"{}"}}"#,
+        "e".repeat(513)
+    ));
+    assert_eq!(request(port, TOKEN_1, &long_error).await, 400);
+    let unknown = body(r#""hook":{"name":"Stop","mood":"calm"}"#);
+    assert_eq!(request(port, TOKEN_1, &unknown).await, 400);
+    assert_eq!(activity().await.turns, 1);
+
+    // After a relaunch the old token's start is refused, so its conversation is never taken for
+    // the new launch's. Its other reports are dropped without an error.
+    launch(TOKEN_2, 1).await.expect("record relaunch");
+    let stale_start = body(r#""hook":{"name":"SessionStart","source":"resume"},"nativeSessionId":"native-1""#);
+    assert_eq!(request(port, TOKEN_1, &stale_start).await, 401);
+    let stale_stop = body(r#""hook":{"name":"Stop"}"#);
+    assert_eq!(request(port, TOKEN_1, &stale_stop).await, 204);
+    assert_eq!(activity().await.phase, agent::sessions::Phase::Launching);
 
     server_task.abort();
 }
