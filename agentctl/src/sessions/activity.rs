@@ -172,15 +172,21 @@ pub enum Evidence {
 }
 
 impl Activity {
+    /// How long after `at` a prompt handed over at launch still has to start its turn. `None`
+    /// when no such prompt is pending.
+    pub(super) fn launch_prompt_window(&self, at: OffsetDateTime) -> Option<Duration> {
+        let age = self.phase_since.map_or(Duration::ZERO, |since| at - since);
+        (self.launch_prompt && age < LAUNCH_PROMPT_WINDOW).then(|| LAUNCH_PROMPT_WINDOW - age)
+    }
+
     /// The activity after `evidence`, observed at `at`. Readiness that changes nothing is not
     /// applied at all, so it moves no version another writer concluded from.
     #[must_use]
     pub fn applied(mut self, evidence: &Evidence, at: OffsetDateTime) -> Self {
         // Readiness found after the first input arrived must not undo its turn, and a prompt the
         // launch handed over is input that has arrived, while its turn can still start.
-        let prompt_pending =
-            self.launch_prompt && self.phase_since.is_none_or(|since| at - since < LAUNCH_PROMPT_WINDOW);
-        let awaits_input = matches!(self.phase, Phase::Unknown | Phase::Launching) && !prompt_pending;
+        let awaits_input =
+            matches!(self.phase, Phase::Unknown | Phase::Launching) && self.launch_prompt_window(at).is_none();
         if matches!(evidence, Evidence::InputReady) && !awaits_input {
             return self;
         }

@@ -156,7 +156,7 @@ impl Server {
                     None => return 204,
                 }
             }
-            (None, Some(event)) => event.evidence(conversation.id, conversation.transcript),
+            (None, Some(event)) => event.evidence(&report.source, conversation.id, conversation.transcript),
             _ => return 400,
         };
         if let sessions::Evidence::Started {
@@ -215,9 +215,8 @@ struct SessionReport {
     native_session_id: String,
     #[serde(default)]
     transcript_path: Option<String>,
-    /// Sent beside `event` only.
+    /// What `event` came from. Sent beside `event` only.
     #[serde(default)]
-    #[allow(dead_code, reason = "accepted from scripts that send `event`; not used")]
     source: String,
 }
 
@@ -340,7 +339,7 @@ enum ActivityEvent {
 impl ActivityEvent {
     /// The evidence the signal carried, read as the activity model before evidence read it.
     #[must_use]
-    fn evidence(self, conversation: &str, transcript: Option<&str>) -> sessions::Evidence {
+    fn evidence(self, source: &str, conversation: &str, transcript: Option<&str>) -> sessions::Evidence {
         match self {
             Self::SessionStart => sessions::Evidence::Started {
                 conversation: conversation.to_owned(),
@@ -349,7 +348,12 @@ impl ActivityEvent {
             Self::TurnStarted => sessions::Evidence::Working { turn: None },
             Self::TurnCompleted => sessions::Evidence::TurnEnded {
                 turn: None,
-                outcome: sessions::Outcome::Completed,
+                // Pi's extension named a run the operator interrupted this way.
+                outcome: if source == "aborted" {
+                    sessions::Outcome::Interrupted
+                } else {
+                    sessions::Outcome::Completed
+                },
             },
             Self::WaitingForInput => sessions::Evidence::Waiting,
         }

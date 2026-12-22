@@ -398,21 +398,25 @@ impl Reconciler {
     /// nothing wakes the reconciler when the harness's input loop comes up, and a harness that
     /// reports nothing before its first prompt would read Starting until the next
     /// periodic pass. The wait is half the launch's age, so a harness that is slow to start costs
-    /// a few passes, not one a second.
+    /// a few passes, not one a second. It ends no later than the time a launch prompt has to start
+    /// its turn, since readiness counts from then on.
     async fn recheck(&self, id: SessionId) -> Result<Recheck, Error> {
         let session = self.sessions.get_session(id).await?;
         let activity = &session.status.reported.activity;
         if session.status.lifecycle.state != LifecycleState::Running || activity.phase != Phase::Launching {
             return Ok(Recheck::Periodically);
         }
-        let age = activity
-            .phase_since
-            .map_or(time::Duration::ZERO, |since| time::OffsetDateTime::now_utc() - since);
+        let now = time::OffsetDateTime::now_utc();
+        let age = activity.phase_since.map_or(time::Duration::ZERO, |since| now - since);
         if age >= LAUNCH_READY_WINDOW {
             return Ok(Recheck::Periodically);
         }
         let half = Duration::try_from(age / 2).unwrap_or(Duration::ZERO);
-        Ok(Recheck::After(half.clamp(LAUNCH_READY_POLL, LAUNCH_READY_POLL_MAX)))
+        let delay = half.clamp(LAUNCH_READY_POLL, LAUNCH_READY_POLL_MAX);
+        let prompt_window = activity
+            .launch_prompt_window(now)
+            .and_then(|window| Duration::try_from(window).ok());
+        Ok(Recheck::After(prompt_window.map_or(delay, |window| delay.min(window))))
     }
 
     /// Converges one session and records its lifecycle.

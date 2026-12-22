@@ -3425,6 +3425,22 @@ async fn a_session_launched_with_a_prompt_is_not_ready_before_its_turn() {
     assert_eq!(state().await, agent::sessions::State::WaitingForInput);
 }
 
+/// A launch whose prompt has started no turn is looked at again when the prompt's time is up, not
+/// after it, so the session reads Starting no longer than that.
+#[tokio::test(flavor = "local")]
+async fn a_pending_launch_prompt_is_looked_at_again_when_its_time_is_up() {
+    const TOKEN: &str = "a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1";
+    let directory = TempDir::new().expect("temporary directory");
+    let (database, sandboxes, session) = running_session(&directory, TOKEN, false).await;
+    // Half this launch's age is 12 seconds, and its prompt has 5 left.
+    let reconciler = prompted_launch(&database, sandboxes, &session, time::Duration::seconds(25)).await;
+    let recheck = reconciler.reconcile(session.id).await.expect("pass");
+    assert!(
+        matches!(recheck, agent::Recheck::After(delay) if delay <= Duration::from_secs(5)),
+        "{recheck:?}"
+    );
+}
+
 /// A harness that dropped the prompt it was launched with, such as for a sign-in screen, waits
 /// for input once the prompt's turn had time to start.
 #[tokio::test(flavor = "local")]

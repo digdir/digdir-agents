@@ -285,6 +285,24 @@ async fn session_reports_require_the_current_launch_token() {
     );
     assert_eq!(request(port, TOKEN_2, &report).await, 204);
 
+    // Pi's earlier extension says in the source that the operator interrupted the run.
+    let aborted = format!(
+        r#"{{"eventId":"00000000-0000-4000-8000-0000000000ab","sessionId":"{}","event":"turnCompleted","source":"aborted"}}"#,
+        session.id
+    );
+    assert_eq!(request(port, TOKEN_2, &aborted).await, 204);
+    let activity = database
+        .get_session(session.id)
+        .await
+        .expect("session")
+        .status
+        .reported
+        .activity;
+    assert_eq!(
+        activity.last_turn.map(|turn| turn.outcome),
+        Some(agent::sessions::Outcome::Interrupted)
+    );
+
     server_task.abort();
 }
 
