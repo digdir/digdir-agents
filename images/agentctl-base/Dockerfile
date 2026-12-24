@@ -61,7 +61,7 @@ FROM fetch AS npm
 COPY --from=node /out/ /
 
 FROM npm AS claude-code
-ARG CLAUDE_CODE_VERSION=2.1.353
+ARG CLAUDE_CODE_VERSION=2.1.358
 # Agent sandboxes mount their CA bundle here; this step's Node downloads trust it, as do the other harnesses'.
 RUN if [ -r /run/agent/tls/ca-bundle.pem ]; then \
       export NODE_EXTRA_CA_CERTS=/run/agent/tls/ca-bundle.pem; \

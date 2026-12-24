@@ -15,7 +15,7 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 ### Changed
 
-- New `agentctl` base images include Claude Code 2.1.353, Codex CLI 0.179.0 and Pi 1.10.0. Existing agents keep their current image. ([#672](https://github.com/digdir/digdir-agents/pull/672))
+- New `agentctl` base images include Claude Code 2.1.358, which can run Opus 5.6, Codex CLI 0.179.0 and Pi 1.10.0. Existing agents keep their current image. ([#672](https://github.com/digdir/digdir-agents/pull/672))
 - In `agentctl get sessions -o json`, `status.reported.activity.phase` reads `ready` where it read `waitingForInput`, and `launching` while a harness starts. New fields say what a session is blocked on and how its last turn ended, when the harness reports it. ([#675](https://github.com/digdir/digdir-agents/issues/675))
 - A session created with a prompt reads `Starting` until that prompt's turn begins, for up to 30 seconds. ([#675](https://github.com/digdir/digdir-agents/issues/675))
 
