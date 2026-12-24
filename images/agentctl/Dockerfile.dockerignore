@@ -10,6 +10,10 @@
 !agentctl/bundled/
 !common/Cargo.toml
 !common/src/
+# Only for Cargo to find every workspace member. The image builds agentctl and agentd alone.
+!gui/Cargo.toml
+!gui/build.rs
+!gui/src/
 !sandbox/authorization/Cargo.toml
 !sandbox/authorization/src/
 !sandbox/core/Cargo.toml

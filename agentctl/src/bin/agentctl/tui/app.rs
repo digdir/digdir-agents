@@ -5,12 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agent::phase::Detail as PhaseDetail;
 use agent::{
-    Agent, AgentPhase, Condition, Effort, Harness, HarnessSpec, Model, ModelSelection, RunState,
+    Agent, AgentPhase, Effort, Harness, HarnessSpec, Model, ModelSelection, RunState,
     sessions::{Session, SessionName, State, Turn},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use sandbox::progress::{OperationStatus, Progress};
+use sandbox::progress::Progress;
 use time::OffsetDateTime;
 
 use super::open::{Environment, MenuEntry, OpenMenu, OpenTarget, SshSetup};
@@ -2987,77 +2988,33 @@ struct AgentState {
     since: Option<OffsetDateTime>,
 }
 
-/// Shows an agent's [`AgentPhase`] with its tone, the detail beside it and when it entered it.
-///
-/// Time in state is how long `Ready` has been in its current state, except while a pass provisions a change, when it
-/// is the pass's own. A detail that explains why the agent is not ready is a failure, whose cause is at its end.
+/// The library's reading of an agent's phase, in the TUI's colours.
 fn agent_state(agent: &Agent) -> AgentState {
-    let phase = agent.phase();
-    let state = |tone, detail, since| AgentState {
-        tone,
-        label: phase.as_str(),
-        detail,
-        failure: false,
-        since,
-    };
-    let failed = |tone, detail, since| AgentState {
-        failure: true,
-        ..state(tone, detail, since)
-    };
-    let ready = agent.status.ready_condition();
-    let entered = ready.and_then(|ready| ready.last_transition_time);
-    let message = || ready.map_or_else(String::new, |ready| ready.detail().trim_end().to_owned());
-    let progress = || provisioning(agent).map_or_else(String::new, progress_summary);
-    match phase {
-        AgentPhase::Terminating => state(Tone::Red, String::new(), agent.metadata.deletion_timestamp),
-        AgentPhase::Stopped => state(Tone::Gray, String::new(), entered),
-        // Starting a stopped sandbox shows the pass; a sandbox that is up but not ready yet says why.
-        AgentPhase::Starting if ready.is_some_and(|ready| !starting(ready)) => failed(Tone::Cyan, message(), entered),
-        AgentPhase::Starting | AgentPhase::Stopping | AgentPhase::Restarting => state(Tone::Cyan, progress(), entered),
-        AgentPhase::Unresponsive | AgentPhase::Failed => failed(Tone::Red, message(), entered),
-        AgentPhase::Retrying => provisioning(agent).map_or_else(
-            || failed(Tone::Yellow, message(), entered),
-            |progress| state(Tone::Yellow, progress_summary(progress), entered),
-        ),
-        // Nothing is provisioned until the volumes it mounts have a copy, so it says which and why.
-        AgentPhase::Waiting => state(Tone::Yellow, message(), entered),
-        AgentPhase::Provisioning => provisioning(agent).map_or_else(
-            || state(Tone::Cyan, String::new(), entered),
-            |progress| state(Tone::Cyan, progress_summary(progress), Some(pass_started(progress))),
-        ),
-        AgentPhase::Pending | AgentPhase::Unknown => state(Tone::Gray, String::new(), None),
-        AgentPhase::Ready => {
-            let shortfalls = Condition::shortfalls(&agent.status.conditions)
-                .map(|condition| condition.message.as_str())
-                .collect::<Vec<_>>();
-            if shortfalls.is_empty() {
-                state(Tone::Green, String::new(), entered)
-            } else {
-                state(Tone::Yellow, shortfalls.join(" · "), entered)
-            }
+    let reading = agent::phase::read(agent);
+    let tone = match (reading.phase, &reading.detail) {
+        (AgentPhase::Terminating | AgentPhase::Unresponsive | AgentPhase::Failed, _) => Tone::Red,
+        (AgentPhase::Stopped | AgentPhase::Pending | AgentPhase::Unknown, _) => Tone::Gray,
+        (AgentPhase::Waiting | AgentPhase::Retrying, _) | (AgentPhase::Ready, PhaseDetail::Shortfalls(_)) => {
+            Tone::Yellow
         }
+        (AgentPhase::Ready, _) => Tone::Green,
+        (AgentPhase::Stopping | AgentPhase::Restarting | AgentPhase::Starting | AgentPhase::Provisioning, _) => {
+            Tone::Cyan
+        }
+    };
+    let detail = match reading.detail {
+        PhaseDetail::None => String::new(),
+        PhaseDetail::Message(message) => message,
+        PhaseDetail::Progress(progress) => progress_summary(progress),
+        PhaseDetail::Shortfalls(shortfalls) => shortfalls.join(" · "),
+    };
+    AgentState {
+        tone,
+        label: reading.phase.as_str(),
+        detail,
+        failure: reading.failure,
+        since: reading.since,
     }
-}
-
-/// Whether a `Ready` condition records a start under way, or a stop that a start comes after.
-fn starting(ready: &Condition) -> bool {
-    [Condition::REASON_STARTING, Condition::REASON_STOPPED].contains(&ready.reason.as_str())
-}
-
-/// When a pass started: before the phase in progress by the time its
-/// finished phases took.
-fn pass_started(progress: &Progress) -> OffsetDateTime {
-    let finished = progress.finished().iter().map(|phase| phase.elapsed_ms).sum::<u64>();
-    let end = progress
-        .current()
-        .map_or_else(OffsetDateTime::now_utc, |phase| phase.started_at);
-    end - time::Duration::milliseconds(i64::try_from(finished).unwrap_or(i64::MAX))
-}
-
-/// The agent's pass while it is running.
-fn provisioning(agent: &Agent) -> Option<&Progress> {
-    let progress = &agent.status.progress.as_ref()?.progress;
-    (*progress.status() == OperationStatus::Running).then_some(progress)
 }
 
 /// The phase in progress and its current step, with the step's measurement.
@@ -3154,8 +3111,9 @@ fn session_detail(session: &Session) -> Detail {
 pub(crate) mod tests {
     #![allow(clippy::expect_used)]
 
+    use agent::{Condition, ConditionStatus, FailureKind};
+
     use super::*;
-    use agent::{ConditionStatus, FailureKind};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)

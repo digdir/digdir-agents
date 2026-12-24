@@ -45,13 +45,23 @@ $PreviousChecksum = [Environment]::GetEnvironmentVariable("AGENT_LOCAL_ARCHIVE_S
 Push-Location $Root
 try {
     Write-Host "Building agentctl $Version..."
+    # A release build of agent-gui carries its page, so the page is built first.
+    Push-Location (Join-Path $Root "gui/web")
+    try {
+        & npm ci --no-audit --no-fund --silent
+        if ($LASTEXITCODE -ne 0) { throw "npm ci exited with code $LASTEXITCODE" }
+        & npm run --silent build
+        if ($LASTEXITCODE -ne 0) { throw "Building the GUI's page exited with code $LASTEXITCODE" }
+    } finally {
+        Pop-Location
+    }
     $env:AGENT_VERSION = $Version
-    & cargo build --profile user-install --locked -p agent --bins
+    & cargo build --profile user-install --locked -p agent -p agent-gui --bins
     if ($LASTEXITCODE -ne 0) {
         throw "Cargo build exited with code $LASTEXITCODE"
     }
 
-    foreach ($Binary in @("agentctl.exe", "agentd.exe")) {
+    foreach ($Binary in @("agentctl.exe", "agentd.exe", "agent-gui.exe")) {
         $BinaryPath = Join-Path $BinDirectory $Binary
         if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
             throw "Missing agentctl binary: $BinaryPath"
@@ -59,18 +69,25 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $ArchiveDirectory | Out-Null
-    if (Test-Path -LiteralPath $Archive) {
-        Remove-Item -LiteralPath $Archive -Force
+    # As package.sh packs them: agentctl and agentd, and the GUI in an archive of its own beside them. The fastest gzip
+    # level, for the reason package.sh gives for `make user-install`.
+    $Packages = @(
+        @{ Name = $ArchiveName; Binaries = @("agentctl.exe", "agentd.exe") },
+        @{ Name = "agent-gui-$Version.tar.gz"; Binaries = @("agent-gui.exe") }
+    )
+    foreach ($Package in $Packages) {
+        $Path = Join-Path $ArchiveDirectory $Package.Name
+        if (Test-Path -LiteralPath $Path) {
+            Remove-Item -LiteralPath $Path -Force
+        }
+        & tar.exe -czf $Path --options gzip:compression-level=1 -C $BinDirectory @($Package.Binaries)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Agent packaging exited with code $LASTEXITCODE"
+        }
+        $Digest = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $Checksum = "$Digest  $($Package.Name)`n"
+        [IO.File]::WriteAllText("$Path.sha256", $Checksum, [Text.UTF8Encoding]::new($false))
     }
-    # The fastest gzip level, for the reason package.sh gives for `make user-install`.
-    & tar.exe -czf $Archive --options gzip:compression-level=1 -C $BinDirectory agentctl.exe agentd.exe
-    if ($LASTEXITCODE -ne 0) {
-        throw "Agent packaging exited with code $LASTEXITCODE"
-    }
-
-    $Digest = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    $Checksum = "$Digest  $ArchiveName`n"
-    [IO.File]::WriteAllText("$Archive.sha256", $Checksum, [Text.UTF8Encoding]::new($false))
 
     $env:AGENT_LOCAL_ARCHIVE = $Archive
     $env:AGENT_LOCAL_ARCHIVE_SHA256 = "$Archive.sha256"
