@@ -47,6 +47,12 @@ use tokio::runtime::LocalRuntime;
 )]
 struct Arguments {
     /// Agent control-plane home.
+    ///
+    /// On Windows, keep the home, here or in `AGENT_HOME`, outside `AppData` if `agentctl` may run
+    /// inside a packaged (MSIX) app, such as in a shell the Claude desktop app starts. `agentctl`
+    /// there cannot connect to agentd's socket under `AppData`. The first command fails with
+    /// "automatic startup did not become ready", and later ones with "automatic startup exited",
+    /// while agentd keeps running.
     #[arg(long, global = true)]
     home: Option<PathBuf>,
     #[command(subcommand)]
