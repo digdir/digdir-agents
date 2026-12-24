@@ -29,6 +29,10 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 - `agentctl prompt` no longer holds a prompt for a session that is ready for input for as long as the host's clock stepped back, such as on a VM without time synchronization. It waits at most the usual two seconds. A session that is still starting or resuming still waits for the clock to catch up, and a step of more than 15 seconds makes the prompt or the resume time out. ([#677](https://github.com/digdir/digdir-agents/pull/677))
 - `agentctl prompt --wait` on a Claude Code session no longer returns before its prompt is answered when the prompt was sent while the previous answer was being written. ([#155](https://github.com/digdir/digdir-agents/issues/155))
 
+### Fixed
+
+- On macOS, or when your user's uid is not 1000, the user an agent runs as can read `/.msb`, where agentd shares files such as the mediated network's CA certificate with the agent, also after `install.sh` installed or updated agentctl. An agent made before this release keeps the folder readable only by root until it is made again. ([#239](https://github.com/digdir/digdir-agents/issues/239))
+
 ## [0.1.0-preview.16] - 2026-12-19
 
 ### Added
