@@ -137,13 +137,106 @@ async fn an_allow_list_reaches_only_its_hosts() {
         AuthorizationDecision::Deny
     );
 
-    // Allowing every host leaves the name where it was dialed unchecked.
+    // Allowing every host leaves the name unchecked at a public address.
     let open = SandboxName::new("agent-open-id").expect("Sandbox name");
     policy.set_agent(&open, &support::agent("open"), []);
     assert_eq!(
         connect_resolved(&policy, open.as_str(), "example.com", "203.0.113.9:8443", false).await,
         AuthorizationDecision::Allow
     );
+}
+
+/// Allowing every host reaches an address on a private network, where the host has addresses of its
+/// own, only by a name the platform's DNS gave it for. The sandbox names the host itself, and could
+/// otherwise reach any machine there.
+#[tokio::test(flavor = "local")]
+async fn allowing_all_reaches_private_networks_only_by_name() {
+    let policy = AgentPolicyEngine::new();
+    let sandbox = SandboxName::new("agent-test-id").expect("Sandbox name");
+    policy.set_agent(&sandbox, &support::agent("worker"), []);
+    policy.set_platform_endpoint("host.microsandbox.internal", 4_100);
+    let connect = |hostname: &'static str, destination: &'static str, resolved: bool| {
+        connect_resolved(&policy, sandbox.as_str(), hostname, destination, resolved)
+    };
+
+    for destination in [
+        "192.168.1.1:80",
+        "10.20.30.40:443",
+        "172.17.0.1:8080",
+        "192.168.1.23:443",
+        "[fec0::1]:443",
+        // An IPv6 address that carries an IPv4 one reaches that address.
+        "[::ffff:192.168.1.1]:443",
+        "[::192.168.1.1]:443",
+        "[64:ff9b::a14:1e28]:443",
+    ] {
+        assert_eq!(
+            connect("anything.example", destination, false).await,
+            AuthorizationDecision::Deny,
+            "{destination}"
+        );
+        assert_eq!(
+            connect("intranet.example", destination, true).await,
+            AuthorizationDecision::Allow,
+            "{destination} by name"
+        );
+    }
+    // The IPv6 forms of the host's loopback and other host-reserved addresses reach only the
+    // Platform API, whatever the name.
+    for destination in [
+        "[::ffff:127.0.0.1]:8080",
+        "[::127.0.0.1]:8080",
+        "[64:ff9b::7f00:1]:8080",
+        "[::ffff:169.254.169.254]:80",
+        "[::ffff:100.64.0.2]:4100",
+        "0.1.2.3:80",
+    ] {
+        assert_eq!(
+            connect("anything.example", destination, true).await,
+            AuthorizationDecision::Deny,
+            "{destination}"
+        );
+        assert_eq!(
+            connect("host.microsandbox.internal", destination, true).await,
+            AuthorizationDecision::Deny,
+            "{destination} as the Platform API"
+        );
+    }
+    for destination in [
+        "203.0.113.7:443",
+        "[::ffff:203.0.113.7]:443",
+        "[64:ff9b::cb00:7107]:443",
+    ] {
+        assert_eq!(
+            connect("example.com", destination, false).await,
+            AuthorizationDecision::Allow,
+            "{destination}"
+        );
+    }
+
+    let query = |resolver: Option<&'static str>| {
+        let mut authorization_context = AuthorizationContext::new()
+            .with_attribute(context::SANDBOX_NAME, sandbox.as_str())
+            .with_attribute(context::DNS_RECORD_TYPE, "A");
+        if let Some(resolver) = resolver {
+            authorization_context.insert(context::DNS_RESOLVER, resolver);
+        }
+        policy.evaluate(AuthorizationRequest {
+            principal: Principal::new(principal_kind::SANDBOX, "sandbox-id"),
+            action: Action::new(action::DNS_QUERY),
+            resource: Resource::new(resource_kind::DOMAIN, "intranet.example"),
+            context: authorization_context,
+        })
+    };
+    for (resolver, expected) in [
+        (None, AuthorizationDecision::Allow),
+        (Some("198.51.100.53:53"), AuthorizationDecision::Allow),
+        (Some("192.168.1.1:53"), AuthorizationDecision::Deny),
+        (Some("[::ffff:10.0.0.1]:53"), AuthorizationDecision::Deny),
+        (Some("169.254.169.254:53"), AuthorizationDecision::Deny),
+    ] {
+        assert_eq!(query(resolver).await.expect("decision"), expected, "{resolver:?}");
+    }
 }
 
 async fn connect_resolved(
@@ -398,20 +491,20 @@ async fn host_destined_flag_denies_the_gateway_by_number_outside_guessed_ranges(
     policy.set_agent(&sandbox, &agent, []);
     policy.set_platform_endpoint("host.microsandbox.internal", 4_100);
 
-    // The default guest pool 172.16/12 is not a guessed reserved range, so
-    // before the Backend flag an HTTP dial to the gateway with a plausible but
-    // spoofed authority looked like ordinary egress and reached host loopback.
+    // The runtime can be given a guest pool outside every range the policy knows, where an HTTP
+    // dial to the gateway with a plausible but spoofed authority looks like ordinary egress.
     assert_eq!(
-        connect_flagged(&policy, sandbox.as_str(), Some("github.com"), "172.16.0.5:4100", false).await,
+        connect_flagged(&policy, sandbox.as_str(), Some("github.com"), "198.18.0.5:4100", false).await,
         AuthorizationDecision::Allow
     );
     // Flagged host-destined by the trusted Backend, the same dial is denied:
     // the spoofed authority is not the alias, so it cannot reach host loopback.
     assert_eq!(
-        connect_flagged(&policy, sandbox.as_str(), Some("github.com"), "172.16.0.5:4100", true).await,
+        connect_flagged(&policy, sandbox.as_str(), Some("github.com"), "198.18.0.5:4100", true).await,
         AuthorizationDecision::Deny
     );
-    // The genuine Platform API — alias on its registered port — still succeeds.
+    // The genuine Platform API — alias on its registered port — still succeeds, also in
+    // Microsandbox's default pool 172.16/12, which is private.
     assert_eq!(
         connect_flagged(
             &policy,

@@ -79,6 +79,10 @@ delivers, so changes to them get no entry. The Rust workspace version is a build
 
 - `agentctl` and `agentd` are built without rsa 0.9 and with curve25519-dalek 5.1. They were not affected by the advisories that a scanner reports for the `Cargo.lock` of 0.1.0-preview.15 and earlier: they never compiled rsa, and curve25519-dalek 4.1.3 has the bug only in a backend that a stable compiler doesn't build. So these need no urgent upgrade ([GHSA-c38w-74pg-36hr](https://github.com/advisories/GHSA-c38w-74pg-36hr), [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620), [#663](https://github.com/digdir/digdir-agents/pull/663)).
 
+### Security
+
+- Agents with `allow: all`, the default, no longer reach an address on a private network, such as `192.168.1.10`, that they dial directly or name in `/etc/hosts`, so they stay off your local network, a VPN and your machine's own services there.
+
 ## [0.1.0-preview.15] - 2026-11-18
 
 ### Added
